@@ -121,16 +121,16 @@ impl Tokenizer {
         let vocab_size = vocab.len();
 
         // Extract scores (may be absent for GPT-2)
-        let scores: Vec<f32> =
-            if let Some(scores_meta) = gguf.get_metadata("tokenizer.ggml.scores") {
-                if let Some(arr) = scores_meta.as_array() {
-                    arr.iter().map(|v| v.as_f32().unwrap_or(0.0)).collect()
-                } else {
-                    vec![0.0; vocab_size]
-                }
+        let scores: Vec<f32> = if let Some(scores_meta) = gguf.get_metadata("tokenizer.ggml.scores")
+        {
+            if let Some(arr) = scores_meta.as_array() {
+                arr.iter().map(|v| v.as_f32().unwrap_or(0.0)).collect()
             } else {
                 vec![0.0; vocab_size]
-            };
+            }
+        } else {
+            vec![0.0; vocab_size]
+        };
 
         // Extract token types (optional)
         let token_types: Vec<TokenType> =
@@ -175,7 +175,14 @@ impl Tokenizer {
             .unwrap_or(2);
 
         Self::from_parts_with_mode(
-            vocab, scores, token_types, bos_token_id, eos_token_id, mode, pre_type, &merges,
+            vocab,
+            scores,
+            token_types,
+            bos_token_id,
+            eos_token_id,
+            mode,
+            pre_type,
+            &merges,
         )
     }
 
@@ -284,16 +291,24 @@ impl Tokenizer {
     }
 
     /// Vocabulary size.
-    pub fn vocab_size(&self) -> usize { self.vocab.len() }
+    pub fn vocab_size(&self) -> usize {
+        self.vocab.len()
+    }
 
     /// Beginning-of-sequence token ID.
-    pub fn bos_token_id(&self) -> u32 { self.bos_token_id }
+    pub fn bos_token_id(&self) -> u32 {
+        self.bos_token_id
+    }
 
     /// End-of-sequence token ID.
-    pub fn eos_token_id(&self) -> u32 { self.eos_token_id }
+    pub fn eos_token_id(&self) -> u32 {
+        self.eos_token_id
+    }
 
     /// Get token string by ID.
-    pub fn token(&self, id: u32) -> &str { &self.vocab[id as usize] }
+    pub fn token(&self, id: u32) -> &str {
+        &self.vocab[id as usize]
+    }
 
     /// Get token ID by string.
     pub fn token_id(&self, token: &str) -> Option<u32> {
@@ -379,7 +394,10 @@ impl Tokenizer {
         for ch in text.chars() {
             let ch_str = ch.to_string();
             if let Some(&id) = self.token_to_id.get(&ch_str) {
-                symbols.push(Symbol { text: ch_str, token_id: id });
+                symbols.push(Symbol {
+                    text: ch_str,
+                    token_id: id,
+                });
             } else {
                 let mut buf = [0u8; 4];
                 let bytes = ch.encode_utf8(&mut buf);
@@ -424,7 +442,10 @@ impl Tokenizer {
             }
 
             let merged_text = format!("{}{}", symbols[best_idx].text, symbols[best_idx + 1].text);
-            symbols[best_idx] = Symbol { text: merged_text, token_id: best_id };
+            symbols[best_idx] = Symbol {
+                text: merged_text,
+                token_id: best_id,
+            };
             symbols.remove(best_idx + 1);
         }
     }
@@ -768,9 +789,12 @@ fn llama3_pre_tokenize(text: &str) -> Vec<String> {
             result.push(word);
             continue;
         }
-        if !chars[i].is_alphanumeric() && chars[i] != '\r' && chars[i] != '\n'
+        if !chars[i].is_alphanumeric()
+            && chars[i] != '\r'
+            && chars[i] != '\n'
             && !chars[i].is_whitespace()
-            && i + 1 < n && chars[i + 1].is_alphabetic()
+            && i + 1 < n
+            && chars[i + 1].is_alphabetic()
         {
             let start = i;
             i += 1; // skip the non-letter-digit prefix char
@@ -923,25 +947,25 @@ mod tests {
         }
 
         let extra_tokens: Vec<(&str, f32)> = vec![
-            ("\u{2581}", 0.0),  // 259
-            ("h", 0.0),         // 260
-            ("e", 0.0),         // 261
-            ("l", 0.0),         // 262
-            ("o", 0.0),         // 263
-            ("w", 0.0),         // 264
-            ("r", 0.0),         // 265
-            ("d", 0.0),         // 266
-            ("he", 1.0),        // 267
-            ("ll", 2.0),        // 268
-            ("lo", 3.0),        // 269
-            ("hel", 4.0),       // 270
-            ("hell", 5.0),      // 271
-            ("hello", 6.0),     // 272
-            ("\u{2581}he", 7.0), // 273
-            ("wo", 8.0),        // 274
-            ("wor", 9.0),       // 275
-            ("worl", 10.0),     // 276
-            ("world", 11.0),    // 277
+            ("\u{2581}", 0.0),       // 259
+            ("h", 0.0),              // 260
+            ("e", 0.0),              // 261
+            ("l", 0.0),              // 262
+            ("o", 0.0),              // 263
+            ("w", 0.0),              // 264
+            ("r", 0.0),              // 265
+            ("d", 0.0),              // 266
+            ("he", 1.0),             // 267
+            ("ll", 2.0),             // 268
+            ("lo", 3.0),             // 269
+            ("hel", 4.0),            // 270
+            ("hell", 5.0),           // 271
+            ("hello", 6.0),          // 272
+            ("\u{2581}he", 7.0),     // 273
+            ("wo", 8.0),             // 274
+            ("wor", 9.0),            // 275
+            ("worl", 10.0),          // 276
+            ("world", 11.0),         // 277
             ("\u{2581}world", 12.0), // 278
         ];
 
@@ -1109,7 +1133,11 @@ mod tests {
     fn gpt2_space_maps_to_unicode() {
         // Space (32) is NOT in the direct range, should map to U+0100+
         let ch = gpt2_byte_to_char(b' ');
-        assert!(ch as u32 >= 256, "space should map above U+00FF, got U+{:04X}", ch as u32);
+        assert!(
+            ch as u32 >= 256,
+            "space should map above U+00FF, got U+{:04X}",
+            ch as u32
+        );
     }
 
     #[test]
@@ -1200,12 +1228,12 @@ mod tests {
 
         // Merge list (order = priority)
         let merges = vec![
-            "h e".to_string(),     // rank 0: h+e → he
-            "l l".to_string(),     // rank 1: l+l → ll
-            "l o".to_string(),     // rank 2: l+o → lo
-            "he l".to_string(),    // rank 3: he+l → hel
-            "hel l".to_string(),   // rank 4: hel+l → hell
-            "hell o".to_string(),  // rank 5: hell+o → hello
+            "h e".to_string(),    // rank 0: h+e → he
+            "l l".to_string(),    // rank 1: l+l → ll
+            "l o".to_string(),    // rank 2: l+o → lo
+            "he l".to_string(),   // rank 3: he+l → hel
+            "hel l".to_string(),  // rank 4: hel+l → hell
+            "hell o".to_string(), // rank 5: hell+o → hello
         ];
 
         // BOS=0, EOS=0 (simplified)

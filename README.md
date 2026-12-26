@@ -21,8 +21,10 @@ The result: 16x weight compression (2 bits vs 32), dramatically reduced memory b
 - **Full transformer stack** — embedding, RoPE, GQA attention, SwiGLU FFN, RMSNorm
 - **Tokenizer** — BPE tokenizer from GGUF metadata (no sentencepiece dependency)
 - **Sampler** — temperature, top-k, top-p, repetition penalty
-- **GPU detection** — wgpu-based hardware enumeration (compute shaders coming)
-- **259 tests**, zero clippy warnings, zero `unsafe`
+- **Multi-core AVX2** — interleaved 128-weight blocks, fused projections, and batched prefill
+- **VRAM-resident GPU inference** — WGSL transformer layers and KV cache, one submission per decode step
+- **KV cache and cached generation** — zero-allocation CPU decode workspace
+- **280 tests**, including direct GPU/CPU cached-forward equivalence
 
 ## Quick start
 
@@ -53,8 +55,15 @@ cargo run --release --bin gguf-info -- path/to/model.gguf
 ### Run benchmarks
 
 ```bash
+cargo run --release --bin bitnet-bench -- --prefill 32 --decode 16
 cargo run --release --bin bitnet-bench -- path/to/model.gguf
+cargo run --release --bin bitnet-bench -- --cpu-only --prefill 32 --decode 16
 ```
+
+Set `TERNARY_BACKEND=avx2`, `wgpu`, or `scalar` to explicitly select a
+backend. On the current i7-9700K + RTX 2080 SUPER, AVX2 is faster than the
+resident Vulkan path; see [STATUS.md](STATUS.md) for measured results and the
+remaining GPU work.
 
 ## Architecture
 
@@ -140,9 +149,11 @@ let logits = loaded.model.forward(&tokens, 0);
 - [x] BPE tokenizer from GGUF metadata
 - [x] Sampler (temperature, top-k, top-p, repetition penalty)
 - [x] Hardware detection + boot banner
-- [ ] KV cache for autoregressive generation
-- [ ] SIMD kernels (x86 AVX2/512, ARM NEON)
-- [ ] wgpu compute shaders for GPU inference
+- [x] KV cache for autoregressive generation
+- [x] Multi-core AVX2 ternary kernel
+- [x] VRAM-resident wgpu compute shaders for full-model GPU inference
+- [ ] GPU projection fusion and prefill optimization to surpass AVX2
+- [ ] AVX-512 and ARM NEON kernels
 - [ ] Float matmul path (standard GGUF models alongside ternary)
 - [ ] Heuristic stop conditions for base models
 - [ ] Block Attention Residuals ([MoonshotAI/Attention-Residuals](https://github.com/MoonshotAI/Attention-Residuals)) — learned depth-attention at block boundaries, drop-in quality boost for small models

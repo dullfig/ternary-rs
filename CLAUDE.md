@@ -19,6 +19,12 @@ Pure-Rust 1.58-bit inference engine. Ternary weights {-1, 0, +1}, zero multiplic
 - **TransformerBlock** (`layers/transformer.rs`) — Pre-norm decoder block: attn_norm → attention → residual → ffn_norm → SwiGLU → residual.
 - **TransformerModel** (`layers/model.rs`) — Full LLM: embedding lookup → N transformer blocks → final RMSNorm → output projection (linear or tied embedding) → logits. Accepts token IDs, returns logit vectors.
 
+### Accelerated execution
+- **Tensor layout** (`tensor.rs`) — 128-weight interleaved blocks, matching GGUF I2S directly.
+- **AVX2 backend** (`compute/avx2.rs`) — multi-core 4-row `vpmaddubsw` kernel, fused sibling projections, batched prefill.
+- **GPU runner** (`compute/gpu_model.rs`) — VRAM-resident weights/KV cache and full WGSL transformer, one submission per decode step.
+- **Backend selection** (`compute/mod.rs`) — `TERNARY_BACKEND=avx2|wgpu|scalar` override; benchmark complete model paths rather than assuming GPU wins.
+
 ### Loader
 - **GGUF Parser** (`gguf.rs`) — GGUF v3 format parser. Loads TQ1_0 (base-3 packed), TQ2_0 (2-bit packed), F32, F16, BF16 tensors. Generic reader enables in-memory testing. `GgufFile::open()` parses header cheaply; tensor data loaded on demand via `load_ternary()` / `load_float()`. Extracts LLaMA `ModelConfig` from metadata.
 
@@ -32,6 +38,9 @@ Pure-Rust 1.58-bit inference engine. Ternary weights {-1, 0, +1}, zero multiplic
 - GGUF dimensions reversed on parse (GGUF stores innermost first, we store outermost first)
 - Causal attention mask: token at position t can only attend to positions 0..=t
 - Residual connections preserve gradient flow (pre-norm architecture)
+- F32 activations at layer boundaries; f16 is permitted for weight storage only
+- Matmul `i32` accumulators must be safe for full `i8` input range [-128, 127], not only quantized [-127, 127]
+- GPU full-model cached forward must be numerically tested against AVX2
 
 ## Public API
 
@@ -55,7 +64,7 @@ Pure-Rust 1.58-bit inference engine. Ternary weights {-1, 0, +1}, zero multiplic
 
 ## Testing
 
-150 tests covering: bit packing roundtrips, I2S correctness, LUT-vs-I2S equivalence (exhaustive 9-combo), sub-byte alignment, quantization fidelity, layer forward passes, compression ratio, f16/bf16 conversion (normals/subnormals/inf/NaN), GGUF header/metadata/tensor parsing, TQ1_0 base-3 decode, TQ2_0 remap, RoPE properties (identity at pos 0, magnitude preservation, relative position, frequency hierarchy), softmax stability, GQA head grouping, causal masking, SiLU activation, SwiGLU gating, residual connections, full model forward pass with tied/untied embeddings.
+280 tests covering: bit packing roundtrips, I2S correctness, LUT-vs-I2S equivalence (exhaustive 9-combo), sub-byte alignment, quantization fidelity, layer forward passes, compression ratio, f16/bf16 conversion (normals/subnormals/inf/NaN), GGUF header/metadata/tensor parsing, TQ1_0 base-3 decode, TQ2_0 remap, RoPE properties (identity at pos 0, magnitude preservation, relative position, frequency hierarchy), softmax stability, GQA head grouping, causal masking, SiLU activation, SwiGLU gating, residual connections, full model forward pass with tied/untied embeddings.
 
 ## Roadmap
 
@@ -64,11 +73,14 @@ Pure-Rust 1.58-bit inference engine. Ternary weights {-1, 0, +1}, zero multiplic
 - [x] Multi-head attention with ternary Q/K/V (GQA)
 - [x] SwiGLU feed-forward network
 - [x] Full transformer forward pass (TransformerModel)
-- [ ] KV cache for autoregressive generation
-- [ ] Token sampler (top-k, top-p, temperature)
-- [ ] SIMD kernels (x86 AVX2/512, ARM NEON) via std::arch
+- [x] KV cache for autoregressive generation
+- [x] Token sampler (top-k, top-p, temperature)
+- [x] Multi-core AVX2 ternary kernel
+- [x] VRAM-resident WGSL full-model GPU inference
+- [x] Wire GGUF loader → TransformerModel construction (load_model helper)
+- [ ] GPU projection fusion and prefill optimization to surpass AVX2
+- [ ] AVX-512 and ARM NEON kernels via std::arch
 - [ ] Engine trait matching SharedEngine interface
-- [ ] Wire GGUF loader → TransformerModel construction (load_model helper)
 
 ## Design Principles
 
@@ -76,4 +88,5 @@ Pure-Rust 1.58-bit inference engine. Ternary weights {-1, 0, +1}, zero multiplic
 - **Plain f32 at boundaries**: No custom tensor framework lock-in. Layers talk via `&[f32]`.
 - **Composition over inheritance**: TransformerBlock contains attention + FFN, doesn't subclass.
 - **Generic reader**: GGUF parser works with `Cursor<Vec<u8>>` in tests, `BufReader<File>` in prod.
-- **Zero unsafe**: All SIMD will go through safe abstractions (future).
+- **Guarded unsafe**: SIMD and byte reinterpretation are confined to small, documented helpers with runtime feature/alignment checks.
+- **F32 activations**: f16 weight storage is allowed; f16 intermediate activations are not.

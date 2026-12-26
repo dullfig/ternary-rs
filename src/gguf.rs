@@ -69,10 +69,7 @@ pub enum GgufError {
     MissingMetadata(String),
 
     #[error("metadata type mismatch for key '{key}': expected {expected}")]
-    MetadataTypeMismatch {
-        key: String,
-        expected: &'static str,
-    },
+    MetadataTypeMismatch { key: String, expected: &'static str },
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -368,7 +365,11 @@ fn f16_to_f32(bits: u16) -> f32 {
             // Subnormal: convert to normalized f32
             // Value = (-1)^sign * 2^(-14) * (mant / 1024)
             let val = (mant as f32) / 1024.0 * (2.0f32).powi(-14);
-            if sign == 1 { -val } else { val }
+            if sign == 1 {
+                -val
+            } else {
+                val
+            }
         }
     } else if exp == 31 {
         // Inf or NaN
@@ -427,8 +428,8 @@ fn unpack_tq2_0_block(block: &[u8]) -> ([Ternary; TQ2_BLOCK_ELEMENTS], f32) {
 }
 
 /// Unpack TQ2_0 tensor data into a `TernaryTensor` and averaged weight scale.
-fn unpack_tq2_0(data: &[u8], n_elements: u64) -> (TernaryTensor, f32) {
-    let n = n_elements as usize;
+fn unpack_tq2_0(data: &[u8], rows: usize, cols: usize) -> (TernaryTensor, f32) {
+    let n = rows * cols;
     let n_blocks = n.div_ceil(TQ2_BLOCK_ELEMENTS);
 
     let mut all_values = Vec::with_capacity(n);
@@ -446,18 +447,7 @@ fn unpack_tq2_0(data: &[u8], n_elements: u64) -> (TernaryTensor, f32) {
     }
 
     let avg_scale = (scale_sum / n_blocks as f64) as f32;
-
-    // Pack into our 2-bit format
-    let packed_len = n.div_ceil(4);
-    let mut packed = vec![0u8; packed_len];
-    for (i, &v) in all_values.iter().enumerate() {
-        let byte_idx = i / 4;
-        let bit_offset = (i % 4) * 2;
-        packed[byte_idx] |= (v as u8) << bit_offset;
-    }
-
-    // Shape is set by caller; use 1D here
-    (TernaryTensor::from_packed(packed, 1, n), avg_scale)
+    (TernaryTensor::pack(&all_values, rows, cols), avg_scale)
 }
 
 // ---------------------------------------------------------------------------
@@ -467,33 +457,36 @@ fn unpack_tq2_0(data: &[u8], n_elements: u64) -> (TernaryTensor, f32) {
 /// Unpack I2_S data: 2-bit packed ternary with a single per-tensor float scale.
 ///
 /// Layout: `[n_elements/4 bytes of packed data] [4 bytes f32 scale]`
-/// Encoding: 0=-1, 1=0, 2=+1 (same as TQ2_0).
+/// Encoding: 0=-1, 1=0, 2=+1 (same as TQ2_0 and our internal `Ternary` enum).
 ///
-/// **Interleaved packing** (from BitNet.cpp `quantize_i2_s`):
-/// Values are packed in blocks of `QK_I2_S = 128` elements into 32 bytes.
-/// Within each 32-byte block, byte `p` (0..31) contains 4 values from
-/// positions `p`, `p+32`, `p+64`, `p+96` within the 128-element block:
-///   - bits 7:6 = value at offset `p + 0*32`
-///   - bits 5:4 = value at offset `p + 1*32`
-///   - bits 3:2 = value at offset `p + 2*32`
-///   - bits 1:0 = value at offset `p + 3*32`
-fn unpack_i2s(data: &[u8], n_elements: u64) -> (TernaryTensor, f32) {
-    let n = n_elements as usize;
+/// **Zero-unpack fast path**: When `cols >= 128 && cols % 128 == 0` (all standard
+/// transformer matrices), `I2_S`'s 128-element 32-byte interleaved block layout
+/// matches `TernaryTensor`'s `Interleaved128` SIMD layout bit-for-bit, so we
+/// adopt the raw bytes directly after sanitizing unused `0b11` crumbs.
+fn unpack_i2s(data: &[u8], rows: usize, cols: usize) -> (TernaryTensor, f32) {
+    let n = rows * cols;
     let packed_bytes = n.div_ceil(4);
 
     // Scale is the last 4 bytes after the packed data
     let scale = if data.len() >= packed_bytes + 4 {
         let scale_bytes = &data[packed_bytes..packed_bytes + 4];
-        f32::from_le_bytes([scale_bytes[0], scale_bytes[1], scale_bytes[2], scale_bytes[3]])
+        f32::from_le_bytes([
+            scale_bytes[0],
+            scale_bytes[1],
+            scale_bytes[2],
+            scale_bytes[3],
+        ])
     } else {
         1.0
     };
 
-    // I2_S: 128-element blocks, 32 bytes per block.
-    // Each byte holds 4 ternary values from 4 interleaved groups of 32:
-    //   bits 7:6 → group 0 (offset p),    bits 5:4 → group 1 (offset p+32),
-    //   bits 3:2 → group 2 (offset p+64), bits 1:0 → group 3 (offset p+96).
-    // GGUF encoding: 0 = -1, 1 = 0, 2 = +1 (remapped via TQ2_REMAP).
+    if cols >= crate::tensor::INTERLEAVE_WIDTH
+        && cols.is_multiple_of(crate::tensor::INTERLEAVE_WIDTH)
+    {
+        let raw = data[..packed_bytes].to_vec();
+        return (TernaryTensor::from_interleaved_128(raw, rows, cols), scale);
+    }
+
     const QK: usize = 128;
     const BLOCK_BYTES: usize = QK / 4; // 32
 
@@ -508,9 +501,11 @@ fn unpack_i2s(data: &[u8], n_elements: u64) -> (TernaryTensor, f32) {
 
         for p in 0..BLOCK_BYTES {
             let b = data[byte_start + p];
-            all_values[val_start + p]      = Ternary::from_bits(TQ2_REMAP[((b >> 6) & 0x03) as usize]);
-            all_values[val_start + p + 32] = Ternary::from_bits(TQ2_REMAP[((b >> 4) & 0x03) as usize]);
-            all_values[val_start + p + 64] = Ternary::from_bits(TQ2_REMAP[((b >> 2) & 0x03) as usize]);
+            all_values[val_start + p] = Ternary::from_bits(TQ2_REMAP[((b >> 6) & 0x03) as usize]);
+            all_values[val_start + p + 32] =
+                Ternary::from_bits(TQ2_REMAP[((b >> 4) & 0x03) as usize]);
+            all_values[val_start + p + 64] =
+                Ternary::from_bits(TQ2_REMAP[((b >> 2) & 0x03) as usize]);
             all_values[val_start + p + 96] = Ternary::from_bits(TQ2_REMAP[(b & 0x03) as usize]);
         }
     }
@@ -524,7 +519,9 @@ fn unpack_i2s(data: &[u8], n_elements: u64) -> (TernaryTensor, f32) {
         for p in 0..rem_bytes {
             let b = data[byte_start + p];
             for shift in [6, 4, 2, 0] {
-                if idx >= remainder { break; }
+                if idx >= remainder {
+                    break;
+                }
                 let code = (b >> shift) & 0x03;
                 all_values[val_start + idx] = Ternary::from_bits(TQ2_REMAP[code as usize]);
                 idx += 1;
@@ -532,15 +529,7 @@ fn unpack_i2s(data: &[u8], n_elements: u64) -> (TernaryTensor, f32) {
         }
     }
 
-    // Repack into our internal 2-bit format
-    let mut packed = vec![0u8; packed_bytes];
-    for (i, &v) in all_values.iter().enumerate() {
-        let byte_idx = i / 4;
-        let bit_offset = (i % 4) * 2;
-        packed[byte_idx] |= (v as u8) << bit_offset;
-    }
-
-    (TernaryTensor::from_packed(packed, 1, n), scale)
+    (TernaryTensor::pack(&all_values, rows, cols), scale)
 }
 
 // ---------------------------------------------------------------------------
@@ -605,8 +594,8 @@ fn unpack_tq1_0_block(block: &[u8]) -> ([Ternary; TQ1_BLOCK_ELEMENTS], f32) {
 }
 
 /// Unpack TQ1_0 tensor data into a `TernaryTensor` and averaged weight scale.
-fn unpack_tq1_0(data: &[u8], n_elements: u64) -> (TernaryTensor, f32) {
-    let n = n_elements as usize;
+fn unpack_tq1_0(data: &[u8], rows: usize, cols: usize) -> (TernaryTensor, f32) {
+    let n = rows * cols;
     let n_blocks = n.div_ceil(TQ1_BLOCK_ELEMENTS);
 
     let mut all_values = Vec::with_capacity(n);
@@ -624,16 +613,7 @@ fn unpack_tq1_0(data: &[u8], n_elements: u64) -> (TernaryTensor, f32) {
     }
 
     let avg_scale = (scale_sum / n_blocks as f64) as f32;
-
-    let packed_len = n.div_ceil(4);
-    let mut packed = vec![0u8; packed_len];
-    for (i, &v) in all_values.iter().enumerate() {
-        let byte_idx = i / 4;
-        let bit_offset = (i % 4) * 2;
-        packed[byte_idx] |= (v as u8) << bit_offset;
-    }
-
-    (TernaryTensor::from_packed(packed, 1, n), avg_scale)
+    (TernaryTensor::pack(&all_values, rows, cols), avg_scale)
 }
 
 // ---------------------------------------------------------------------------
@@ -648,7 +628,12 @@ fn load_float_data(data: &[u8], ggml_type: GgmlType, n_elements: u64) -> Vec<f32
             let mut out = Vec::with_capacity(n);
             for i in 0..n {
                 let offset = i * 4;
-                let bytes = [data[offset], data[offset + 1], data[offset + 2], data[offset + 3]];
+                let bytes = [
+                    data[offset],
+                    data[offset + 1],
+                    data[offset + 2],
+                    data[offset + 3],
+                ];
                 out.push(f32::from_le_bytes(bytes));
             }
             out
@@ -671,7 +656,10 @@ fn load_float_data(data: &[u8], ggml_type: GgmlType, n_elements: u64) -> Vec<f32
             }
             out
         }
-        _ => panic!("load_float_data called with non-float type: {:?}", ggml_type),
+        _ => panic!(
+            "load_float_data called with non-float type: {:?}",
+            ggml_type
+        ),
     }
 }
 
@@ -779,10 +767,7 @@ impl GgufFile {
 
         info!(
             tensor_count,
-            metadata_count,
-            tensor_data_offset,
-            alignment,
-            "GGUF header parsed"
+            metadata_count, tensor_data_offset, alignment, "GGUF header parsed"
         );
 
         Ok(Self {
@@ -900,24 +885,20 @@ impl GgufFile {
             .ok_or_else(|| GgufError::MissingMetadata(name.to_string()))?;
 
         let data = self.read_tensor_data(info)?;
+        let (rows, cols) = if info.shape.len() == 2 {
+            (info.shape[0], info.shape[1])
+        } else {
+            (1, info.n_elements as usize)
+        };
 
-        let (mut tensor, scale) = match info.ggml_type {
-            GgmlType::TQ2_0 => unpack_tq2_0(&data, info.n_elements),
-            GgmlType::TQ1_0 => unpack_tq1_0(&data, info.n_elements),
-            GgmlType::I2S => unpack_i2s(&data, info.n_elements),
+        let (tensor, scale) = match info.ggml_type {
+            GgmlType::TQ2_0 => unpack_tq2_0(&data, rows, cols),
+            GgmlType::TQ1_0 => unpack_tq1_0(&data, rows, cols),
+            GgmlType::I2S => unpack_i2s(&data, rows, cols),
             other => {
                 return Err(GgufError::UnsupportedTensorType(other as u32));
             }
         };
-
-        // Reshape: if 2D, apply (rows, cols)
-        if info.shape.len() == 2 {
-            tensor = TernaryTensor::from_packed(
-                tensor.packed_data().to_vec(),
-                info.shape[0],
-                info.shape[1],
-            );
-        }
 
         debug!(
             name,
@@ -1007,19 +988,18 @@ impl GgufFile {
         let mut buf = vec![0u8; byte_size];
         reader.read_exact(&mut buf)?;
 
-        let (mut tensor, scale) = match info.ggml_type {
-            GgmlType::TQ2_0 => unpack_tq2_0(&buf, info.n_elements),
-            GgmlType::TQ1_0 => unpack_tq1_0(&buf, info.n_elements),
-            other => return Err(GgufError::UnsupportedTensorType(other as u32)),
+        let (rows, cols) = if info.shape.len() == 2 {
+            (info.shape[0], info.shape[1])
+        } else {
+            (1, info.n_elements as usize)
         };
 
-        if info.shape.len() == 2 {
-            tensor = TernaryTensor::from_packed(
-                tensor.packed_data().to_vec(),
-                info.shape[0],
-                info.shape[1],
-            );
-        }
+        let (tensor, scale) = match info.ggml_type {
+            GgmlType::TQ2_0 => unpack_tq2_0(&buf, rows, cols),
+            GgmlType::TQ1_0 => unpack_tq1_0(&buf, rows, cols),
+            GgmlType::I2S => unpack_i2s(&buf, rows, cols),
+            other => return Err(GgufError::UnsupportedTensorType(other as u32)),
+        };
 
         Ok((tensor, scale))
     }
@@ -1132,8 +1112,7 @@ mod tests {
         }
 
         fn add_metadata_bool(&mut self, key: &str, val: bool) {
-            self.metadata
-                .push((key.to_string(), 7, vec![val as u8]));
+            self.metadata.push((key.to_string(), 7, vec![val as u8]));
         }
 
         fn add_metadata_array_u32(&mut self, key: &str, vals: &[u32]) {
@@ -1474,11 +1453,7 @@ mod tests {
         let data = b.build();
 
         let gguf = GgufFile::open_reader(Cursor::new(data)).unwrap();
-        let arr = gguf
-            .get_metadata("test.arr")
-            .unwrap()
-            .as_array()
-            .unwrap();
+        let arr = gguf.get_metadata("test.arr").unwrap().as_array().unwrap();
         assert_eq!(arr.len(), 3);
         assert_eq!(arr[0].as_u32().unwrap(), 10);
         assert_eq!(arr[1].as_u32().unwrap(), 20);
@@ -1663,12 +1638,7 @@ mod tests {
         block[52] = 0x00;
         block[53] = 0x3C;
 
-        b.add_tensor(
-            "blk.0.ffn.weight",
-            &[16, 16],
-            GgmlType::TQ1_0 as u32,
-            block,
-        );
+        b.add_tensor("blk.0.ffn.weight", &[16, 16], GgmlType::TQ1_0 as u32, block);
         let data = b.build();
 
         let gguf = GgufFile::open_reader(Cursor::new(data.clone())).unwrap();

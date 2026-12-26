@@ -1,23 +1,15 @@
-//! SwiGLU Feed-Forward Network — the MLP block in LLaMA transformers.
+//! SwiGLU / Squared-ReLU Gated Feed-Forward Network.
 //!
-//! SwiGLU splits the traditional FFN into a gated architecture:
+//!   FFN(x) = down_proj(sub_norm?(act(gate_proj(x)) ⊙ up_proj(x)))
 //!
-//!   FFN(x) = down_proj(SiLU(gate_proj(x)) ⊙ up_proj(x))
-//!
-//! Where:
-//! - `gate_proj`: embed_dim → intermediate_size (ternary BitLinear)
-//! - `up_proj`:   embed_dim → intermediate_size (ternary BitLinear)
-//! - `down_proj`: intermediate_size → embed_dim (ternary BitLinear)
-//! - SiLU(x) = x · σ(x) = x / (1 + exp(-x))
-//! - ⊙ = element-wise multiplication
+//! Supports zero-allocation single-token decode via fused `Gate + Up` projection
+//! (`forward_decode_into`) and L1-tiled batched GEMM prefill (`forward_sequence`).
 
 use crate::layers::bitlinear::BitLinear;
 use crate::layers::rmsnorm::RmsNorm;
+use crate::ops::quantize::quantize_per_token_into;
 
 /// Gated feed-forward network with ternary projections.
-///
-/// Supports both SwiGLU (SiLU activation, standard LLaMA) and
-/// BitNet-style (squared ReLU activation).
 pub struct SwiGLU {
     /// Gate projection (embed_dim → intermediate_size).
     gate_proj: BitLinear,
@@ -26,7 +18,6 @@ pub struct SwiGLU {
     /// Down projection (intermediate_size → embed_dim).
     down_proj: BitLinear,
     /// Optional sub-normalization applied to intermediate (before down projection).
-    /// BitNet b1.58 uses this — shape is [intermediate_size].
     sub_norm: Option<RmsNorm>,
     /// Activation function for the gate path.
     activation: GateActivation,
@@ -62,7 +53,13 @@ impl SwiGLU {
         down_proj: BitLinear,
         sub_norm: RmsNorm,
     ) -> Self {
-        Self::with_sub_norm_and_activation(gate_proj, up_proj, down_proj, sub_norm, GateActivation::SiLU)
+        Self::with_sub_norm_and_activation(
+            gate_proj,
+            up_proj,
+            down_proj,
+            sub_norm,
+            GateActivation::SiLU,
+        )
     }
 
     /// Create a gated FFN with sub-norm and a specific activation function.
@@ -81,6 +78,13 @@ impl SwiGLU {
             sub_norm: Some(sub_norm),
             activation,
         }
+    }
+
+    /// Set the compute backend for all three ternary projections.
+    pub fn set_backend(&mut self, backend: std::sync::Arc<dyn crate::compute::ComputeBackend>) {
+        self.gate_proj.set_backend(backend.clone());
+        self.up_proj.set_backend(backend.clone());
+        self.down_proj.set_backend(backend);
     }
 
     fn check_dims(gate_proj: &BitLinear, up_proj: &BitLinear, down_proj: &BitLinear) {
@@ -102,66 +106,118 @@ impl SwiGLU {
     }
 
     /// Input dimension (embed_dim).
+    #[inline]
     pub fn in_features(&self) -> usize {
         self.gate_proj.in_features()
     }
 
     /// Intermediate dimension.
+    #[inline]
     pub fn intermediate_size(&self) -> usize {
         self.gate_proj.out_features()
     }
 
     /// Output dimension (embed_dim).
+    #[inline]
     pub fn out_features(&self) -> usize {
         self.down_proj.out_features()
     }
 
-    /// Forward pass for a single vector.
-    ///
-    /// Input: f32 slice of length `embed_dim`.
-    /// Output: f32 vec of length `embed_dim`.
-    pub fn forward(&self, input: &[f32]) -> Vec<f32> {
-        assert_eq!(input.len(), self.in_features(), "input dimension mismatch");
-
-        // Parallel projections
-        let gate = self.gate_proj.forward(input);
-        let up = self.up_proj.forward(input);
-
-        // activation(gate) ⊙ up
-        let act = self.activation;
-        let mut intermediate: Vec<f32> = gate
-            .iter()
-            .zip(up.iter())
-            .map(|(&g, &u)| apply_activation(g, act) * u)
-            .collect();
-
-        // Optional sub-normalization before down projection (BitNet b1.58)
-        if let Some(ref norm) = self.sub_norm {
-            intermediate = norm.forward(&intermediate);
-        }
-
-        // Down projection
-        self.down_proj.forward(&intermediate)
+    #[cfg(feature = "gpu")]
+    pub(crate) fn projections(&self) -> (&BitLinear, &BitLinear, &BitLinear) {
+        (&self.gate_proj, &self.up_proj, &self.down_proj)
     }
 
-    /// Forward pass over a sequence of tokens.
-    ///
-    /// `input`: flat f32 slice of shape `[seq_len, embed_dim]`.
-    /// Returns: flat f32 vec of shape `[seq_len, embed_dim]`.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn sub_norm(&self) -> Option<&RmsNorm> {
+        self.sub_norm.as_ref()
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn activation(&self) -> GateActivation {
+        self.activation
+    }
+
+    /// Zero-allocation single-token forward pass using fused `Gate + Up` projection.
+    pub fn forward_decode_into(
+        &self,
+        input: &[f32],
+        q_i8: &mut [i8],
+        gate_up_buf: &mut [f32],
+        output: &mut [f32],
+    ) {
+        let embed_dim = self.in_features();
+        let inter = self.intermediate_size();
+        debug_assert_eq!(input.len(), embed_dim);
+        debug_assert_eq!(output.len(), self.out_features());
+
+        let gu = &mut gate_up_buf[..2 * inter];
+        BitLinear::forward_fused2_into(&self.gate_proj, &self.up_proj, input, q_i8, gu);
+
+        let (gate, up) = gu.split_at_mut(inter);
+        apply_gated_activation_in_place(gate, up, self.activation);
+
+        if let Some(ref norm) = self.sub_norm {
+            norm.forward_in_place(gate);
+        }
+
+        self.down_proj.forward_into(gate, q_i8, output);
+    }
+
+    /// Forward pass for a single vector.
+    pub fn forward(&self, input: &[f32]) -> Vec<f32> {
+        assert_eq!(input.len(), self.in_features(), "input dimension mismatch");
+        let inter = self.intermediate_size();
+        let mut q_i8 = vec![0i8; self.in_features().max(inter)];
+        let mut gate_up = vec![0.0f32; 2 * inter];
+        let mut output = vec![0.0f32; self.out_features()];
+        self.forward_decode_into(input, &mut q_i8, &mut gate_up, &mut output);
+        output
+    }
+
+    /// Forward pass over a sequence of tokens (`[seq_len, embed_dim]`), using batched GEMM when `seq_len > 1`.
     pub fn forward_sequence(&self, input: &[f32], seq_len: usize) -> Vec<f32> {
         let embed_dim = self.in_features();
-        assert_eq!(
-            input.len(),
-            seq_len * embed_dim,
-            "input shape mismatch"
+        let inter = self.intermediate_size();
+        let out_dim = self.out_features();
+        assert_eq!(input.len(), seq_len * embed_dim, "input shape mismatch");
+
+        if seq_len == 1 {
+            return self.forward(input);
+        }
+
+        // Quantize input sequence once for both Gate and Up projections
+        let mut q_in = vec![0i8; seq_len * embed_dim];
+        let mut in_scales = vec![0.0f32; seq_len];
+        quantize_per_token_into(input, embed_dim, &mut q_in, &mut in_scales);
+
+        let mut gate_all = vec![0.0f32; seq_len * inter];
+        let mut up_all = vec![0.0f32; seq_len * inter];
+
+        self.gate_proj
+            .forward_prequantized_batch_into(&q_in, &in_scales, seq_len, &mut gate_all);
+        self.up_proj
+            .forward_prequantized_batch_into(&q_in, &in_scales, seq_len, &mut up_all);
+
+        apply_gated_activation_in_place(&mut gate_all, &up_all, self.activation);
+
+        if let Some(ref norm) = self.sub_norm {
+            for t in 0..seq_len {
+                norm.forward_in_place(&mut gate_all[t * inter..(t + 1) * inter]);
+            }
+        }
+
+        let mut q_inter = vec![0i8; seq_len * inter];
+        let mut inter_scales = vec![0.0f32; seq_len];
+        let mut output = vec![0.0f32; seq_len * out_dim];
+        self.down_proj.forward_batch_into(
+            &gate_all,
+            seq_len,
+            &mut q_inter,
+            &mut inter_scales,
+            &mut output,
         );
 
-        let mut output = Vec::with_capacity(seq_len * self.out_features());
-        for t in 0..seq_len {
-            let start = t * embed_dim;
-            let token = &input[start..start + embed_dim];
-            output.extend_from_slice(&self.forward(token));
-        }
         output
     }
 }
@@ -191,35 +247,36 @@ impl std::fmt::Debug for SwiGLU {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GateActivation {
     /// SiLU (Sigmoid Linear Unit): x · σ(x) = x / (1 + exp(-x)).
-    /// Used in standard LLaMA SwiGLU.
     SiLU,
     /// Squared ReLU: max(0, x)². Used in BitNet b1.58.
     ReLU2,
 }
 
-/// SiLU (Sigmoid Linear Unit): x · σ(x) = x / (1 + exp(-x)).
-///
-/// Also known as the Swish activation function.
 #[inline]
 fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
-/// Squared ReLU: max(0, x)².
-///
-/// Used in BitNet b1.58 models instead of SiLU.
 #[inline]
 fn relu_squared(x: f32) -> f32 {
     let r = x.max(0.0);
     r * r
 }
 
-/// Apply the selected activation function.
 #[inline]
-fn apply_activation(x: f32, act: GateActivation) -> f32 {
+fn apply_gated_activation_in_place(gate: &mut [f32], up: &[f32], act: GateActivation) {
+    debug_assert_eq!(gate.len(), up.len());
     match act {
-        GateActivation::SiLU => silu(x),
-        GateActivation::ReLU2 => relu_squared(x),
+        GateActivation::ReLU2 => {
+            for (g, &u) in gate.iter_mut().zip(up.iter()) {
+                *g = relu_squared(*g) * u;
+            }
+        }
+        GateActivation::SiLU => {
+            for (g, &u) in gate.iter_mut().zip(up.iter()) {
+                *g = silu(*g) * u;
+            }
+        }
     }
 }
 
@@ -260,48 +317,38 @@ mod tests {
         SwiGLU::new(gate, up, down)
     }
 
-    // -- SiLU tests --
-
     #[test]
     fn silu_zero() {
-        // silu(0) = 0 / (1 + 1) = 0
         assert!((silu(0.0)).abs() < 1e-7);
     }
 
     #[test]
     fn silu_positive() {
-        // silu(x) > 0 for x > 0
         assert!(silu(1.0) > 0.0);
         assert!(silu(5.0) > 0.0);
     }
 
     #[test]
     fn silu_negative() {
-        // silu(x) < 0 for x < 0 (slight negative dip)
         assert!(silu(-1.0) < 0.0);
     }
 
     #[test]
     fn silu_large_positive() {
-        // silu(x) ≈ x for large positive x (σ(x) → 1)
         let x = 10.0;
         assert!((silu(x) - x).abs() < 0.01);
     }
 
     #[test]
     fn silu_large_negative() {
-        // silu(x) ≈ 0 for large negative x (σ(x) → 0)
         assert!(silu(-10.0).abs() < 0.01);
     }
 
     #[test]
     fn silu_known_value() {
-        // silu(1) = 1 / (1 + exp(-1)) = 1 / (1 + 0.3679) ≈ 0.7311
         let expected = 1.0 / (1.0 + (-1.0f32).exp());
         assert!((silu(1.0) - expected).abs() < 1e-6);
     }
-
-    // -- Construction tests --
 
     #[test]
     fn construction() {
@@ -315,7 +362,7 @@ mod tests {
     #[should_panic(expected = "same input dim")]
     fn mismatched_gate_up_input_panics() {
         let gate = make_identity_proj(8, 4);
-        let up = make_identity_proj(8, 6); // different input dim
+        let up = make_identity_proj(8, 6);
         let down = make_identity_proj(4, 8);
         SwiGLU::new(gate, up, down);
     }
@@ -324,12 +371,10 @@ mod tests {
     #[should_panic(expected = "same output dim")]
     fn mismatched_gate_up_output_panics() {
         let gate = make_identity_proj(8, 4);
-        let up = make_identity_proj(10, 4); // different output dim
+        let up = make_identity_proj(10, 4);
         let down = make_identity_proj(4, 8);
         SwiGLU::new(gate, up, down);
     }
-
-    // -- Forward tests --
 
     #[test]
     fn forward_output_shape() {
@@ -354,7 +399,6 @@ mod tests {
         let ffn = make_test_swiglu(4, 8);
         let input = vec![0.0f32; 4];
         let output = ffn.forward(&input);
-        // silu(0) = 0, so gate output is all zero, so intermediate is all zero
         for &v in &output {
             assert!(
                 v.abs() < 0.1,
@@ -372,7 +416,10 @@ mod tests {
         let out_b = ffn.forward(&input_b);
 
         assert!(
-            out_a.iter().zip(out_b.iter()).any(|(a, b)| (a - b).abs() > 1e-4),
+            out_a
+                .iter()
+                .zip(out_b.iter())
+                .any(|(a, b)| (a - b).abs() > 1e-4),
             "different inputs should produce different outputs"
         );
     }
@@ -400,7 +447,10 @@ mod tests {
         let seq_output = ffn.forward_sequence(&seq_input, 2);
 
         for (a, b) in out0.iter().chain(out1.iter()).zip(seq_output.iter()) {
-            assert!((a - b).abs() < 1e-7, "sequence should match individual: {a} vs {b}");
+            assert!(
+                (a - b).abs() < 1e-6,
+                "sequence should match individual: {a} vs {b}"
+            );
         }
     }
 
@@ -411,8 +461,6 @@ mod tests {
         assert!(debug.contains("SwiGLU"));
         assert!(debug.contains("8→16→8"));
     }
-
-    // -- ReLU² tests --
 
     #[test]
     fn relu_squared_zero() {
@@ -433,11 +481,8 @@ mod tests {
 
     #[test]
     fn relu2_activation_differs_from_silu() {
-        // For negative inputs, ReLU² = 0 but SiLU < 0
         assert!(silu(-1.0) < 0.0);
         assert_eq!(relu_squared(-1.0), 0.0);
-
-        // For positive inputs, ReLU²(x) = x² > SiLU(x) ≈ x*sigmoid(x) for x>0
         assert!(relu_squared(2.0) > silu(2.0));
     }
 
@@ -455,8 +500,6 @@ mod tests {
 
     #[test]
     fn ffn_relu2_zero_for_negative_input() {
-        // With identity-ish weights and all-negative input,
-        // ReLU²(gate) = 0, so intermediate = 0, so output ≈ 0
         let gate = make_identity_proj(8, 4);
         let up = make_identity_proj(8, 4);
         let down = make_identity_proj(4, 8);
@@ -465,7 +508,10 @@ mod tests {
         let input = vec![-1.0f32; 4];
         let output = ffn.forward(&input);
         for &v in &output {
-            assert!(v.abs() < 0.1, "relu2 should zero out negative gate: got {v}");
+            assert!(
+                v.abs() < 0.1,
+                "relu2 should zero out negative gate: got {v}"
+            );
         }
     }
 }

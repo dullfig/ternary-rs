@@ -1,9 +1,28 @@
 //! Tensor types for 1.58-bit inference.
 //!
 //! Ternary weights are packed 4 per byte (2 bits each).
+//! When `cols >= 128 && cols % 128 == 0` (all real transformer projections),
+//! weights are stored in row-aligned 128-weight SIMD-interleaved 32-byte blocks
+//! matching the GGUF `I2_S` lane layout so a single 256-bit AVX2 load + shifts
+//! unpacks 4×32 contiguous weights with zero byte shuffles.
+//! Smaller or non-128-aligned tensors use sequential 2-bit packing.
+//!
 //! Activations are quantized to 8-bit integers with an f32 scale factor.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Monotonic ID generator so GPU backends can cache immutable packed weights in VRAM.
+fn next_tensor_id() -> u64 {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// SIMD block width for interleaved ternary weight storage (32 packed bytes = 128 weights).
+pub const INTERLEAVE_WIDTH: usize = 128;
+
+/// Bytes per 128-weight interleaved block.
+pub const INTERLEAVE_BYTES: usize = INTERLEAVE_WIDTH / 4; // 32
 
 // ---------------------------------------------------------------------------
 // Ternary value
@@ -15,9 +34,9 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Ternary {
-    Neg  = 0b00,
+    Neg = 0b00,
     Zero = 0b01,
-    Pos  = 0b10,
+    Pos = 0b10,
 }
 
 impl Ternary {
@@ -28,7 +47,7 @@ impl Ternary {
             0b00 => Ternary::Neg,
             0b01 => Ternary::Zero,
             0b10 => Ternary::Pos,
-            _    => Ternary::Zero, // 0b11 is unused, treat as zero
+            _ => Ternary::Zero, // 0b11 is unused, treat as zero
         }
     }
 
@@ -36,11 +55,40 @@ impl Ternary {
     #[inline]
     pub fn value(self) -> i8 {
         match self {
-            Ternary::Neg  => -1,
-            Ternary::Zero =>  0,
-            Ternary::Pos  =>  1,
+            Ternary::Neg => -1,
+            Ternary::Zero => 0,
+            Ternary::Pos => 1,
         }
     }
+}
+
+/// Sanitize a single 2-bit crumb so unused `0b11` maps to `0b01` (`Zero`).
+/// Guarantees every crumb is in `{0, 1, 2}` so `(crumb as i32) - 1` equals the weight.
+#[inline(always)]
+fn sanitize_crumb(c: u8) -> u8 {
+    c & !((c & 1) << 1)
+}
+
+/// Sanitize all 2-bit crumbs in a byte slice in-place (`0b11 -> 0b01`).
+pub fn sanitize_packed_bytes_in_place(data: &mut [u8]) {
+    let mut chunks = data.chunks_exact_mut(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let lo_bits = word & 0x5555_5555_5555_5555;
+        let clean = word & !(lo_bits << 1);
+        chunk.copy_from_slice(&clean.to_le_bytes());
+    }
+    for b in chunks.into_remainder() {
+        let lo_bits = *b & 0x55;
+        *b &= !(lo_bits << 1);
+    }
+}
+
+#[inline]
+fn use_interleaved_layout(cols: usize) -> bool {
+    cols >= INTERLEAVE_WIDTH && cols.is_multiple_of(INTERLEAVE_WIDTH)
 }
 
 // ---------------------------------------------------------------------------
@@ -49,19 +97,31 @@ impl Ternary {
 
 /// A dense tensor of ternary weights, packed 4 values per byte.
 ///
-/// Memory layout: values are packed in little-endian bit order within each byte.
-/// Byte layout: `[w0:2][w1:2][w2:2][w3:2]` where w0 occupies bits 0-1.
+/// Memory layout:
+/// - **Sequential** (`cols < 128 || cols % 128 != 0`): values are packed in
+///   little-endian bit order `[w0:2][w1:2][w2:2][w3:2]` across flat indices.
+/// - **Interleaved-128** (`cols >= 128 && cols % 128 == 0`): each row consists of
+///   `cols / 128` blocks of 32 bytes (`I2_S` layout). Within each 32-byte block,
+///   byte `lane` (`0..32`) holds:
+///   - bits `7:6` → weight at `lane + 0`
+///   - bits `5:4` → weight at `lane + 32`
+///   - bits `3:2` → weight at `lane + 64`
+///   - bits `1:0` → weight at `lane + 96`
 ///
-/// For a weight matrix of shape (rows, cols), the total storage is
-/// `ceil(rows * cols / 4)` bytes — a 16× reduction vs f32.
+/// Both layouts use `ceil(rows * cols / 4)` bytes — a 16× reduction vs f32 — and
+/// sanitize any `0b11` pattern to `0b01` (`Zero`) at construction time.
 #[derive(Clone)]
 pub struct TernaryTensor {
+    /// Unique ID for VRAM weight-buffer caching (regenerated on `set()`).
+    id: u64,
     /// Packed 2-bit ternary values, 4 per byte.
     data: Vec<u8>,
     /// Number of rows (output features).
     rows: usize,
     /// Number of columns (input features).
     cols: usize,
+    /// Whether `data` uses 128-weight SIMD-interleaved 32-byte blocks.
+    interleaved_128: bool,
 }
 
 impl TernaryTensor {
@@ -69,79 +129,153 @@ impl TernaryTensor {
     ///
     /// `values` must have exactly `rows * cols` elements.
     pub fn pack(values: &[Ternary], rows: usize, cols: usize) -> Self {
-        assert_eq!(values.len(), rows * cols, "value count must equal rows × cols");
+        assert_eq!(
+            values.len(),
+            rows * cols,
+            "value count must equal rows × cols"
+        );
 
         let n = values.len();
         let packed_len = n.div_ceil(4);
+        let interleaved_128 = use_interleaved_layout(cols);
         let mut data = vec![0u8; packed_len];
 
-        for (i, &v) in values.iter().enumerate() {
-            let byte_idx = i / 4;
-            let bit_offset = (i % 4) * 2;
-            data[byte_idx] |= (v as u8) << bit_offset;
+        if interleaved_128 {
+            let blocks_per_row = cols / INTERLEAVE_WIDTH;
+            for r in 0..rows {
+                let row_vals = &values[r * cols..(r + 1) * cols];
+                let row_bytes_base = r * blocks_per_row * INTERLEAVE_BYTES;
+                for b in 0..blocks_per_row {
+                    let blk_vals = &row_vals[b * INTERLEAVE_WIDTH..(b + 1) * INTERLEAVE_WIDTH];
+                    let blk_out = &mut data[row_bytes_base + b * INTERLEAVE_BYTES
+                        ..row_bytes_base + (b + 1) * INTERLEAVE_BYTES];
+                    for lane in 0..INTERLEAVE_BYTES {
+                        let c0 = blk_vals[lane] as u8;
+                        let c1 = blk_vals[lane + 32] as u8;
+                        let c2 = blk_vals[lane + 64] as u8;
+                        let c3 = blk_vals[lane + 96] as u8;
+                        blk_out[lane] = (c0 << 6) | (c1 << 4) | (c2 << 2) | c3;
+                    }
+                }
+            }
+        } else {
+            for (i, &v) in values.iter().enumerate() {
+                let byte_idx = i / 4;
+                let bit_offset = (i % 4) * 2;
+                data[byte_idx] |= (v as u8) << bit_offset;
+            }
         }
 
-        Self { data, rows, cols }
+        Self {
+            id: next_tensor_id(),
+            data,
+            rows,
+            cols,
+            interleaved_128,
+        }
     }
 
     /// Create a zero-initialized ternary tensor.
     pub fn zeros(rows: usize, cols: usize) -> Self {
         let n = rows * cols;
         let packed_len = n.div_ceil(4);
-        // 0b01 = Zero for each slot → 0b01_01_01_01 = 0x55
+        // 0b01 = Zero for each slot → 0b01_01_01_01 = 0x55 in both layouts
         let data = vec![0x55u8; packed_len];
-        Self { data, rows, cols }
+        let interleaved_128 = use_interleaved_layout(cols);
+        Self {
+            id: next_tensor_id(),
+            data,
+            rows,
+            cols,
+            interleaved_128,
+        }
+    }
+
+    /// Unique content identifier (refreshed if mutated via `set()`).
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Whether this tensor stores weights in 128-weight SIMD-interleaved blocks.
+    #[inline]
+    pub fn is_interleaved_128(&self) -> bool {
+        self.interleaved_128
     }
 
     /// Number of rows (output dimension).
     #[inline]
-    pub fn rows(&self) -> usize { self.rows }
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
 
     /// Number of columns (input dimension).
     #[inline]
-    pub fn cols(&self) -> usize { self.cols }
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
 
     /// Read a single ternary weight at (row, col).
     #[inline]
     pub fn get(&self, row: usize, col: usize) -> Ternary {
         debug_assert!(row < self.rows && col < self.cols);
-        let idx = row * self.cols + col;
-        let byte_idx = idx / 4;
-        let bit_offset = (idx % 4) * 2;
-        Ternary::from_bits(self.data[byte_idx] >> bit_offset)
+        if self.interleaved_128 {
+            let blocks_per_row = self.cols / INTERLEAVE_WIDTH;
+            let block_in_row = col / INTERLEAVE_WIDTH;
+            let in_block = col % INTERLEAVE_WIDTH;
+            let group = in_block / INTERLEAVE_BYTES;
+            let lane = in_block % INTERLEAVE_BYTES;
+            let byte_idx = (row * blocks_per_row + block_in_row) * INTERLEAVE_BYTES + lane;
+            let shift = 6 - group * 2;
+            Ternary::from_bits(self.data[byte_idx] >> shift)
+        } else {
+            let idx = row * self.cols + col;
+            let byte_idx = idx / 4;
+            let bit_offset = (idx % 4) * 2;
+            Ternary::from_bits(self.data[byte_idx] >> bit_offset)
+        }
     }
 
     /// Set a single ternary weight at (row, col).
     #[inline]
     pub fn set(&mut self, row: usize, col: usize, value: Ternary) {
         debug_assert!(row < self.rows && col < self.cols);
-        let idx = row * self.cols + col;
-        let byte_idx = idx / 4;
-        let bit_offset = (idx % 4) * 2;
-        let mask = !(0b11u8 << bit_offset);
-        self.data[byte_idx] = (self.data[byte_idx] & mask) | ((value as u8) << bit_offset);
+        self.id = next_tensor_id();
+        if self.interleaved_128 {
+            let blocks_per_row = self.cols / INTERLEAVE_WIDTH;
+            let block_in_row = col / INTERLEAVE_WIDTH;
+            let in_block = col % INTERLEAVE_WIDTH;
+            let group = in_block / INTERLEAVE_BYTES;
+            let lane = in_block % INTERLEAVE_BYTES;
+            let byte_idx = (row * blocks_per_row + block_in_row) * INTERLEAVE_BYTES + lane;
+            let shift = 6 - group * 2;
+            let mask = !(0b11u8 << shift);
+            self.data[byte_idx] = (self.data[byte_idx] & mask) | ((value as u8) << shift);
+        } else {
+            let idx = row * self.cols + col;
+            let byte_idx = idx / 4;
+            let bit_offset = (idx % 4) * 2;
+            let mask = !(0b11u8 << bit_offset);
+            self.data[byte_idx] = (self.data[byte_idx] & mask) | ((value as u8) << bit_offset);
+        }
     }
 
-    /// Raw packed data (for SIMD kernels).
+    /// Raw packed data (in `Interleaved128` layout if `is_interleaved_128()`, else sequential).
     #[inline]
-    pub fn packed_data(&self) -> &[u8] { &self.data }
+    pub fn packed_data(&self) -> &[u8] {
+        &self.data
+    }
 
     /// Number of packed bytes.
     #[inline]
-    pub fn packed_len(&self) -> usize { self.data.len() }
+    pub fn packed_len(&self) -> usize {
+        self.data.len()
+    }
 
     /// Unpack an entire row into a Vec of Ternary values.
     pub fn unpack_row(&self, row: usize) -> Vec<Ternary> {
         debug_assert!(row < self.rows);
-        let start = row * self.cols;
-        (0..self.cols)
-            .map(|c| {
-                let idx = start + c;
-                let byte_idx = idx / 4;
-                let bit_offset = (idx % 4) * 2;
-                Ternary::from_bits(self.data[byte_idx] >> bit_offset)
-            })
-            .collect()
+        (0..self.cols).map(|c| self.get(row, c)).collect()
     }
 
     /// Iterate over the packed bytes for a single row.
@@ -162,19 +296,88 @@ impl TernaryTensor {
         (&self.data[start_byte..end_byte], start_offset, vals_in_last)
     }
 
-    /// Create from raw packed bytes (for GGUF loading).
+    /// Create from sequential 2-bit packed bytes (`[w0:2][w1:2][w2:2][w3:2]`).
     ///
     /// `data` must have at least `ceil(rows * cols / 4)` bytes.
-    pub fn from_packed(data: Vec<u8>, rows: usize, cols: usize) -> Self {
+    /// Automatically transposes into 128-weight SIMD-interleaved blocks when
+    /// `cols >= 128 && cols % 128 == 0`, and sanitizes any `0b11` crumbs to `Zero`.
+    pub fn from_packed(mut data: Vec<u8>, rows: usize, cols: usize) -> Self {
         let expected = (rows * cols).div_ceil(4);
         assert!(data.len() >= expected, "packed data too short");
-        Self { data, rows, cols }
+        data.truncate(expected);
+
+        if use_interleaved_layout(cols) {
+            let n_blocks = (rows * cols) / INTERLEAVE_WIDTH;
+            let mut interleaved = vec![0u8; expected];
+            for b in 0..n_blocks {
+                let src = &data[b * INTERLEAVE_BYTES..(b + 1) * INTERLEAVE_BYTES];
+                let dst = &mut interleaved[b * INTERLEAVE_BYTES..(b + 1) * INTERLEAVE_BYTES];
+                for j in 0..8 {
+                    let b0 = src[j];
+                    let b1 = src[j + 8];
+                    let b2 = src[j + 16];
+                    let b3 = src[j + 24];
+                    for s in 0..4 {
+                        let shift = s * 2;
+                        let c0 = sanitize_crumb((b0 >> shift) & 3);
+                        let c1 = sanitize_crumb((b1 >> shift) & 3);
+                        let c2 = sanitize_crumb((b2 >> shift) & 3);
+                        let c3 = sanitize_crumb((b3 >> shift) & 3);
+                        dst[j * 4 + s] = (c0 << 6) | (c1 << 4) | (c2 << 2) | c3;
+                    }
+                }
+            }
+            Self {
+                id: next_tensor_id(),
+                data: interleaved,
+                rows,
+                cols,
+                interleaved_128: true,
+            }
+        } else {
+            sanitize_packed_bytes_in_place(&mut data);
+            Self {
+                id: next_tensor_id(),
+                data,
+                rows,
+                cols,
+                interleaved_128: false,
+            }
+        }
+    }
+
+    /// Create directly from pre-interleaved 128-element `I2_S` blocks (zero-unpack GGUF fast path).
+    ///
+    /// Requires `cols >= 128 && cols % 128 == 0` and `data.len() >= rows * cols / 4`.
+    pub fn from_interleaved_128(mut data: Vec<u8>, rows: usize, cols: usize) -> Self {
+        assert!(
+            use_interleaved_layout(cols),
+            "from_interleaved_128 requires cols ({cols}) to be a positive multiple of 128"
+        );
+        let expected = (rows * cols) / 4;
+        assert!(data.len() >= expected, "interleaved data too short");
+        data.truncate(expected);
+        sanitize_packed_bytes_in_place(&mut data);
+        Self {
+            id: next_tensor_id(),
+            data,
+            rows,
+            cols,
+            interleaved_128: true,
+        }
     }
 }
 
 impl fmt::Debug for TernaryTensor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "TernaryTensor({}×{}, {} bytes packed)", self.rows, self.cols, self.data.len())
+        write!(
+            f,
+            "TernaryTensor({}×{}, {} bytes packed, interleaved_128={})",
+            self.rows,
+            self.cols,
+            self.data.len(),
+            self.interleaved_128,
+        )
     }
 }
 
@@ -208,15 +411,7 @@ impl ActivationTensor {
         let expected: usize = shape.iter().product();
         assert_eq!(values.len(), expected, "value count must match shape");
 
-        let absmax = values.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
-        let scale = if absmax < f32::EPSILON { 1.0 } else { absmax / 127.0 };
-        let inv_scale = 1.0 / scale;
-
-        let data: Vec<i8> = values
-            .iter()
-            .map(|&v| (v * inv_scale).round().clamp(-127.0, 127.0) as i8)
-            .collect();
-
+        let (data, scale) = crate::ops::quantize::quantize_absmax(values);
         Self { data, scale, shape }
     }
 
@@ -234,28 +429,42 @@ impl ActivationTensor {
 
     /// Raw quantized data.
     #[inline]
-    pub fn data(&self) -> &[i8] { &self.data }
+    pub fn data(&self) -> &[i8] {
+        &self.data
+    }
 
     /// Scale factor.
     #[inline]
-    pub fn scale(&self) -> f32 { self.scale }
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
 
     /// Shape dimensions.
     #[inline]
-    pub fn shape(&self) -> &[usize] { &self.shape }
+    pub fn shape(&self) -> &[usize] {
+        &self.shape
+    }
 
     /// Total number of elements.
     #[inline]
-    pub fn len(&self) -> usize { self.data.len() }
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
 
     /// Whether the tensor is empty.
     #[inline]
-    pub fn is_empty(&self) -> bool { self.data.is_empty() }
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
 }
 
 impl fmt::Debug for ActivationTensor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ActivationTensor({:?}, scale={:.6})", self.shape, self.scale)
+        write!(
+            f,
+            "ActivationTensor({:?}, scale={:.6})",
+            self.shape, self.scale
+        )
     }
 }
 
@@ -279,23 +488,36 @@ impl FloatTensor {
 
     pub fn zeros(shape: Vec<usize>) -> Self {
         let n: usize = shape.iter().product();
-        Self { data: vec![0.0; n], shape }
+        Self {
+            data: vec![0.0; n],
+            shape,
+        }
     }
 
     #[inline]
-    pub fn data(&self) -> &[f32] { &self.data }
+    pub fn data(&self) -> &[f32] {
+        &self.data
+    }
 
     #[inline]
-    pub fn data_mut(&mut self) -> &mut [f32] { &mut self.data }
+    pub fn data_mut(&mut self) -> &mut [f32] {
+        &mut self.data
+    }
 
     #[inline]
-    pub fn shape(&self) -> &[usize] { &self.shape }
+    pub fn shape(&self) -> &[usize] {
+        &self.shape
+    }
 
     #[inline]
-    pub fn len(&self) -> usize { self.data.len() }
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
 
     #[inline]
-    pub fn is_empty(&self) -> bool { self.data.is_empty() }
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
 
     /// Quantize this float tensor to an 8-bit activation tensor.
     pub fn to_activation(&self) -> ActivationTensor {
@@ -334,8 +556,14 @@ mod tests {
     #[test]
     fn pack_unpack_identity() {
         let values = vec![
-            Ternary::Pos, Ternary::Neg, Ternary::Zero, Ternary::Pos,
-            Ternary::Zero, Ternary::Neg, Ternary::Neg, Ternary::Pos,
+            Ternary::Pos,
+            Ternary::Neg,
+            Ternary::Zero,
+            Ternary::Pos,
+            Ternary::Zero,
+            Ternary::Neg,
+            Ternary::Neg,
+            Ternary::Pos,
         ];
         let tensor = TernaryTensor::pack(&values, 2, 4);
 
@@ -343,6 +571,7 @@ mod tests {
         assert_eq!(tensor.rows(), 2);
         assert_eq!(tensor.cols(), 4);
         assert_eq!(tensor.packed_len(), 2); // 8 values / 4 per byte
+        assert!(!tensor.is_interleaved_128());
 
         // Verify individual access.
         assert_eq!(tensor.get(0, 0), Ternary::Pos);
@@ -360,11 +589,63 @@ mod tests {
     }
 
     #[test]
+    fn interleaved_128_pack_get_set_and_from_packed() {
+        let rows = 3;
+        let cols = 256; // 2 blocks of 128 per row
+        let values: Vec<Ternary> = (0..rows * cols)
+            .map(|i| match (i * 7 + 3) % 3 {
+                0 => Ternary::Neg,
+                1 => Ternary::Zero,
+                _ => Ternary::Pos,
+            })
+            .collect();
+
+        let t_pack = TernaryTensor::pack(&values, rows, cols);
+        assert!(t_pack.is_interleaved_128());
+        assert_eq!(t_pack.packed_len(), rows * cols / 4);
+
+        // Also build sequential bytes manually and load via from_packed
+        let mut seq_bytes = vec![0u8; rows * cols / 4];
+        for (i, &v) in values.iter().enumerate() {
+            seq_bytes[i / 4] |= (v as u8) << ((i % 4) * 2);
+        }
+        let mut t_from_seq = TernaryTensor::from_packed(seq_bytes, rows, cols);
+        assert!(t_from_seq.is_interleaved_128());
+        assert_eq!(t_pack.packed_data(), t_from_seq.packed_data());
+
+        for r in 0..rows {
+            assert_eq!(t_pack.unpack_row(r), &values[r * cols..(r + 1) * cols]);
+        }
+
+        // Test set() on interleaved tensor
+        t_from_seq.set(1, 173, Ternary::Pos);
+        assert_eq!(t_from_seq.get(1, 173), Ternary::Pos);
+        t_from_seq.set(1, 173, Ternary::Neg);
+        assert_eq!(t_from_seq.get(1, 173), Ternary::Neg);
+    }
+
+    #[test]
+    fn sanitize_packed_bytes_clears_invalid_0b11() {
+        // 0xFF = four 0b11 crumbs → should become 0x55 = four 0b01 (Zero) crumbs
+        // 0b11_10_01_00 = 0xE4 → should become 0b01_10_01_00 = 0x64
+        let mut buf = vec![0xFFu8, 0xE4, 0x00, 0x55, 0xAA, 0xFF, 0xE4, 0xFF, 0xFF];
+        sanitize_packed_bytes_in_place(&mut buf);
+        assert_eq!(
+            buf,
+            vec![0x55u8, 0x64, 0x00, 0x55, 0xAA, 0x55, 0x64, 0x55, 0x55]
+        );
+    }
+
+    #[test]
     fn pack_non_aligned_cols() {
         // 3 cols — not a multiple of 4, exercises padding logic.
         let values = vec![
-            Ternary::Pos, Ternary::Neg, Ternary::Zero,
-            Ternary::Neg, Ternary::Pos, Ternary::Pos,
+            Ternary::Pos,
+            Ternary::Neg,
+            Ternary::Zero,
+            Ternary::Neg,
+            Ternary::Pos,
+            Ternary::Pos,
         ];
         let tensor = TernaryTensor::pack(&values, 2, 3);
         assert_eq!(tensor.rows(), 2);
@@ -378,10 +659,12 @@ mod tests {
 
     #[test]
     fn zeros_are_zero() {
-        let tensor = TernaryTensor::zeros(4, 8);
-        for r in 0..4 {
-            for c in 0..8 {
-                assert_eq!(tensor.get(r, c), Ternary::Zero);
+        for cols in [8, 128] {
+            let tensor = TernaryTensor::zeros(4, cols);
+            for r in 0..4 {
+                for c in 0..cols {
+                    assert_eq!(tensor.get(r, c), Ternary::Zero);
+                }
             }
         }
     }
@@ -482,6 +765,9 @@ mod tests {
         let f32_bytes = n * 4;
         let ternary_bytes = (n + 3) / 4;
         let ratio = f32_bytes as f64 / ternary_bytes as f64;
-        assert!((ratio - 16.0).abs() < 0.1, "expected ~16× compression, got {ratio}×");
+        assert!(
+            (ratio - 16.0).abs() < 0.1,
+            "expected ~16× compression, got {ratio}×"
+        );
     }
 }

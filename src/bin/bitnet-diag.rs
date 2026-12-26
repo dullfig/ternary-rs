@@ -25,9 +25,14 @@ fn main() {
     }
     // Print model config
     let config = gguf.model_config().expect("failed to read config");
-    println!("  [config] rope_theta={}, n_heads={}, n_kv_heads={}, embed_dim={}, head_dim={}",
-        config.rope_theta, config.n_heads, config.n_kv_heads, config.embedding_dim,
-        config.embedding_dim / config.n_heads);
+    println!(
+        "  [config] rope_theta={}, n_heads={}, n_kv_heads={}, embed_dim={}, head_dim={}",
+        config.rope_theta,
+        config.n_heads,
+        config.n_kv_heads,
+        config.embedding_dim,
+        config.embedding_dim / config.n_heads
+    );
 
     // === 1. Tokenizer check ===
     println!("\n=== Tokenizer ===");
@@ -41,7 +46,11 @@ fn main() {
     let loaded = load_model(path).expect("failed to load model");
     let tok = &loaded.tokenizer;
 
-    let test_texts = &["hello", "Hello, what is your name?", "The capital of France is"];
+    let test_texts = &[
+        "hello",
+        "Hello, what is your name?",
+        "The capital of France is",
+    ];
     for text in test_texts {
         let tokens = tok.encode(text, true);
         let decoded = tok.decode(&tokens);
@@ -55,7 +64,11 @@ fn main() {
 
     // === 2. Ternary distribution check ===
     println!("\n=== Ternary Weight Distribution ===");
-    let tensor_names = ["blk.0.attn_q.weight", "blk.0.ffn_gate.weight", "blk.15.attn_q.weight"];
+    let tensor_names = [
+        "blk.0.attn_q.weight",
+        "blk.0.ffn_gate.weight",
+        "blk.15.attn_q.weight",
+    ];
     for name in &tensor_names {
         let (tw, scale) = gguf.load_ternary(name).expect(name);
         let rows = tw.rows();
@@ -76,7 +89,8 @@ fn main() {
         }
         let total = (neg + zero + pos) as f64;
         println!("  {name} [{rows}×{cols}] scale={scale:.6}");
-        println!("    neg={neg} ({:.1}%), zero={zero} ({:.1}%), pos={pos} ({:.1}%)",
+        println!(
+            "    neg={neg} ({:.1}%), zero={zero} ({:.1}%), pos={pos} ({:.1}%)",
             neg as f64 / total * 100.0,
             zero as f64 / total * 100.0,
             pos as f64 / total * 100.0,
@@ -101,7 +115,10 @@ fn main() {
     let vocab_size = model.vocab_size();
     let logits_slice = &logits[..vocab_size];
 
-    let max_val = logits_slice.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let max_val = logits_slice
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
     let min_val = logits_slice.iter().copied().fold(f32::INFINITY, f32::min);
     let mean = logits_slice.iter().sum::<f32>() / vocab_size as f32;
     let has_nan = logits_slice.iter().any(|v| v.is_nan());
@@ -143,7 +160,10 @@ fn main() {
     if let Some(paris_id) = tok.token_id("ĠParis") {
         let paris_score = last_logits[paris_id as usize];
         let rank = indexed.iter().position(|(id, _)| *id == paris_id as usize);
-        println!("  'Paris' ({}): score={:.4}, rank={:?}", paris_id, paris_score, rank);
+        println!(
+            "  'Paris' ({}): score={:.4}, rank={:?}",
+            paris_id, paris_score, rank
+        );
     }
 
     // Cached: feed tokens through KV cache
@@ -162,7 +182,10 @@ fn main() {
 
     // Check if non-cached and cached agree
     let agree = indexed[0].0 == indexed_c[0].0;
-    println!("  top-1 match: {} (non-cached={}, cached={})", agree, indexed[0].0, indexed_c[0].0);
+    println!(
+        "  top-1 match: {} (non-cached={}, cached={})",
+        agree, indexed[0].0, indexed_c[0].0
+    );
 
     // Greedy decode 5 tokens non-cached (one at a time, no KV cache)
     println!("\n=== Greedy Decode (non-cached, 5 tokens) ===");
@@ -172,9 +195,12 @@ fn main() {
         let logits = model.forward(&gen_tokens, 0);
         let last = (gen_tokens.len() - 1) * vocab_size;
         let last_l = &logits[last..last + vocab_size];
-        let next = last_l.iter().enumerate()
+        let next = last_l
+            .iter()
+            .enumerate()
             .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-            .unwrap().0 as u32;
+            .unwrap()
+            .0 as u32;
         let text = tok.decode(&[next]);
         print!("{text}");
         gen_tokens.push(next);
@@ -200,11 +226,24 @@ fn attention_probe(gguf: &GgufFile, loaded: &ternary_rs::loader::LoadedModel) {
     let tok = &loaded.tokenizer;
     let bos_id = tok.bos_token_id();
     let the_tokens = tok.encode("The capital", false);
-    let tok0 = if the_tokens.is_empty() { bos_id } else { the_tokens[0] }; // "The"
-    let tok1 = if the_tokens.len() > 1 { the_tokens[1] } else { bos_id }; // "capital" or bos
+    let tok0 = if the_tokens.is_empty() {
+        bos_id
+    } else {
+        the_tokens[0]
+    }; // "The"
+    let tok1 = if the_tokens.len() > 1 {
+        the_tokens[1]
+    } else {
+        bos_id
+    }; // "capital" or bos
 
-    println!("  tokens used: tok0={} ({:?}), tok1={} ({:?})",
-        tok0, tok.token(tok0), tok1, tok.token(tok1));
+    println!(
+        "  tokens used: tok0={} ({:?}), tok1={} ({:?})",
+        tok0,
+        tok.token(tok0),
+        tok1,
+        tok.token(tok1)
+    );
 
     // Look up embeddings
     let embed_data = loaded.model.embedding_data();
@@ -254,7 +293,10 @@ fn attention_probe(gguf: &GgufFile, loaded: &ternary_rs::loader::LoadedModel) {
     println!("    Q(pos=0)·K(pos=1) = {dot_01_inter:.6}");
     println!("    Q(pos=1)·K(pos=0) = {dot_10_inter:.6}");
     println!("    Q(pos=1)·K(pos=1) = {dot_11_inter:.6}");
-    println!("    score variance: {:.6}", variance(&[dot_00_inter, dot_01_inter, dot_10_inter, dot_11_inter]));
+    println!(
+        "    score variance: {:.6}",
+        variance(&[dot_00_inter, dot_01_inter, dot_10_inter, dot_11_inter])
+    );
 
     // Halved RoPE: pairs (i, i+half)
     let q0_rope_halved = rope_halved(q0_h0, head_dim, config.rope_theta, 0);
@@ -272,7 +314,10 @@ fn attention_probe(gguf: &GgufFile, loaded: &ternary_rs::loader::LoadedModel) {
     println!("    Q(pos=0)·K(pos=1) = {dot_01_halved:.6}");
     println!("    Q(pos=1)·K(pos=0) = {dot_10_halved:.6}");
     println!("    Q(pos=1)·K(pos=1) = {dot_11_halved:.6}");
-    println!("    score variance: {:.6}", variance(&[dot_00_halved, dot_01_halved, dot_10_halved, dot_11_halved]));
+    println!(
+        "    score variance: {:.6}",
+        variance(&[dot_00_halved, dot_01_halved, dot_10_halved, dot_11_halved])
+    );
 
     // Without RoPE (baseline)
     let dot_00_none = dot_product(q0_h0, k0_h0) * scale;
@@ -285,7 +330,10 @@ fn attention_probe(gguf: &GgufFile, loaded: &ternary_rs::loader::LoadedModel) {
     println!("    Q(tok0)·K(tok1) = {dot_01_none:.6}");
     println!("    Q(tok1)·K(tok0) = {dot_10_none:.6}");
     println!("    Q(tok1)·K(tok1) = {dot_11_none:.6}");
-    println!("    score variance: {:.6}", variance(&[dot_00_none, dot_01_none, dot_10_none, dot_11_none]));
+    println!(
+        "    score variance: {:.6}",
+        variance(&[dot_00_none, dot_01_none, dot_10_none, dot_11_none])
+    );
 }
 
 /// Apply RoPE with halved convention: pairs (i, i+half) instead of (2i, 2i+1).

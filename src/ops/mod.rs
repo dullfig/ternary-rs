@@ -10,6 +10,6 @@
 //!
 //! - **Quantize** (`quantize`): Absmax 8-bit activation quantization.
 
-pub mod matmul;
 pub mod lut;
+pub mod matmul;
 pub mod quantize;

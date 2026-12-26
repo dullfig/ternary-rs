@@ -49,13 +49,13 @@ type Lut9 = [i32; 9];
 /// or 4 (the zero entry) for invalid/unused bit patterns.
 const PAIR_TO_LUT_INDEX: [usize; 16] = [
     // w1=00(-1): w0=00(-1), 01(0), 10(+1), 11(unused)
-    0, 3, 6, 4,  // 0b00_00, 0b00_01, 0b00_10, 0b00_11
+    0, 3, 6, 4, // 0b00_00, 0b00_01, 0b00_10, 0b00_11
     // w1=01(0): w0=00(-1), 01(0), 10(+1), 11(unused)
-    1, 4, 7, 4,  // 0b01_00, 0b01_01, 0b01_10, 0b01_11
+    1, 4, 7, 4, // 0b01_00, 0b01_01, 0b01_10, 0b01_11
     // w1=10(+1): w0=00(-1), 01(0), 10(+1), 11(unused)
-    2, 5, 8, 4,  // 0b10_00, 0b10_01, 0b10_10, 0b10_11
+    2, 5, 8, 4, // 0b10_00, 0b10_01, 0b10_10, 0b10_11
     // w1=11(unused)
-    4, 4, 4, 4,  // all unused → zero
+    4, 4, 4, 4, // all unused → zero
 ];
 
 /// Build the 9-entry LUT for a pair of activations.
@@ -65,12 +65,12 @@ fn build_lut9(a0: i32, a1: i32) -> Lut9 {
         -a0 - a1, // 0: (-1, -1)
         -a0,      // 1: (-1,  0)
         -a0 + a1, // 2: (-1, +1)
-             -a1, // 3: ( 0, -1)
-              0,  // 4: ( 0,  0)
-              a1, // 5: ( 0, +1)
-         a0 - a1, // 6: (+1, -1)
-         a0,      // 7: (+1,  0)
-         a0 + a1, // 8: (+1, +1)
+        -a1,      // 3: ( 0, -1)
+        0,        // 4: ( 0,  0)
+        a1,       // 5: ( 0, +1)
+        a0 - a1,  // 6: (+1, -1)
+        a0,       // 7: (+1,  0)
+        a0 + a1,  // 8: (+1, +1)
     ]
 }
 
@@ -94,10 +94,35 @@ pub fn lut_matvec(weights: &TernaryTensor, input: &[i8]) -> Vec<i32> {
 
 /// Single row dot product using LUT-9 kernel.
 ///
-/// Handles non-byte-aligned row starts by falling back to scalar
-/// for partial slots at the beginning, then processing pairs.
+/// Supports both 128-weight SIMD-interleaved blocks and sequential 2-bit rows.
 #[inline]
 fn lut_dot(weights: &TernaryTensor, row: usize, input: &[i8], cols: usize) -> i32 {
+    if weights.is_interleaved_128() {
+        let blocks_per_row = cols / crate::tensor::INTERLEAVE_WIDTH;
+        let row_byte_start = row * blocks_per_row * crate::tensor::INTERLEAVE_BYTES;
+        let data = weights.packed_data();
+        let mut acc: i32 = 0;
+
+        for b in 0..blocks_per_row {
+            let blk = &data[row_byte_start + b * 32..row_byte_start + (b + 1) * 32];
+            let x_blk = &input[b * 128..(b + 1) * 128];
+            for group in 0..4 {
+                let shift = 6 - group * 2;
+                let g_in = &x_blk[group * 32..(group + 1) * 32];
+                let mut lane = 0;
+                while lane < 32 {
+                    let w0_bits = (blk[lane] >> shift) & 0b11;
+                    let w1_bits = (blk[lane + 1] >> shift) & 0b11;
+                    let pair_bits = (w0_bits | (w1_bits << 2)) as usize;
+                    let lut = build_lut9(g_in[lane] as i32, g_in[lane + 1] as i32);
+                    acc += lut[PAIR_TO_LUT_INDEX[pair_bits]];
+                    lane += 2;
+                }
+            }
+        }
+        return acc;
+    }
+
     let (row_bytes, start_offset, _) = weights.row_bytes(row);
     let mut acc: i32 = 0;
     let mut col = 0;
@@ -109,7 +134,9 @@ fn lut_dot(weights: &TernaryTensor, row: usize, input: &[i8], cols: usize) -> i3
         let mut slots = [0u8; 4];
         let mut n_slots = 0;
         for slot in slot_start..4 {
-            if col + n_slots >= cols { break; }
+            if col + n_slots >= cols {
+                break;
+            }
             slots[n_slots] = (byte >> (slot * 2)) & 0b11;
             n_slots += 1;
         }
@@ -142,7 +169,7 @@ fn scalar_ternary_mul(weight_bits: u8, activation: i8) -> i32 {
     match weight_bits {
         0b00 => -(activation as i32),
         0b10 => activation as i32,
-        _    => 0,
+        _ => 0,
     }
 }
 
@@ -153,31 +180,34 @@ fn scalar_ternary_mul(weight_bits: u8, activation: i8) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tensor::Ternary;
     use crate::ops::matmul::ternary_matvec;
+    use crate::tensor::Ternary;
 
     fn weights_from_i8(values: &[i8], rows: usize, cols: usize) -> TernaryTensor {
-        let ternary: Vec<Ternary> = values.iter().map(|&v| match v {
-            -1 => Ternary::Neg,
-             0 => Ternary::Zero,
-             1 => Ternary::Pos,
-             _ => panic!("not ternary"),
-        }).collect();
+        let ternary: Vec<Ternary> = values
+            .iter()
+            .map(|&v| match v {
+                -1 => Ternary::Neg,
+                0 => Ternary::Zero,
+                1 => Ternary::Pos,
+                _ => panic!("not ternary"),
+            })
+            .collect();
         TernaryTensor::pack(&ternary, rows, cols)
     }
 
     #[test]
     fn lut9_values() {
         let lut = build_lut9(10, 20);
-        assert_eq!(lut[0], -30);  // (-1,-1): -10-20
-        assert_eq!(lut[1], -10);  // (-1, 0): -10
-        assert_eq!(lut[2],  10);  // (-1,+1): -10+20
-        assert_eq!(lut[3], -20);  // ( 0,-1):    -20
-        assert_eq!(lut[4],   0);  // ( 0, 0):      0
-        assert_eq!(lut[5],  20);  // ( 0,+1):    +20
-        assert_eq!(lut[6], -10);  // (+1,-1): +10-20
-        assert_eq!(lut[7],  10);  // (+1, 0): +10
-        assert_eq!(lut[8],  30);  // (+1,+1): +10+20
+        assert_eq!(lut[0], -30); // (-1,-1): -10-20
+        assert_eq!(lut[1], -10); // (-1, 0): -10
+        assert_eq!(lut[2], 10); // (-1,+1): -10+20
+        assert_eq!(lut[3], -20); // ( 0,-1):    -20
+        assert_eq!(lut[4], 0); // ( 0, 0):      0
+        assert_eq!(lut[5], 20); // ( 0,+1):    +20
+        assert_eq!(lut[6], -10); // (+1,-1): +10-20
+        assert_eq!(lut[7], 10); // (+1, 0): +10
+        assert_eq!(lut[8], 30); // (+1,+1): +10+20
     }
 
     #[test]
@@ -200,11 +230,7 @@ mod tests {
     /// LUT kernel must produce identical results to I2S kernel.
     #[test]
     fn lut_matches_i2s_aligned() {
-        let w = weights_from_i8(&[
-             1, -1,  0,  1,
-            -1,  0,  1, -1,
-             0,  1, -1,  0,
-        ], 3, 4);
+        let w = weights_from_i8(&[1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0], 3, 4);
         let x = vec![10i8, 20, 30, 40];
 
         let i2s_result = ternary_matvec(&w, &x);
@@ -215,9 +241,7 @@ mod tests {
     /// LUT kernel handles non-aligned column counts.
     #[test]
     fn lut_matches_i2s_unaligned() {
-        let w = weights_from_i8(&[
-            1, -1, 0, 1, -1,
-        ], 1, 5);
+        let w = weights_from_i8(&[1, -1, 0, 1, -1], 1, 5);
         let x = vec![10i8, 20, 30, 40, 50];
 
         let i2s_result = ternary_matvec(&w, &x);
@@ -240,9 +264,15 @@ mod tests {
     #[test]
     fn lut_all_nine_combos() {
         let weights_pairs: [(i8, i8); 9] = [
-            (-1, -1), (-1, 0), (-1, 1),
-            ( 0, -1), ( 0, 0), ( 0, 1),
-            ( 1, -1), ( 1, 0), ( 1, 1),
+            (-1, -1),
+            (-1, 0),
+            (-1, 1),
+            (0, -1),
+            (0, 0),
+            (0, 1),
+            (1, -1),
+            (1, 0),
+            (1, 1),
         ];
 
         for &(w0, w1) in &weights_pairs {
@@ -258,11 +288,7 @@ mod tests {
     /// Multi-row LUT correctness.
     #[test]
     fn lut_multi_row() {
-        let w = weights_from_i8(&[
-             1,  0,  0,  0,
-             0,  1,  0,  0,
-            -1, -1, -1, -1,
-        ], 3, 4);
+        let w = weights_from_i8(&[1, 0, 0, 0, 0, 1, 0, 0, -1, -1, -1, -1], 3, 4);
         let x = vec![5i8, 10, 15, 20];
 
         let i2s_result = ternary_matvec(&w, &x);
@@ -276,7 +302,11 @@ mod tests {
         let cols = 512;
         let rows = 64;
         let w_vals: Vec<i8> = (0..rows * cols)
-            .map(|i| match i % 3 { 0 => 1, 1 => -1, _ => 0 })
+            .map(|i| match i % 3 {
+                0 => 1,
+                1 => -1,
+                _ => 0,
+            })
             .collect();
         let w = weights_from_i8(&w_vals, rows, cols);
         let x: Vec<i8> = (0..cols).map(|i| (i % 127) as i8).collect();

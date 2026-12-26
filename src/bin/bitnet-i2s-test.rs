@@ -24,19 +24,28 @@ fn main() {
 
     // Load the embedding table and attn_norm for layer 0
     let embedding = gguf.load_float("token_embd.weight").expect("embedding");
-    let attn_norm_w = gguf.load_float("blk.0.attn_norm.weight").expect("attn_norm");
+    let attn_norm_w = gguf
+        .load_float("blk.0.attn_norm.weight")
+        .expect("attn_norm");
     let attn_norm = RmsNorm::new(attn_norm_w.data().to_vec(), config.rms_norm_eps);
 
     let embed_dim = config.embedding_dim as usize;
 
     // Get raw tensor data for blk.0.attn_q.weight
-    let q_info = gguf.tensor_info("blk.0.attn_q.weight").expect("no q tensor");
+    let q_info = gguf
+        .tensor_info("blk.0.attn_q.weight")
+        .expect("no q tensor");
     let q_data = gguf.read_tensor_data_pub(q_info).expect("read q data");
     let q_n_elements = q_info.n_elements;
     let q_rows = q_info.shape[0];
     let q_cols = q_info.shape[1];
-    println!("Q tensor: {}x{}, {} elements, {} bytes of data",
-        q_rows, q_cols, q_n_elements, q_data.len());
+    println!(
+        "Q tensor: {}x{}, {} elements, {} bytes of data",
+        q_rows,
+        q_cols,
+        q_n_elements,
+        q_data.len()
+    );
 
     // Extract scale (last 4 bytes)
     let packed_bytes = (q_n_elements as usize).div_ceil(4);
@@ -56,8 +65,10 @@ fn main() {
     let normed = attn_norm.forward(emb);
 
     println!("\nNormalized embedding first 8: {:?}", &normed[..8]);
-    println!("Normalized embedding L2 norm: {:.4}",
-        normed.iter().map(|x| x * x).sum::<f32>().sqrt());
+    println!(
+        "Normalized embedding L2 norm: {:.4}",
+        normed.iter().map(|x| x * x).sum::<f32>().sqrt()
+    );
 
     // GGUF TQ2 remap: 0→Neg(-1), 1→Zero(0), 2→Pos(+1), 3→Zero(0)
     let remap = |code: u8| -> Ternary {
@@ -70,19 +81,47 @@ fn main() {
 
     // === Interpretation A: Interleaved, high bits first (CURRENT) ===
     let q_a = unpack_interleaved_high(&q_data, q_n_elements as usize, &remap);
-    test_interpretation("A: interleaved, high-first", &q_a, q_rows, q_cols, scale, &normed);
+    test_interpretation(
+        "A: interleaved, high-first",
+        &q_a,
+        q_rows,
+        q_cols,
+        scale,
+        &normed,
+    );
 
     // === Interpretation B: Sequential, low bits first ===
     let q_b = unpack_sequential_low(&q_data, q_n_elements as usize, &remap);
-    test_interpretation("B: sequential, low-first", &q_b, q_rows, q_cols, scale, &normed);
+    test_interpretation(
+        "B: sequential, low-first",
+        &q_b,
+        q_rows,
+        q_cols,
+        scale,
+        &normed,
+    );
 
     // === Interpretation C: Interleaved, low bits first ===
     let q_c = unpack_interleaved_low(&q_data, q_n_elements as usize, &remap);
-    test_interpretation("C: interleaved, low-first", &q_c, q_rows, q_cols, scale, &normed);
+    test_interpretation(
+        "C: interleaved, low-first",
+        &q_c,
+        q_rows,
+        q_cols,
+        scale,
+        &normed,
+    );
 
     // === Interpretation D: Sequential, high bits first ===
     let q_d = unpack_sequential_high(&q_data, q_n_elements as usize, &remap);
-    test_interpretation("D: sequential, high-first", &q_d, q_rows, q_cols, scale, &normed);
+    test_interpretation(
+        "D: sequential, high-first",
+        &q_d,
+        q_rows,
+        q_cols,
+        scale,
+        &normed,
+    );
 }
 
 fn test_interpretation(
@@ -118,10 +157,16 @@ fn test_interpretation(
         head_norms.push(norm);
     }
     let mean_norm = head_norms.iter().sum::<f32>() / head_norms.len() as f32;
-    let norm_std = (head_norms.iter().map(|n| (n - mean_norm).powi(2)).sum::<f32>()
-        / head_norms.len() as f32).sqrt();
-    println!("    head norms: mean={mean_norm:.2}, std={norm_std:.2}, cv={:.3}",
-        norm_std / mean_norm);
+    let norm_std = (head_norms
+        .iter()
+        .map(|n| (n - mean_norm).powi(2))
+        .sum::<f32>()
+        / head_norms.len() as f32)
+        .sqrt();
+    println!(
+        "    head norms: mean={mean_norm:.2}, std={norm_std:.2}, cv={:.3}",
+        norm_std / mean_norm
+    );
 }
 
 fn unpack_interleaved_high(data: &[u8], n: usize, remap: &dyn Fn(u8) -> Ternary) -> Vec<Ternary> {
@@ -134,7 +179,7 @@ fn unpack_interleaved_high(data: &[u8], n: usize, remap: &dyn Fn(u8) -> Ternary)
         let vs = bi * QK;
         for p in 0..BPB {
             let b = data[bs + p];
-            vals[vs + p]      = remap((b >> 6) & 0x03);
+            vals[vs + p] = remap((b >> 6) & 0x03);
             vals[vs + p + 32] = remap((b >> 4) & 0x03);
             vals[vs + p + 64] = remap((b >> 2) & 0x03);
             vals[vs + p + 96] = remap(b & 0x03);
@@ -164,7 +209,7 @@ fn unpack_interleaved_low(data: &[u8], n: usize, remap: &dyn Fn(u8) -> Ternary) 
         let vs = bi * QK;
         for p in 0..BPB {
             let b = data[bs + p];
-            vals[vs + p]      = remap(b & 0x03);
+            vals[vs + p] = remap(b & 0x03);
             vals[vs + p + 32] = remap((b >> 2) & 0x03);
             vals[vs + p + 64] = remap((b >> 4) & 0x03);
             vals[vs + p + 96] = remap((b >> 6) & 0x03);

@@ -13,19 +13,20 @@
 //!
 //! ## Design constraints
 //!
-//! - Zero `unsafe` (SIMD via safe abstractions, with unsafe gated behind cfg)
+//! - Guarded `unsafe` only for documented SIMD and byte-reinterpretation helpers
+//! - F32 activations; f16 is permitted for weight storage, not intermediate activations
 //! - No external ML framework dependencies
 //! - GGUF model loading (same format as BitNet.cpp / llama.cpp)
 
-pub mod tensor;
-pub mod ops;
 pub mod compute;
-pub mod layers;
 pub mod gguf;
-pub mod tokenizer;
+pub mod layers;
 pub mod loader;
+pub mod ops;
+pub mod tensor;
+pub mod tokenizer;
 
-pub use tensor::{TernaryTensor, ActivationTensor, Ternary};
-pub use gguf::{GgufFile, GgufError, GgmlType, TensorInfo, ModelConfig, MetadataValue};
-pub use tokenizer::Tokenizer;
+pub use gguf::{GgmlType, GgufError, GgufFile, MetadataValue, ModelConfig, TensorInfo};
 pub use loader::{load_model, LoadedModel};
+pub use tensor::{ActivationTensor, Ternary, TernaryTensor};
+pub use tokenizer::Tokenizer;

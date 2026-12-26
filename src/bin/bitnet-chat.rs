@@ -106,7 +106,9 @@ fn main() {
     let is_instruct = model_name.to_lowercase().contains("instruct")
         || model_name.to_lowercase().contains("chat");
     if is_instruct {
-        eprintln!("Chat mode: instruct model detected, wrapping with <|user|>/<|assistant|> template");
+        eprintln!(
+            "Chat mode: instruct model detected, wrapping with <|user|>/<|assistant|> template"
+        );
     }
 
     // Pre-allocate KV cache for the full session
@@ -176,9 +178,9 @@ fn main() {
             }
         }
 
-        // Prefill the input
+        // Prefill the input (batched GEMM + project only last token logits)
         let prefill_start = Instant::now();
-        let prefill_logits = model.forward_cached(&input_tokens, &mut cache);
+        let last_logits = model.forward_cached_last(&input_tokens, &mut cache);
         let prefill_time = prefill_start.elapsed();
         total_tokens += n_input;
 
@@ -196,9 +198,7 @@ fn main() {
         let mut sampler = ternary_rs::layers::sampler::Sampler::new(sampler_config, seed);
 
         // Sample first token from prefill
-        let last_logits_start = (n_input - 1) * model.vocab_size();
-        let last_logits = &prefill_logits[last_logits_start..last_logits_start + model.vocab_size()];
-        let mut next_token = sampler.sample(last_logits);
+        let mut next_token = sampler.sample(&last_logits);
 
         eprintln!(
             "[prefill: {} tokens in {:.1}ms | {:.0} tok/s]",
