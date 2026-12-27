@@ -24,7 +24,7 @@ The result: 16x weight compression (2 bits vs 32), dramatically reduced memory b
 - **Multi-core AVX2** — interleaved 128-weight blocks, fused projections, and batched prefill
 - **VRAM-resident GPU inference** — WGSL transformer layers and KV cache, one submission per decode step
 - **KV cache and cached generation** — zero-allocation CPU decode workspace
-- **280 tests**, including direct GPU/CPU cached-forward equivalence
+- **281 tests**, including direct GPU/CPU cached-forward equivalence
 
 ## Quick start
 

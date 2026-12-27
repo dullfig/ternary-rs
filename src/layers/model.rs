@@ -1095,6 +1095,25 @@ mod tests {
         .expect("aligned test model should support GPU residency");
 
         let prompt = [1u32, 7, 23, 61];
+        let mut cpu_all_cache = cpu_model.create_kv_cache(16);
+        let mut gpu_all_cache = gpu_model.create_kv_cache(16);
+        let expected_all = cpu_model.forward_cached(&prompt, &mut cpu_all_cache);
+        let actual_all = gpu_runner.forward_cached(
+            gpu_model.embedding.data(),
+            &prompt,
+            &mut gpu_all_cache,
+            false,
+        );
+        let max_diff = expected_all
+            .iter()
+            .zip(actual_all.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 2e-3,
+            "GPU/CPU all-token prefill max difference: {max_diff}"
+        );
+
         let mut cpu_cache = cpu_model.create_kv_cache(16);
         let mut gpu_cache = gpu_model.create_kv_cache(16);
         let expected = cpu_model.forward_cached_last(&prompt, &mut cpu_cache);

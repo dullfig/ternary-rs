@@ -2169,3 +2169,42 @@ fn upload_uniform<T: Copy>(
     }
     buf
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tensor::{Ternary, TernaryTensor};
+
+    #[test]
+    fn fused_packing_preserves_weights_and_sibling_scales() {
+        let pack = |salt: u8, scale: f32| {
+            let values: Vec<Ternary> = (0..8 * 128)
+                .map(|i| match (i as u8 + salt) % 3 {
+                    0 => Ternary::Neg,
+                    1 => Ternary::Zero,
+                    _ => Ternary::Pos,
+                })
+                .collect();
+            BitLinear::new(TernaryTensor::pack(&values, 8, 128), scale)
+        };
+        let q = pack(0, 0.01);
+        let k = pack(1, 0.02);
+        let v = pack(2, 0.04);
+        let (packed, scales, rows) = pack_fused_projections(&[&q, &k, &v]);
+
+        let expected_packed: Vec<u8> = [&q, &k, &v]
+            .into_iter()
+            .flat_map(|p| p.weights().packed_data().iter().copied())
+            .collect();
+        assert_eq!(packed, expected_packed);
+        assert_eq!(
+            scales,
+            [0.01; 2]
+                .into_iter()
+                .chain([0.02; 2])
+                .chain([0.04; 2])
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(rows, 24);
+    }
+}

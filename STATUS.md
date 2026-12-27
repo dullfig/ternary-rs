@@ -26,12 +26,13 @@ Last verified: 2026-12-26, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
 
 ## Verification
 
-- `cargo test --release -- --test-threads=1`: **280 passed**.
+- `cargo test --release -- --test-threads=1`: **281 passed**.
 - `cargo test --no-default-features --release --lib`: **270 passed**.
 - `cargo clippy --lib --bins -- -D warnings`: clean, with and without GPU.
 - Direct GPU-resident vs AVX2 cached prefill/decode regression covers grouped
   query attention, distinct projection scales, sub-norms, RoPE, ReLU²,
-  residuals, and a tied output head.
+  residuals, all-token prefill logits, and a tied output head. Fused packing
+  and sibling-scale preservation also have a deterministic regression.
 - Synthetic 2B end-to-end comparison reports CPU/GPU logit max absolute
   difference; it is not a real-model quality or correctness evaluation.
 
