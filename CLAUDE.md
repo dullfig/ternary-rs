@@ -64,7 +64,7 @@ Pure-Rust 1.58-bit inference engine. Ternary weights {-1, 0, +1}, zero multiplic
 
 ## Testing
 
-280 tests covering: bit packing roundtrips, I2S correctness, LUT-vs-I2S equivalence (exhaustive 9-combo), sub-byte alignment, quantization fidelity, layer forward passes, compression ratio, f16/bf16 conversion (normals/subnormals/inf/NaN), GGUF header/metadata/tensor parsing, TQ1_0 base-3 decode, TQ2_0 remap, RoPE properties (identity at pos 0, magnitude preservation, relative position, frequency hierarchy), softmax stability, GQA head grouping, causal masking, SiLU activation, SwiGLU gating, residual connections, full model forward pass with tied/untied embeddings.
+281 tests covering: bit packing roundtrips, I2S correctness, LUT-vs-I2S equivalence (exhaustive 9-combo), sub-byte alignment, quantization fidelity, layer forward passes, compression ratio, f16/bf16 conversion (normals/subnormals/inf/NaN), GGUF header/metadata/tensor parsing, TQ1_0 base-3 decode, TQ2_0 remap, RoPE properties (identity at pos 0, magnitude preservation, relative position, frequency hierarchy), softmax stability, GQA head grouping, causal masking, SiLU activation, SwiGLU gating, residual connections, full model forward pass with tied/untied embeddings.
 
 ## Roadmap
 
@@ -78,7 +78,8 @@ Pure-Rust 1.58-bit inference engine. Ternary weights {-1, 0, +1}, zero multiplic
 - [x] Multi-core AVX2 ternary kernel
 - [x] VRAM-resident WGSL full-model GPU inference
 - [x] Wire GGUF loader → TransformerModel construction (load_model helper)
-- [ ] GPU projection fusion and prefill optimization to surpass AVX2
+- [x] GPU projection fusion and initial prefill optimization (synthetic benchmark)
+- [ ] Real-GGUF numerical/quality validation and broader backend benchmarking
 - [ ] AVX-512 and ARM NEON kernels via std::arch
 - [ ] Engine trait matching SharedEngine interface
 

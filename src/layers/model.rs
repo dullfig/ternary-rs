@@ -1019,8 +1019,8 @@ mod tests {
         };
 
         let vocab_size = 128;
-        let embed_dim = 128;
-        let n_heads = 1;
+        let embed_dim = 256;
+        let n_heads = 2;
         let n_kv_heads = 1;
         let head_dim = embed_dim / n_heads;
         let kv_dim = n_kv_heads * head_dim;
@@ -1036,7 +1036,7 @@ mod tests {
             let values: Vec<i8> = (0..rows * cols)
                 .map(|i| ((i * 17 + salt * 13) % 3) as i8 - 1)
                 .collect();
-            make_bitlinear(&values, rows, cols, 0.02)
+            make_bitlinear(&values, rows, cols, 0.01 + salt as f32 * 0.003)
         };
         let build_blocks = || {
             let mut blocks = Vec::new();
@@ -1084,7 +1084,7 @@ mod tests {
             OutputProjection::TiedEmbedding,
         );
         gpu_model.set_backend(Arc::new(gpu));
-        let mut gpu_runner = crate::compute::gpu_model::GpuModelRunner::try_new(
+        let gpu_runner = crate::compute::gpu_model::GpuModelRunner::try_new(
             gpu_model.embedding.data(),
             &gpu_model.blocks,
             &gpu_model.final_norm,
@@ -1095,6 +1095,25 @@ mod tests {
         .expect("aligned test model should support GPU residency");
 
         let prompt = [1u32, 7, 23, 61];
+        let mut cpu_all_cache = cpu_model.create_kv_cache(16);
+        let mut gpu_all_cache = gpu_model.create_kv_cache(16);
+        let expected_all = cpu_model.forward_cached(&prompt, &mut cpu_all_cache);
+        let actual_all = gpu_runner.forward_cached(
+            gpu_model.embedding.data(),
+            &prompt,
+            &mut gpu_all_cache,
+            false,
+        );
+        let max_diff = expected_all
+            .iter()
+            .zip(actual_all.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 2e-3,
+            "GPU/CPU all-token prefill max difference: {max_diff}"
+        );
+
         let mut cpu_cache = cpu_model.create_kv_cache(16);
         let mut gpu_cache = gpu_model.create_kv_cache(16);
         let expected = cpu_model.forward_cached_last(&prompt, &mut cpu_cache);
