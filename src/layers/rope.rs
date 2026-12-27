@@ -56,7 +56,10 @@ impl RoPE {
 
     /// Create a RoPE layer with the specified layout.
     pub fn with_layout(dim: usize, base: f32, layout: RoPELayout) -> Self {
-        assert!(dim > 0 && dim.is_multiple_of(2), "RoPE dim must be positive and even");
+        assert!(
+            dim > 0 && dim.is_multiple_of(2),
+            "RoPE dim must be positive and even"
+        );
         assert!(base > 0.0, "RoPE base must be positive");
 
         let half = dim / 2;
@@ -64,7 +67,11 @@ impl RoPE {
             .map(|i| 1.0 / base.powf(2.0 * i as f32 / dim as f32))
             .collect();
 
-        Self { dim, inv_freq, layout }
+        Self {
+            dim,
+            inv_freq,
+            layout,
+        }
     }
 
     /// Dimension this RoPE layer was created for.
@@ -164,12 +171,7 @@ impl RoPE {
     /// `input` is a flat slice of `seq_len * dim` values.
     /// Position `i` gets `start_pos + i` as its sequence position.
     /// Returns the rotated sequence as a flat Vec.
-    pub fn forward_sequence(
-        &self,
-        input: &[f32],
-        seq_len: usize,
-        start_pos: usize,
-    ) -> Vec<f32> {
+    pub fn forward_sequence(&self, input: &[f32], seq_len: usize, start_pos: usize) -> Vec<f32> {
         let total = seq_len * self.dim;
         assert_eq!(input.len(), total, "input length must equal seq_len * dim");
 
@@ -177,13 +179,121 @@ impl RoPE {
         for t in 0..seq_len {
             let start = t * self.dim;
             let end = start + self.dim;
-            self.forward_into(
-                &input[start..end],
-                start_pos + t,
-                &mut output[start..end],
-            );
+            self.forward_into(&input[start..end], start_pos + t, &mut output[start..end]);
         }
         output
+    }
+
+    /// Apply RoPE to multiple heads in-place at `seq_pos`, computing `(cos, sin)` only once!
+    pub fn apply_heads_in_place(&self, heads_buf: &mut [f32], n_heads: usize, seq_pos: usize) {
+        assert_eq!(heads_buf.len(), n_heads * self.dim);
+        if seq_pos == 0 || n_heads == 0 {
+            return;
+        }
+        let half = self.dim / 2;
+        let pos = seq_pos as f32;
+
+        // Fast stack path for standard head_dim <= 256 (half <= 128)
+        let mut cos_stack = [0.0f32; 128];
+        let mut sin_stack = [0.0f32; 128];
+        let mut cos_heap = Vec::new();
+        let mut sin_heap = Vec::new();
+
+        let (cos_tab, sin_tab): (&mut [f32], &mut [f32]) = if half <= 128 {
+            (&mut cos_stack[..half], &mut sin_stack[..half])
+        } else {
+            cos_heap.resize(half, 0.0);
+            sin_heap.resize(half, 0.0);
+            (&mut cos_heap[..], &mut sin_heap[..])
+        };
+
+        for (i, &freq) in self.inv_freq.iter().enumerate() {
+            let (s, c) = (pos * freq).sin_cos();
+            cos_tab[i] = c;
+            sin_tab[i] = s;
+        }
+
+        self.rotate_heads_with_tables(heads_buf, n_heads, cos_tab, sin_tab);
+    }
+
+    /// Apply RoPE to both Q and K head buffers in-place at `seq_pos`, sharing a single `(cos, sin)` table computation.
+    pub fn apply_qk_in_place(
+        &self,
+        q_buf: &mut [f32],
+        n_q_heads: usize,
+        k_buf: &mut [f32],
+        n_k_heads: usize,
+        seq_pos: usize,
+    ) {
+        assert_eq!(q_buf.len(), n_q_heads * self.dim);
+        assert_eq!(k_buf.len(), n_k_heads * self.dim);
+        if seq_pos == 0 {
+            return;
+        }
+        let half = self.dim / 2;
+        let pos = seq_pos as f32;
+
+        let mut cos_stack = [0.0f32; 128];
+        let mut sin_stack = [0.0f32; 128];
+        let mut cos_heap = Vec::new();
+        let mut sin_heap = Vec::new();
+
+        let (cos_tab, sin_tab): (&mut [f32], &mut [f32]) = if half <= 128 {
+            (&mut cos_stack[..half], &mut sin_stack[..half])
+        } else {
+            cos_heap.resize(half, 0.0);
+            sin_heap.resize(half, 0.0);
+            (&mut cos_heap[..], &mut sin_heap[..])
+        };
+
+        for (i, &freq) in self.inv_freq.iter().enumerate() {
+            let (s, c) = (pos * freq).sin_cos();
+            cos_tab[i] = c;
+            sin_tab[i] = s;
+        }
+
+        self.rotate_heads_with_tables(q_buf, n_q_heads, cos_tab, sin_tab);
+        self.rotate_heads_with_tables(k_buf, n_k_heads, cos_tab, sin_tab);
+    }
+
+    #[inline]
+    fn rotate_heads_with_tables(
+        &self,
+        buf: &mut [f32],
+        n_heads: usize,
+        cos_tab: &[f32],
+        sin_tab: &[f32],
+    ) {
+        let half = self.dim / 2;
+        match self.layout {
+            RoPELayout::Interleaved => {
+                for h in 0..n_heads {
+                    let head = &mut buf[h * self.dim..(h + 1) * self.dim];
+                    for i in 0..half {
+                        let c = cos_tab[i];
+                        let s = sin_tab[i];
+                        let x0 = head[2 * i];
+                        let x1 = head[2 * i + 1];
+                        head[2 * i] = x0 * c - x1 * s;
+                        head[2 * i + 1] = x0 * s + x1 * c;
+                    }
+                }
+            }
+            RoPELayout::Halved => {
+                for h in 0..n_heads {
+                    let head = &mut buf[h * self.dim..(h + 1) * self.dim];
+                    let (lo, hi) = head.split_at_mut(half);
+                    for i in 0..half {
+                        let c = cos_tab[i];
+                        let s = sin_tab[i];
+                        let x0 = lo[i];
+                        let x1 = hi[i];
+                        lo[i] = x0 * c - x1 * s;
+                        hi[i] = x0 * s + x1 * c;
+                    }
+                }
+            }
+        }
     }
 
     /// Precomputed inverse frequencies (exposed for debugging/testing).
@@ -194,7 +304,13 @@ impl RoPE {
 
 impl std::fmt::Debug for RoPE {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "RoPE(dim={}, n_freqs={}, {:?})", self.dim, self.inv_freq.len(), self.layout)
+        write!(
+            f,
+            "RoPE(dim={}, n_freqs={}, {:?})",
+            self.dim,
+            self.inv_freq.len(),
+            self.layout
+        )
     }
 }
 
@@ -308,11 +424,15 @@ mod tests {
 
         // Outputs at different positions must differ
         assert!(
-            out0.iter().zip(out1.iter()).any(|(a, b)| (a - b).abs() > 1e-6),
+            out0.iter()
+                .zip(out1.iter())
+                .any(|(a, b)| (a - b).abs() > 1e-6),
             "pos 0 and pos 1 should differ"
         );
         assert!(
-            out1.iter().zip(out100.iter()).any(|(a, b)| (a - b).abs() > 1e-6),
+            out1.iter()
+                .zip(out100.iter())
+                .any(|(a, b)| (a - b).abs() > 1e-6),
             "pos 1 and pos 100 should differ"
         );
     }
@@ -507,7 +627,9 @@ mod tests {
         let out0 = rope.forward(&input, 0);
         let out1 = rope.forward(&input, 1);
         assert!(
-            out0.iter().zip(out1.iter()).any(|(a, b)| (a - b).abs() > 1e-6),
+            out0.iter()
+                .zip(out1.iter())
+                .any(|(a, b)| (a - b).abs() > 1e-6),
             "halved: pos 0 and pos 1 should differ"
         );
     }
@@ -545,7 +667,10 @@ mod tests {
         let out_halved = halved.forward(&input, 5);
 
         assert!(
-            out_inter.iter().zip(out_halved.iter()).any(|(a, b)| (a - b).abs() > 1e-4),
+            out_inter
+                .iter()
+                .zip(out_halved.iter())
+                .any(|(a, b)| (a - b).abs() > 1e-4),
             "interleaved and halved should produce different outputs"
         );
     }

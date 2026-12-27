@@ -81,8 +81,16 @@ impl KvCache {
     /// These should already have RoPE applied (for keys).
     pub fn append(&mut self, keys: &[f32], values: &[f32]) {
         let kv_dim = self.kv_dim();
-        assert_eq!(keys.len() % kv_dim, 0, "keys length must be multiple of kv_dim");
-        assert_eq!(keys.len(), values.len(), "keys and values must have same length");
+        assert_eq!(
+            keys.len() % kv_dim,
+            0,
+            "keys length must be multiple of kv_dim"
+        );
+        assert_eq!(
+            keys.len(),
+            values.len(),
+            "keys and values must have same length"
+        );
 
         let n_new = keys.len() / kv_dim;
         assert!(
@@ -143,6 +151,19 @@ impl KvCache {
         self.len = 0;
     }
 
+    /// Advance cached sequence length metadata when KV data lives in GPU VRAM.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn advance_gpu_len(&mut self, n_new: usize) {
+        assert!(
+            self.len + n_new <= self.max_seq_len,
+            "KV cache overflow: {} + {} > {}",
+            self.len,
+            n_new,
+            self.max_seq_len
+        );
+        self.len += n_new;
+    }
+
     /// Memory usage in bytes.
     pub fn memory_bytes(&self) -> usize {
         self.k_cache.len() * 4 + self.v_cache.len() * 4
@@ -163,10 +184,76 @@ impl std::fmt::Debug for KvCache {
     }
 }
 
+/// Scratch buffers used inside a single transformer block decode step.
+#[derive(Default)]
+pub struct LayerScratch {
+    pub normed: Vec<f32>,
+    pub sublayer_out: Vec<f32>,
+    pub q_i8: Vec<i8>,
+    pub qkv: Vec<f32>,
+    pub attn_heads: Vec<f32>,
+    pub scores: Vec<f32>,
+    pub gate_up: Vec<f32>,
+}
+
+/// Reusable workspace for zero-allocation single-token decode across all layers.
+#[derive(Default)]
+pub struct DecodeWorkspace {
+    pub hidden: Vec<f32>,
+    pub final_normed: Vec<f32>,
+    pub scratch: LayerScratch,
+}
+
+impl DecodeWorkspace {
+    /// Ensure scratch buffers are sized for the given model dimensions (allocates at most once).
+    pub fn ensure_capacity(
+        &mut self,
+        embed_dim: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        intermediate: usize,
+        max_seq_len: usize,
+    ) {
+        let max_in = embed_dim.max(q_dim).max(intermediate);
+        if self.hidden.len() < embed_dim {
+            self.hidden.resize(embed_dim, 0.0);
+        }
+        if self.final_normed.len() < embed_dim {
+            self.final_normed.resize(embed_dim, 0.0);
+        }
+        let s = &mut self.scratch;
+        if s.normed.len() < embed_dim {
+            s.normed.resize(embed_dim, 0.0);
+        }
+        if s.sublayer_out.len() < embed_dim {
+            s.sublayer_out.resize(embed_dim, 0.0);
+        }
+        if s.q_i8.len() < max_in {
+            s.q_i8.resize(max_in, 0);
+        }
+        let qkv_len = q_dim + 2 * kv_dim;
+        if s.qkv.len() < qkv_len {
+            s.qkv.resize(qkv_len, 0.0);
+        }
+        if s.attn_heads.len() < q_dim {
+            s.attn_heads.resize(q_dim, 0.0);
+        }
+        if s.scores.len() < max_seq_len {
+            s.scores.resize(max_seq_len, 0.0);
+        }
+        let gate_up_len = 2 * intermediate;
+        if s.gate_up.len() < gate_up_len {
+            s.gate_up.resize(gate_up_len, 0.0);
+        }
+    }
+}
+
 /// A complete KV cache for all layers of a transformer model.
 pub struct ModelKvCache {
     /// Per-layer KV caches.
     layers: Vec<KvCache>,
+    /// Reusable scratch workspace so single-token decode makes zero heap allocations per layer.
+    workspace: DecodeWorkspace,
 }
 
 impl ModelKvCache {
@@ -175,7 +262,16 @@ impl ModelKvCache {
         let layers = (0..n_layers)
             .map(|_| KvCache::new(n_kv_heads, head_dim, max_seq_len))
             .collect();
-        Self { layers }
+        Self {
+            layers,
+            workspace: DecodeWorkspace::default(),
+        }
+    }
+
+    /// Split borrow of per-layer KV caches and the shared decode scratch workspace.
+    #[inline]
+    pub fn layers_and_workspace_mut(&mut self) -> (&mut [KvCache], &mut DecodeWorkspace) {
+        (&mut self.layers, &mut self.workspace)
     }
 
     /// Get the cache for a specific layer.
@@ -202,6 +298,20 @@ impl ModelKvCache {
     pub fn clear(&mut self) {
         for cache in &mut self.layers {
             cache.clear();
+        }
+    }
+
+    /// Maximum sequence length configured for this cache.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn max_seq_len(&self) -> usize {
+        self.layers.first().map(|c| c.max_seq_len()).unwrap_or(0)
+    }
+
+    /// Advance all layers' sequence length counters after a GPU-resident forward pass.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn advance_gpu_seq_len(&mut self, n_new: usize) {
+        for cache in &mut self.layers {
+            cache.advance_gpu_len(n_new);
         }
     }
 
@@ -354,7 +464,8 @@ mod tests {
         let kv_dim = mc.layer(0).kv_dim();
 
         // Append to layer 0 only
-        mc.layer_mut(0).append(&vec![1.0; kv_dim], &vec![2.0; kv_dim]);
+        mc.layer_mut(0)
+            .append(&vec![1.0; kv_dim], &vec![2.0; kv_dim]);
         assert_eq!(mc.layer(0).len(), 1);
         assert_eq!(mc.layer(1).len(), 0);
         assert_eq!(mc.layer(2).len(), 0);
@@ -366,7 +477,8 @@ mod tests {
         let kv_dim = mc.layer(0).kv_dim();
 
         for i in 0..3 {
-            mc.layer_mut(i).append(&vec![1.0; kv_dim], &vec![2.0; kv_dim]);
+            mc.layer_mut(i)
+                .append(&vec![1.0; kv_dim], &vec![2.0; kv_dim]);
         }
         assert_eq!(mc.layer(0).len(), 1);
 

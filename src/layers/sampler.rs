@@ -126,7 +126,10 @@ impl Sampler {
         }
 
         // 1. Apply temperature
-        let mut scaled: Vec<f32> = logits.iter().map(|&l| l / self.config.temperature).collect();
+        let mut scaled: Vec<f32> = logits
+            .iter()
+            .map(|&l| l / self.config.temperature)
+            .collect();
 
         // 2. Convert to probabilities via softmax
         softmax_inplace(&mut scaled);
@@ -195,7 +198,10 @@ impl Sampler {
             return (idx as u32, probs[idx]);
         }
 
-        let mut scaled: Vec<f32> = logits.iter().map(|&l| l / self.config.temperature).collect();
+        let mut scaled: Vec<f32> = logits
+            .iter()
+            .map(|&l| l / self.config.temperature)
+            .collect();
         softmax_inplace(&mut scaled);
 
         let token = self.sample_from_probs(&scaled);
@@ -415,7 +421,11 @@ mod tests {
         for _ in 0..200 {
             seen.insert(sampler.sample(&logits));
         }
-        assert_eq!(seen.len(), 4, "top_p=1.0 with equal logits should sample all tokens");
+        assert_eq!(
+            seen.len(),
+            4,
+            "top_p=1.0 with equal logits should sample all tokens"
+        );
     }
 
     // -- Temperature --

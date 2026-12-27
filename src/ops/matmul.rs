@@ -16,7 +16,7 @@
 //! the corresponding 4 activations. This amortizes the byte load
 //! and bit-shift overhead.
 
-use crate::tensor::{TernaryTensor, ActivationTensor};
+use crate::tensor::{ActivationTensor, TernaryTensor};
 
 /// Ternary matrix-vector product: y = W · x.
 ///
@@ -41,10 +41,35 @@ pub fn ternary_matvec(weights: &TernaryTensor, input: &[i8]) -> Vec<i32> {
 
 /// Single row dot product using I2S byte-level unpacking.
 ///
-/// Processes up to 4 weights per byte: extract 2-bit pairs, conditional add/sub.
-/// Handles non-byte-aligned row starts via `start_offset`.
+/// Supports both 128-weight SIMD-interleaved blocks and sequential 2-bit rows
+/// (including non-byte-aligned row starts via `start_offset`).
 #[inline]
-fn ternary_dot_i2s(weights: &TernaryTensor, row: usize, input: &[i8], cols: usize) -> i32 {
+pub(crate) fn ternary_dot_i2s(
+    weights: &TernaryTensor,
+    row: usize,
+    input: &[i8],
+    cols: usize,
+) -> i32 {
+    if weights.is_interleaved_128() {
+        let blocks_per_row = cols / crate::tensor::INTERLEAVE_WIDTH;
+        let row_byte_start = row * blocks_per_row * crate::tensor::INTERLEAVE_BYTES;
+        let data = weights.packed_data();
+        let mut acc: i32 = 0;
+
+        for b in 0..blocks_per_row {
+            let blk = &data[row_byte_start + b * 32..row_byte_start + (b + 1) * 32];
+            let x_blk = &input[b * 128..(b + 1) * 128];
+            for lane in 0..32 {
+                let byte = blk[lane];
+                acc += ternary_mul_i8((byte >> 6) & 0b11, x_blk[lane]);
+                acc += ternary_mul_i8((byte >> 4) & 0b11, x_blk[lane + 32]);
+                acc += ternary_mul_i8((byte >> 2) & 0b11, x_blk[lane + 64]);
+                acc += ternary_mul_i8(byte & 0b11, x_blk[lane + 96]);
+            }
+        }
+        return acc;
+    }
+
     let (row_bytes, start_offset, _vals_in_last) = weights.row_bytes(row);
     let mut acc: i32 = 0;
     let mut col = 0;
@@ -54,7 +79,9 @@ fn ternary_dot_i2s(weights: &TernaryTensor, row: usize, input: &[i8], cols: usiz
         let slot_start = if byte_i == 0 { start_offset } else { 0 };
 
         for slot in slot_start..4 {
-            if col >= cols { break; }
+            if col >= cols {
+                break;
+            }
             let w = (byte >> (slot * 2)) & 0b11;
             acc += ternary_mul_i8(w, input[col]);
             col += 1;
@@ -75,7 +102,7 @@ fn ternary_mul_i8(weight_bits: u8, activation: i8) -> i32 {
     match weight_bits {
         0b00 => -(activation as i32),
         0b10 => activation as i32,
-        _    => 0,
+        _ => 0,
     }
 }
 
@@ -102,10 +129,7 @@ pub fn ternary_matvec_scaled(
 ///
 /// `inputs` is a slice of activation vectors, all of length `in_features`.
 /// Returns one output vector per input.
-pub fn ternary_matmul_batch(
-    weights: &TernaryTensor,
-    inputs: &[&[i8]],
-) -> Vec<Vec<i32>> {
+pub fn ternary_matmul_batch(weights: &TernaryTensor, inputs: &[&[i8]]) -> Vec<Vec<i32>> {
     inputs.iter().map(|x| ternary_matvec(weights, x)).collect()
 }
 
@@ -120,12 +144,15 @@ mod tests {
 
     /// Build a ternary weight matrix from i8 values (-1, 0, 1).
     fn weights_from_i8(values: &[i8], rows: usize, cols: usize) -> TernaryTensor {
-        let ternary: Vec<Ternary> = values.iter().map(|&v| match v {
-            -1 => Ternary::Neg,
-             0 => Ternary::Zero,
-             1 => Ternary::Pos,
-             _ => panic!("not ternary"),
-        }).collect();
+        let ternary: Vec<Ternary> = values
+            .iter()
+            .map(|&v| match v {
+                -1 => Ternary::Neg,
+                0 => Ternary::Zero,
+                1 => Ternary::Pos,
+                _ => panic!("not ternary"),
+            })
+            .collect();
         TernaryTensor::pack(&ternary, rows, cols)
     }
 
@@ -196,11 +223,15 @@ mod tests {
     #[test]
     fn multi_row() {
         // 3×4 weight matrix.
-        let w = weights_from_i8(&[
-             1,  0,  0,  0,  // row 0: select x[0]
-             0,  1,  0,  0,  // row 1: select x[1]
-            -1, -1, -1, -1,  // row 2: negate all
-        ], 3, 4);
+        let w = weights_from_i8(
+            &[
+                1, 0, 0, 0, // row 0: select x[0]
+                0, 1, 0, 0, // row 1: select x[1]
+                -1, -1, -1, -1, // row 2: negate all
+            ],
+            3,
+            4,
+        );
         let x = vec![5i8, 10, 15, 20];
         let y = ternary_matvec(&w, &x);
         assert_eq!(y, vec![5, 10, -50]);
@@ -216,7 +247,11 @@ mod tests {
         let y = ternary_matvec_scaled(&w, &act, weight_scale);
         // Expected: (1.0 - 0.5 + 0.25 - 0.125) * 0.1 = 0.0625
         assert_eq!(y.len(), 1);
-        assert!((y[0] - 0.0625).abs() < 0.01, "expected ~0.0625, got {}", y[0]);
+        assert!(
+            (y[0] - 0.0625).abs() < 0.01,
+            "expected ~0.0625, got {}",
+            y[0]
+        );
     }
 
     #[test]

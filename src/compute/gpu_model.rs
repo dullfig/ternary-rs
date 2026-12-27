@@ -1,0 +1,2115 @@
+//! Full GPU-resident transformer forward-pass engine (`wgpu` / WGSL 1.0).
+//!
+//! Keeps all packed ternary weights, RMSNorm scales, KV cache tensors, and output
+//! vocabulary projection weights (ternary or packed IEEE `f16`) permanently resident
+//! in discrete GPU VRAM. Executes all decoder layers, RoPE, causal GQA attention,
+//! gated FFN, and vocabulary projection in a **single `wgpu::ComputePass` and single
+//! `queue.submit()` per step**, eliminating per-layer PCIe transfers and CPU↔GPU syncs.
+
+use std::sync::{Arc, Mutex};
+
+use rayon::prelude::*;
+
+use crate::compute::wgpu_backend::WgpuContext;
+use crate::layers::bitlinear::BitLinear;
+use crate::layers::kv_cache::ModelKvCache;
+use crate::layers::model::OutputProjection;
+use crate::layers::rmsnorm::RmsNorm;
+use crate::layers::rope::RoPELayout;
+use crate::layers::swiglu::GateActivation;
+use crate::layers::transformer::TransformerBlock;
+use crate::tensor::INTERLEAVE_WIDTH;
+
+/// Maximum tokens processed per single GPU dispatch batch during prompt prefill.
+const MAX_GPU_BATCH: usize = 32;
+
+/// Initial GPU KV cache capacity (grows dynamically on demand).
+const INITIAL_GPU_MAX_SEQ: usize = 2048;
+
+// ---------------------------------------------------------------------------
+// WGSL Shaders (100% portable WGSL 1.0 — zero extension gates)
+// ---------------------------------------------------------------------------
+
+const SHADER_NORM_QUANT: &str = r#"
+struct StepParams {
+    start_pos: u32,
+    batch_size: u32,
+    last_token_offset: u32,
+    active_out_tokens: u32,
+}
+
+struct NormQuantParams {
+    dim: u32,
+    // 0 = RmsNorm + Quantize [0..batch]
+    // 1 = Quantize only [0..batch]
+    // 2 = RmsNorm only [0..batch]
+    // 3 = RmsNorm only on last token (step.last_token_offset -> slot 0)
+    // 4 = RmsNorm + Quantize on last token (step.last_token_offset -> slot 0)
+    mode: u32,
+    eps: f32,
+    _pad: f32,
+}
+
+@group(0) @binding(0) var<storage, read> input: array<f32>;
+@group(0) @binding(1) var<storage, read> norm_weight: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out_normed: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out_quant: array<u32>;
+@group(0) @binding(4) var<storage, read_write> out_scale: array<f32>;
+@group(0) @binding(5) var<uniform> params: NormQuantParams;
+@group(0) @binding(6) var<uniform> step: StepParams;
+
+var<workgroup> shared_val: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn rmsnorm_quantize(
+    @builtin(local_invocation_index) lid: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let dim = params.dim;
+    let is_last_only = params.mode >= 3u;
+    let src_tok = select(wid.x, step.last_token_offset, is_last_only);
+    let dst_tok = select(wid.x, 0u, is_last_only);
+    let src_base = src_tok * dim;
+    let dst_base = dst_tok * dim;
+
+    let do_norm = params.mode != 1u;
+    let do_quant = (params.mode == 0u) || (params.mode == 1u) || (params.mode == 4u);
+    let write_normed = (params.mode == 2u) || (params.mode == 3u);
+
+    // 1. Optional RMS computation
+    var inv_rms: f32 = 1.0;
+    var sum_sq: f32 = 0.0;
+    if (do_norm) {
+        var i = lid;
+        while (i < dim) {
+            let x = input[src_base + i];
+            sum_sq += x * x;
+            i += 256u;
+        }
+    }
+    shared_val[lid] = sum_sq;
+    workgroupBarrier();
+
+    for (var s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            shared_val[lid] += shared_val[lid + s];
+        }
+        workgroupBarrier();
+    }
+    if (do_norm) {
+        inv_rms = 1.0 / sqrt(shared_val[0] / f32(dim) + params.eps);
+    }
+
+    if (write_normed) {
+        var i = lid;
+        while (i < dim) {
+            out_normed[dst_base + i] = input[src_base + i] * inv_rms * norm_weight[i];
+            i += 256u;
+        }
+    }
+
+    // 2. Optional Absmax + 8-bit Quantize (4 × i8 packed per u32)
+    var local_max: f32 = 0.0;
+    if (do_quant) {
+        var i = lid;
+        while (i < dim) {
+            var v = input[src_base + i];
+            if (do_norm) {
+                v = v * inv_rms * norm_weight[i];
+            }
+            local_max = max(local_max, abs(v));
+            i += 256u;
+        }
+    }
+    shared_val[lid] = local_max;
+    workgroupBarrier();
+
+    for (var s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            shared_val[lid] = max(shared_val[lid], shared_val[lid + s]);
+        }
+        workgroupBarrier();
+    }
+
+    if (do_quant) {
+        let absmax = shared_val[0];
+        let scale = select(absmax / 127.0, 1.0, absmax < 1.1920929e-7);
+        if (lid == 0u) {
+            out_scale[dst_tok] = scale;
+        }
+        let inv_scale = 1.0 / scale;
+        let n_u32 = dim >> 2u;
+        let q_base = dst_tok * n_u32;
+
+        var u = lid;
+        while (u < n_u32) {
+            let idx = u << 2u;
+            var v0 = input[src_base + idx];
+            var v1 = input[src_base + idx + 1u];
+            var v2 = input[src_base + idx + 2u];
+            var v3 = input[src_base + idx + 3u];
+            if (do_norm) {
+                v0 = v0 * inv_rms * norm_weight[idx];
+                v1 = v1 * inv_rms * norm_weight[idx + 1u];
+                v2 = v2 * inv_rms * norm_weight[idx + 2u];
+                v3 = v3 * inv_rms * norm_weight[idx + 3u];
+            }
+            let q0 = u32(i32(round(clamp(v0 * inv_scale, -127.0, 127.0))) & 0xFF);
+            let q1 = u32(i32(round(clamp(v1 * inv_scale, -127.0, 127.0))) & 0xFF);
+            let q2 = u32(i32(round(clamp(v2 * inv_scale, -127.0, 127.0))) & 0xFF);
+            let q3 = u32(i32(round(clamp(v3 * inv_scale, -127.0, 127.0))) & 0xFF);
+            out_quant[q_base + u] = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+            u += 256u;
+        }
+    }
+}
+"#;
+
+const SHADER_TERNARY_MATMUL: &str = r#"
+struct StepParams {
+    start_pos: u32,
+    batch_size: u32,
+    last_token_offset: u32,
+    active_out_tokens: u32,
+}
+
+struct MatmulParams {
+    rows: u32,
+    cols: u32,
+    // 0 = write [0..step.batch_size]
+    // 1 = residual += [0..step.batch_size]
+    // 2 = write [0..step.active_out_tokens] (output head)
+    accumulate_mode: u32,
+    _pad0: u32,
+    weight_scale: f32,
+    residual_scale: f32,
+    _pad1: f32,
+    _pad2: f32,
+}
+
+@group(0) @binding(0) var<storage, read> weights: array<u32>;
+@group(0) @binding(1) var<storage, read> activations: array<u32>;
+@group(0) @binding(2) var<storage, read> act_scales: array<f32>;
+@group(0) @binding(3) var<storage, read_write> output: array<f32>;
+@group(0) @binding(4) var<uniform> params: MatmulParams;
+@group(0) @binding(5) var<uniform> step: StepParams;
+
+var<workgroup> shared_acc0: array<i32, 256>;
+var<workgroup> shared_acc1: array<i32, 256>;
+var<workgroup> shared_acc2: array<i32, 256>;
+var<workgroup> shared_acc3: array<i32, 256>;
+
+fn dot16_interleaved(w_u32: u32, a0_u32: u32, a1_u32: u32, a2_u32: u32, a3_u32: u32) -> i32 {
+    let a0 = bitcast<i32>(a0_u32);
+    let a1 = bitcast<i32>(a1_u32);
+    let a2 = bitcast<i32>(a2_u32);
+    let a3 = bitcast<i32>(a3_u32);
+
+    var s: i32 = 0;
+    s += (i32((w_u32 >> 6u)  & 3u) - 1) * extractBits(a0, 0u, 8u);
+    s += (i32((w_u32 >> 4u)  & 3u) - 1) * extractBits(a1, 0u, 8u);
+    s += (i32((w_u32 >> 2u)  & 3u) - 1) * extractBits(a2, 0u, 8u);
+    s += (i32((w_u32 >> 0u)  & 3u) - 1) * extractBits(a3, 0u, 8u);
+
+    s += (i32((w_u32 >> 14u) & 3u) - 1) * extractBits(a0, 8u, 8u);
+    s += (i32((w_u32 >> 12u) & 3u) - 1) * extractBits(a1, 8u, 8u);
+    s += (i32((w_u32 >> 10u) & 3u) - 1) * extractBits(a2, 8u, 8u);
+    s += (i32((w_u32 >> 8u)  & 3u) - 1) * extractBits(a3, 8u, 8u);
+
+    s += (i32((w_u32 >> 22u) & 3u) - 1) * extractBits(a0, 16u, 8u);
+    s += (i32((w_u32 >> 20u) & 3u) - 1) * extractBits(a1, 16u, 8u);
+    s += (i32((w_u32 >> 18u) & 3u) - 1) * extractBits(a2, 16u, 8u);
+    s += (i32((w_u32 >> 16u) & 3u) - 1) * extractBits(a3, 16u, 8u);
+
+    s += (i32((w_u32 >> 30u) & 3u) - 1) * extractBits(a0, 24u, 8u);
+    s += (i32((w_u32 >> 28u) & 3u) - 1) * extractBits(a1, 24u, 8u);
+    s += (i32((w_u32 >> 26u) & 3u) - 1) * extractBits(a2, 24u, 8u);
+    s += (i32((w_u32 >> 24u) & 3u) - 1) * extractBits(a3, 24u, 8u);
+    return s;
+}
+
+@compute @workgroup_size(256)
+fn ternary_matmul(
+    @builtin(local_invocation_index) lid: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let warp_id = lid >> 5u;
+    let lane_id = lid & 31u;
+    let row = wid.x * 8u + warp_id;
+    let valid_row = row < params.rows;
+
+    let active_batch = select(step.batch_size, step.active_out_tokens, params.accumulate_mode == 2u);
+    let t_base = wid.y * 4u;
+    let v0 = (t_base + 0u) < active_batch;
+    let v1 = (t_base + 1u) < active_batch;
+    let v2 = (t_base + 2u) < active_batch;
+    let v3 = (t_base + 3u) < active_batch;
+
+    let row_u32s = params.cols >> 4u;
+    let act_stride = params.cols >> 2u;
+
+    var acc0: i32 = 0;
+    var acc1: i32 = 0;
+    var acc2: i32 = 0;
+    var acc3: i32 = 0;
+
+    if (valid_row && v0) {
+        let w_row_base = row * row_u32s;
+        if (!v1) {
+            let b0 = t_base * act_stride;
+            var u_col = lane_id;
+            while (u_col < row_u32s) {
+                let w_u32 = weights[w_row_base + u_col];
+                let off = b0 + ((u_col >> 3u) << 5u) + (u_col & 7u);
+                acc0 += dot16_interleaved(
+                    w_u32,
+                    activations[off],
+                    activations[off + 8u],
+                    activations[off + 16u],
+                    activations[off + 24u],
+                );
+                u_col += 32u;
+            }
+        } else {
+            let b0 = t_base * act_stride;
+            let b1 = (t_base + 1u) * act_stride;
+            let b2 = (t_base + 2u) * act_stride;
+            let b3 = (t_base + 3u) * act_stride;
+            var u_col = lane_id;
+            while (u_col < row_u32s) {
+                let w_u32 = weights[w_row_base + u_col];
+                let sub = ((u_col >> 3u) << 5u) + (u_col & 7u);
+                acc0 += dot16_interleaved(
+                    w_u32,
+                    activations[b0 + sub],
+                    activations[b0 + sub + 8u],
+                    activations[b0 + sub + 16u],
+                    activations[b0 + sub + 24u],
+                );
+                acc1 += dot16_interleaved(
+                    w_u32,
+                    activations[b1 + sub],
+                    activations[b1 + sub + 8u],
+                    activations[b1 + sub + 16u],
+                    activations[b1 + sub + 24u],
+                );
+                if (v2) {
+                    acc2 += dot16_interleaved(
+                        w_u32,
+                        activations[b2 + sub],
+                        activations[b2 + sub + 8u],
+                        activations[b2 + sub + 16u],
+                        activations[b2 + sub + 24u],
+                    );
+                }
+                if (v3) {
+                    acc3 += dot16_interleaved(
+                        w_u32,
+                        activations[b3 + sub],
+                        activations[b3 + sub + 8u],
+                        activations[b3 + sub + 16u],
+                        activations[b3 + sub + 24u],
+                    );
+                }
+                u_col += 32u;
+            }
+        }
+    }
+
+    shared_acc0[lid] = acc0;
+    shared_acc1[lid] = acc1;
+    shared_acc2[lid] = acc2;
+    shared_acc3[lid] = acc3;
+    workgroupBarrier();
+
+    for (var s = 16u; s > 0u; s >>= 1u) {
+        if (lane_id < s) {
+            shared_acc0[lid] += shared_acc0[lid + s];
+            if (v1) { shared_acc1[lid] += shared_acc1[lid + s]; }
+            if (v2) { shared_acc2[lid] += shared_acc2[lid + s]; }
+            if (v3) { shared_acc3[lid] += shared_acc3[lid + s]; }
+        }
+        workgroupBarrier();
+    }
+
+    if (lane_id == 0u && valid_row) {
+        let is_res = params.accumulate_mode == 1u;
+        let ws = params.weight_scale;
+        let rs = params.residual_scale;
+
+        if (v0) {
+            let idx = (t_base + 0u) * params.rows + row;
+            let val = f32(shared_acc0[lid]) * (act_scales[t_base + 0u] * ws);
+            output[idx] = select(val, output[idx] + rs * val, is_res);
+        }
+        if (v1) {
+            let idx = (t_base + 1u) * params.rows + row;
+            let val = f32(shared_acc1[lid]) * (act_scales[t_base + 1u] * ws);
+            output[idx] = select(val, output[idx] + rs * val, is_res);
+        }
+        if (v2) {
+            let idx = (t_base + 2u) * params.rows + row;
+            let val = f32(shared_acc2[lid]) * (act_scales[t_base + 2u] * ws);
+            output[idx] = select(val, output[idx] + rs * val, is_res);
+        }
+        if (v3) {
+            let idx = (t_base + 3u) * params.rows + row;
+            let val = f32(shared_acc3[lid]) * (act_scales[t_base + 3u] * ws);
+            output[idx] = select(val, output[idx] + rs * val, is_res);
+        }
+    }
+}
+"#;
+
+const SHADER_ROPE_KV: &str = r#"
+struct StepParams {
+    start_pos: u32,
+    batch_size: u32,
+    last_token_offset: u32,
+    active_out_tokens: u32,
+}
+
+struct RopeParams {
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    rope_layout: u32, // 0 = Interleaved, 1 = Halved
+}
+
+@group(0) @binding(0) var<storage, read_write> q_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> k_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> v_buf: array<f32>;
+@group(0) @binding(3) var<storage, read> inv_freq: array<f32>;
+@group(0) @binding(4) var<storage, read_write> k_cache: array<f32>;
+@group(0) @binding(5) var<storage, read_write> v_cache: array<f32>;
+@group(0) @binding(6) var<uniform> params: RopeParams;
+@group(0) @binding(7) var<uniform> step: StepParams;
+
+@compute @workgroup_size(64)
+fn rope_kv_append(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let half = params.head_dim >> 1u;
+    let q_pairs_per_tok = params.n_heads * half;
+    let idx = gid.x;
+    if (idx >= step.batch_size * q_pairs_per_tok) {
+        return;
+    }
+
+    let t = idx / q_pairs_per_tok;
+    let rem = idx % q_pairs_per_tok;
+    let head = rem / half;
+    let pair = rem % half;
+
+    let pos = f32(step.start_pos + t);
+    let angle = pos * inv_freq[pair];
+    let c = cos(angle);
+    let s = sin(angle);
+
+    let q_dim = params.n_heads * params.head_dim;
+    let kv_dim = params.n_kv_heads * params.head_dim;
+    let i0 = select(pair * 2u, pair, params.rope_layout == 1u);
+    let i1 = select(pair * 2u + 1u, pair + half, params.rope_layout == 1u);
+
+    // Rotate Q in-place
+    let q_base = t * q_dim + head * params.head_dim;
+    let q0 = q_buf[q_base + i0];
+    let q1 = q_buf[q_base + i1];
+    q_buf[q_base + i0] = q0 * c - q1 * s;
+    q_buf[q_base + i1] = q0 * s + q1 * c;
+
+    // Rotate K and write both RoPE'd K and V directly into VRAM KV cache
+    if (head < params.n_kv_heads) {
+        let kv_src_base = t * kv_dim + head * params.head_dim;
+        let kv_dst_base = (step.start_pos + t) * kv_dim + head * params.head_dim;
+
+        let k0 = k_buf[kv_src_base + i0];
+        let k1 = k_buf[kv_src_base + i1];
+        k_cache[kv_dst_base + i0] = k0 * c - k1 * s;
+        k_cache[kv_dst_base + i1] = k0 * s + k1 * c;
+
+        v_cache[kv_dst_base + i0] = v_buf[kv_src_base + i0];
+        v_cache[kv_dst_base + i1] = v_buf[kv_src_base + i1];
+    }
+}
+"#;
+
+const SHADER_GQA_ATTN: &str = r#"
+struct StepParams {
+    start_pos: u32,
+    batch_size: u32,
+    last_token_offset: u32,
+    active_out_tokens: u32,
+}
+
+struct AttnParams {
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    max_seq_len: u32,
+    scale: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
+}
+
+@group(0) @binding(0) var<storage, read> q_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> k_cache: array<f32>;
+@group(0) @binding(2) var<storage, read> v_cache: array<f32>;
+@group(0) @binding(3) var<storage, read_write> scores_buf: array<f32>;
+@group(0) @binding(4) var<storage, read_write> attn_out: array<f32>;
+@group(0) @binding(5) var<uniform> params: AttnParams;
+@group(0) @binding(6) var<uniform> step: StepParams;
+
+var<workgroup> shared_q: array<f32, 256>;
+var<workgroup> shared_red: array<f32, 128>;
+
+@compute @workgroup_size(128)
+fn gqa_attention(
+    @builtin(local_invocation_index) lid: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let qh = wid.x;
+    let t = wid.y;
+    let head_dim = params.head_dim;
+    let q_dim = params.n_heads * head_dim;
+    let kv_dim = params.n_kv_heads * head_dim;
+    let hpg = params.n_heads / params.n_kv_heads;
+    let kv_h = qh / hpg;
+    let attend_len = step.start_pos + t + 1u;
+
+    // Cache query head vector in shared memory
+    var d = lid;
+    let q_off = t * q_dim + qh * head_dim;
+    while (d < head_dim) {
+        shared_q[d] = q_buf[q_off + d];
+        d += 128u;
+    }
+    workgroupBarrier();
+
+    // Pass 1: Q·K dot products + max reduction
+    let score_base = (t * params.n_heads + qh) * params.max_seq_len;
+    var local_max: f32 = -3.402823e38;
+    var s = lid;
+    while (s < attend_len) {
+        let k_off = s * kv_dim + kv_h * head_dim;
+        var dot_val: f32 = 0.0;
+        for (var k = 0u; k < head_dim; k += 1u) {
+            dot_val += shared_q[k] * k_cache[k_off + k];
+        }
+        let sc = dot_val * params.scale;
+        scores_buf[score_base + s] = sc;
+        local_max = max(local_max, sc);
+        s += 128u;
+    }
+    shared_red[lid] = local_max;
+    workgroupBarrier();
+
+    for (var stride = 64u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            shared_red[lid] = max(shared_red[lid], shared_red[lid + stride]);
+        }
+        workgroupBarrier();
+    }
+    let max_score = shared_red[0];
+
+    // Pass 2: exp(score - max) + sum reduction
+    var local_sum: f32 = 0.0;
+    s = lid;
+    while (s < attend_len) {
+        let e = exp(scores_buf[score_base + s] - max_score);
+        scores_buf[score_base + s] = e;
+        local_sum += e;
+        s += 128u;
+    }
+    shared_red[lid] = local_sum;
+    workgroupBarrier();
+
+    for (var stride = 64u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            shared_red[lid] += shared_red[lid + stride];
+        }
+        workgroupBarrier();
+    }
+    let inv_sum = 1.0 / shared_red[0];
+
+    // Pass 3: Coalesced weighted V sum across head dimensions
+    let out_off = t * q_dim + qh * head_dim;
+    d = lid;
+    while (d < head_dim) {
+        var acc: f32 = 0.0;
+        let kv_head_off = kv_h * head_dim + d;
+        for (var pos = 0u; pos < attend_len; pos += 1u) {
+            acc += scores_buf[score_base + pos] * v_cache[pos * kv_dim + kv_head_off];
+        }
+        attn_out[out_off + d] = acc * inv_sum;
+        d += 128u;
+    }
+}
+"#;
+
+const SHADER_GATED_ACT: &str = r#"
+struct StepParams {
+    start_pos: u32,
+    batch_size: u32,
+    last_token_offset: u32,
+    active_out_tokens: u32,
+}
+
+struct ActParams {
+    intermediate: u32,
+    act_type: u32, // 0 = SiLU, 1 = ReLU²
+    _pad0: u32,
+    _pad1: u32,
+}
+
+@group(0) @binding(0) var<storage, read_write> gate_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> up_buf: array<f32>;
+@group(0) @binding(2) var<uniform> params: ActParams;
+@group(0) @binding(3) var<uniform> step: StepParams;
+
+@compute @workgroup_size(256)
+fn gated_act(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= step.batch_size * params.intermediate) {
+        return;
+    }
+    let g = gate_buf[idx];
+    let u = up_buf[idx];
+    if (params.act_type == 1u) {
+        let r = max(g, 0.0);
+        gate_buf[idx] = r * r * u;
+    } else {
+        gate_buf[idx] = (g / (1.0 + exp(-g))) * u;
+    }
+}
+"#;
+
+const SHADER_F16_OUTPUT: &str = r#"
+struct StepParams {
+    start_pos: u32,
+    batch_size: u32,
+    last_token_offset: u32,
+    active_out_tokens: u32,
+}
+
+struct F16ProjParams {
+    row_offset: u32,
+    chunk_rows: u32,
+    total_vocab: u32,
+    embed_dim: u32,
+}
+
+@group(0) @binding(0) var<storage, read> weights_f16: array<u32>;
+@group(0) @binding(1) var<storage, read> normed: array<f32>;
+@group(0) @binding(2) var<storage, read_write> logits: array<f32>;
+@group(0) @binding(3) var<uniform> params: F16ProjParams;
+@group(0) @binding(4) var<uniform> step: StepParams;
+
+var<workgroup> shared_f32: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn f16_output_proj(
+    @builtin(local_invocation_index) lid: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let warp_id = lid >> 5u;
+    let lane_id = lid & 31u;
+    let local_row = wid.x * 8u + warp_id;
+    let tok = wid.y;
+    let valid = (local_row < params.chunk_rows) && (tok < step.active_out_tokens);
+    let half_cols = params.embed_dim >> 1u;
+
+    var acc: f32 = 0.0;
+    if (valid) {
+        let w_base = local_row * half_cols;
+        let x_base = tok * params.embed_dim;
+        var u_col = lane_id;
+        while (u_col < half_cols) {
+            let pair = unpack2x16float(weights_f16[w_base + u_col]);
+            let x_idx = x_base + (u_col << 1u);
+            acc += pair.x * normed[x_idx] + pair.y * normed[x_idx + 1u];
+            u_col += 32u;
+        }
+    }
+
+    shared_f32[lid] = acc;
+    workgroupBarrier();
+
+    if (lane_id < 16u) { shared_f32[lid] += shared_f32[lid + 16u]; }
+    workgroupBarrier();
+    if (lane_id < 8u)  { shared_f32[lid] += shared_f32[lid + 8u]; }
+    workgroupBarrier();
+    if (lane_id < 4u)  { shared_f32[lid] += shared_f32[lid + 4u]; }
+    workgroupBarrier();
+    if (lane_id < 2u)  { shared_f32[lid] += shared_f32[lid + 2u]; }
+    workgroupBarrier();
+    if (lane_id < 1u)  { shared_f32[lid] += shared_f32[lid + 1u]; }
+    workgroupBarrier();
+
+    if (lane_id == 0u && valid) {
+        logits[tok * params.total_vocab + params.row_offset + local_row] = shared_f32[lid];
+    }
+}
+"#;
+
+// ---------------------------------------------------------------------------
+// Uniform Structs
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct StepParams {
+    start_pos: u32,
+    batch_size: u32,
+    last_token_offset: u32,
+    active_out_tokens: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct NormQuantParams {
+    dim: u32,
+    mode: u32,
+    eps: f32,
+    _pad: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct MatmulParams {
+    rows: u32,
+    cols: u32,
+    accumulate_mode: u32,
+    _pad0: u32,
+    weight_scale: f32,
+    residual_scale: f32,
+    _pad1: f32,
+    _pad2: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct RopeParams {
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    rope_layout: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct AttnParams {
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    max_seq_len: u32,
+    scale: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct ActParams {
+    intermediate: u32,
+    act_type: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct F16ProjParams {
+    row_offset: u32,
+    chunk_rows: u32,
+    total_vocab: u32,
+    embed_dim: u32,
+}
+
+fn as_bytes<T: Copy>(val: &T) -> &[u8] {
+    let ptr = val as *const T as *const u8;
+    // SAFETY: All uniform structs above are repr(C) composed solely of u32/f32 with explicit padding.
+    unsafe { std::slice::from_raw_parts(ptr, std::mem::size_of::<T>()) }
+}
+
+fn slice_as_bytes<T: Copy>(vals: &[T]) -> &[u8] {
+    let ptr = vals.as_ptr() as *const u8;
+    // SAFETY: Used only for plain f32 / u32 slices.
+    unsafe { std::slice::from_raw_parts(ptr, std::mem::size_of_val(vals)) }
+}
+
+/// IEEE-754 round-to-nearest-even `f32 -> f16` conversion.
+#[inline]
+fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+
+    if exp == 255 {
+        return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7BFF;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let full_mant = mant | 0x0080_0000;
+        let shift = (14 - new_exp) as u32;
+        return sign | ((full_mant >> shift) as u16);
+    }
+    let rne = (mant + 0x0FFF + ((mant >> 13) & 1)) >> 13;
+    if rne >= 0x0400 {
+        if new_exp + 1 >= 31 {
+            sign | 0x7BFF
+        } else {
+            sign | (((new_exp + 1) as u16) << 10)
+        }
+    } else {
+        sign | ((new_exp as u16) << 10) | (rne as u16)
+    }
+}
+
+/// Pack row-major `[rows, cols]` `f32` matrix into `[rows, cols / 2]` `u32` words (`2 × f16` per `u32`).
+fn pack_f32_matrix_to_f16_u32(data: &[f32], rows: usize, cols: usize) -> Vec<u32> {
+    assert!(cols.is_multiple_of(2));
+    let half_cols = cols / 2;
+    let mut out = vec![0u32; rows * half_cols];
+
+    out.par_chunks_mut(1024 * half_cols)
+        .zip(data.par_chunks(1024 * cols))
+        .for_each(|(dst_chunk, src_chunk)| {
+            for (u_dst, pair) in dst_chunk.iter_mut().zip(src_chunk.chunks_exact(2)) {
+                let lo = f32_to_f16_bits(pair[0]) as u32;
+                let hi = f32_to_f16_bits(pair[1]) as u32;
+                *u_dst = lo | (hi << 16);
+            }
+        });
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pre-built GPU BindGroups per Layer & Output Head
+// ---------------------------------------------------------------------------
+
+struct GpuLayerStatic {
+    attn_norm_bg: wgpu::BindGroup,
+    q_bg: wgpu::BindGroup,
+    k_bg: wgpu::BindGroup,
+    v_bg: wgpu::BindGroup,
+    o_prep_bg: wgpu::BindGroup,
+    o_bg: wgpu::BindGroup,
+    ffn_norm_bg: wgpu::BindGroup,
+    gate_bg: wgpu::BindGroup,
+    up_bg: wgpu::BindGroup,
+    act_bg: wgpu::BindGroup,
+    down_prep_bg: wgpu::BindGroup,
+    down_bg: wgpu::BindGroup,
+
+    // Stored buffers needed if KV cache grows dynamically
+    inv_freq_buf: wgpu::Buffer,
+    rope_params_buf: wgpu::Buffer,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+}
+
+struct GpuLayerKvState {
+    k_cache_buf: wgpu::Buffer,
+    v_cache_buf: wgpu::Buffer,
+    rope_kv_bg: wgpu::BindGroup,
+    gqa_attn_bg: wgpu::BindGroup,
+}
+
+enum GpuOutputHead {
+    F16Chunks {
+        final_norm_all_bg: wgpu::BindGroup,
+        final_norm_last_bg: wgpu::BindGroup,
+        chunks: Vec<(u32, wgpu::BindGroup)>, // (chunk_rows, bind_group)
+    },
+    Ternary {
+        final_norm_quant_all_bg: wgpu::BindGroup,
+        final_norm_quant_last_bg: wgpu::BindGroup,
+        proj_all_bg: wgpu::BindGroup,
+        proj_last_bg: wgpu::BindGroup,
+        vocab_rows: u32,
+    },
+}
+
+struct GpuDynamicState {
+    max_seq_len: usize,
+    scores_buf: wgpu::Buffer,
+    layer_kv: Vec<GpuLayerKvState>,
+}
+
+/// GPU-resident transformer execution engine.
+pub struct GpuModelRunner {
+    ctx: Arc<WgpuContext>,
+    embed_dim: usize,
+    q_dim: usize,
+    kv_dim: usize,
+    intermediate: usize,
+    vocab_size: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+
+    // Pipelines
+    pipe_norm_quant: wgpu::ComputePipeline,
+    pipe_matmul: wgpu::ComputePipeline,
+    pipe_rope_kv: wgpu::ComputePipeline,
+    pipe_gqa_attn: wgpu::ComputePipeline,
+    pipe_gated_act: wgpu::ComputePipeline,
+    pipe_f16_out: wgpu::ComputePipeline,
+
+    // Layouts needed for dynamic KV resize
+    bgl_rope_kv: wgpu::BindGroupLayout,
+    bgl_gqa_attn: wgpu::BindGroupLayout,
+
+    // Shared workspace buffers in VRAM
+    hidden_buf: wgpu::Buffer,
+    q_buf: wgpu::Buffer,
+    k_buf: wgpu::Buffer,
+    v_buf: wgpu::Buffer,
+    attn_out_buf: wgpu::Buffer,
+    logits_buf: wgpu::Buffer,
+    staging_logits_buf: wgpu::Buffer,
+    step_buf: wgpu::Buffer,
+
+    layers_static: Vec<GpuLayerStatic>,
+    output_head: GpuOutputHead,
+    dynamic: Mutex<GpuDynamicState>,
+}
+
+impl std::fmt::Debug for GpuModelRunner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "GpuModelRunner({}, layers={}, vocab={})",
+            self.ctx.adapter_name,
+            self.layers_static.len(),
+            self.vocab_size
+        )
+    }
+}
+
+impl GpuModelRunner {
+    /// Attempt to upload a `TransformerModel`'s weights to VRAM and build a single-pass runner.
+    ///
+    /// Returns `None` if dimensions are not multiples of 128 (`Interleaved128` requirement)
+    /// or if no `WgpuContext` is available.
+    pub fn try_new(
+        embedding_data: &[f32],
+        blocks: &[TransformerBlock],
+        final_norm: &RmsNorm,
+        output_proj: &OutputProjection,
+        vocab_size: usize,
+        embed_dim: usize,
+    ) -> Option<Self> {
+        // Check that blocks were actually wired to the `wgpu` backend
+        let (_, first_attn, _, first_ffn, _, _) = blocks.first()?.components();
+        let (q0, _, _, _) = first_attn.projections();
+        if q0.effective_backend().name() != "wgpu" {
+            return None;
+        }
+
+        let n_heads = first_attn.n_heads();
+        let n_kv_heads = first_attn.n_kv_heads();
+        let head_dim = first_attn.head_dim();
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv_heads * head_dim;
+        let intermediate = first_ffn.intermediate_size();
+
+        // Require 128-column alignment for warp-coalesced Interleaved128 matmul shaders
+        if embed_dim < INTERLEAVE_WIDTH
+            || !embed_dim.is_multiple_of(INTERLEAVE_WIDTH)
+            || q_dim < INTERLEAVE_WIDTH
+            || !q_dim.is_multiple_of(INTERLEAVE_WIDTH)
+            || kv_dim < INTERLEAVE_WIDTH
+            || !kv_dim.is_multiple_of(INTERLEAVE_WIDTH)
+            || intermediate < INTERLEAVE_WIDTH
+            || !intermediate.is_multiple_of(INTERLEAVE_WIDTH)
+            || head_dim > 256
+            || !head_dim.is_multiple_of(2)
+        {
+            return None;
+        }
+        if let OutputProjection::Linear(proj) = output_proj {
+            if !proj.weights().is_interleaved_128() {
+                return None;
+            }
+        }
+
+        let ctx = WgpuContext::global()?;
+        let device = &ctx.device;
+        let queue = &ctx.queue;
+
+        // Compile the WGSL pipelines
+        let (pipe_norm_quant, bgl_norm_quant) = Self::build_pipeline(
+            device,
+            "rmsnorm_quantize",
+            SHADER_NORM_QUANT,
+            &[
+                storage_entry(0, true),
+                storage_entry(1, true),
+                storage_entry(2, false),
+                storage_entry(3, false),
+                storage_entry(4, false),
+                uniform_entry(5),
+                uniform_entry(6),
+            ],
+        );
+
+        let (pipe_matmul, bgl_matmul) = Self::build_pipeline(
+            device,
+            "ternary_matmul",
+            SHADER_TERNARY_MATMUL,
+            &[
+                storage_entry(0, true),
+                storage_entry(1, true),
+                storage_entry(2, true),
+                storage_entry(3, false),
+                uniform_entry(4),
+                uniform_entry(5),
+            ],
+        );
+
+        let (pipe_rope_kv, bgl_rope_kv) = Self::build_pipeline(
+            device,
+            "rope_kv_append",
+            SHADER_ROPE_KV,
+            &[
+                storage_entry(0, false),
+                storage_entry(1, true),
+                storage_entry(2, true),
+                storage_entry(3, true),
+                storage_entry(4, false),
+                storage_entry(5, false),
+                uniform_entry(6),
+                uniform_entry(7),
+            ],
+        );
+
+        let (pipe_gqa_attn, bgl_gqa_attn) = Self::build_pipeline(
+            device,
+            "gqa_attention",
+            SHADER_GQA_ATTN,
+            &[
+                storage_entry(0, true),
+                storage_entry(1, true),
+                storage_entry(2, true),
+                storage_entry(3, false),
+                storage_entry(4, false),
+                uniform_entry(5),
+                uniform_entry(6),
+            ],
+        );
+
+        let (pipe_gated_act, bgl_gated_act) = Self::build_pipeline(
+            device,
+            "gated_act",
+            SHADER_GATED_ACT,
+            &[
+                storage_entry(0, false),
+                storage_entry(1, true),
+                uniform_entry(2),
+                uniform_entry(3),
+            ],
+        );
+
+        let (pipe_f16_out, bgl_f16_out) = Self::build_pipeline(
+            device,
+            "f16_output_proj",
+            SHADER_F16_OUTPUT,
+            &[
+                storage_entry(0, true),
+                storage_entry(1, true),
+                storage_entry(2, false),
+                uniform_entry(3),
+                uniform_entry(4),
+            ],
+        );
+
+        // Allocate shared VRAM activation buffers sized for MAX_GPU_BATCH
+        let max_dim = embed_dim.max(q_dim).max(intermediate);
+        let rw_usage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC;
+
+        let hidden_buf = create_buf(
+            device,
+            "gpu_hidden",
+            MAX_GPU_BATCH * embed_dim * 4,
+            rw_usage,
+        );
+        let final_normed_buf = create_buf(
+            device,
+            "gpu_final_normed",
+            MAX_GPU_BATCH * embed_dim * 4,
+            rw_usage,
+        );
+        let dummy_norm_out = create_buf(device, "gpu_dummy_norm_out", 16, rw_usage);
+        let dummy_weight_buf = upload_f32(device, queue, "gpu_dummy_w", &[1.0f32; 4]);
+        let dummy_quant_buf = create_buf(device, "gpu_dummy_q", 16, rw_usage);
+        let dummy_scale_buf = create_buf(device, "gpu_dummy_s", 16, rw_usage);
+
+        let act_q_buf = create_buf(device, "gpu_act_q", MAX_GPU_BATCH * max_dim, rw_usage);
+        let act_scale_buf = create_buf(device, "gpu_act_scale", MAX_GPU_BATCH * 4, rw_usage);
+        let q_buf = create_buf(device, "gpu_q", MAX_GPU_BATCH * q_dim * 4, rw_usage);
+        let k_buf = create_buf(device, "gpu_k", MAX_GPU_BATCH * kv_dim * 4, rw_usage);
+        let v_buf = create_buf(device, "gpu_v", MAX_GPU_BATCH * kv_dim * 4, rw_usage);
+        let attn_out_buf = create_buf(device, "gpu_attn_out", MAX_GPU_BATCH * q_dim * 4, rw_usage);
+        let gate_buf = create_buf(
+            device,
+            "gpu_gate",
+            MAX_GPU_BATCH * intermediate * 4,
+            rw_usage,
+        );
+        let up_buf = create_buf(device, "gpu_up", MAX_GPU_BATCH * intermediate * 4, rw_usage);
+
+        let logits_bytes = MAX_GPU_BATCH * vocab_size * 4;
+        let logits_buf = create_buf(device, "gpu_logits", logits_bytes, rw_usage);
+        let staging_logits_buf = create_buf(
+            device,
+            "gpu_logits_staging",
+            logits_bytes,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        );
+        let step_buf = create_buf(
+            device,
+            "gpu_step_params",
+            std::mem::size_of::<StepParams>(),
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+
+        let make_norm_quant_bg = |input_b: &wgpu::Buffer,
+                                  norm_opt: Option<&RmsNorm>,
+                                  normed_out_b: &wgpu::Buffer,
+                                  q_out_b: &wgpu::Buffer,
+                                  s_out_b: &wgpu::Buffer,
+                                  dim: usize,
+                                  mode: u32| {
+            let (w_buf_owned, eps) = match norm_opt {
+                Some(n) => (
+                    Some(upload_f32(device, queue, "norm_w", n.weight())),
+                    n.eps(),
+                ),
+                None => (None, 1e-5),
+            };
+            let p_buf = upload_uniform(
+                device,
+                queue,
+                "norm_quant_params",
+                &NormQuantParams {
+                    dim: dim as u32,
+                    mode,
+                    eps,
+                    _pad: 0.0,
+                },
+            );
+            let w_ref = w_buf_owned.as_ref().unwrap_or(&dummy_weight_buf);
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("norm_quant_bg"),
+                layout: &bgl_norm_quant,
+                entries: &[
+                    bg_entry(0, input_b),
+                    bg_entry(1, w_ref),
+                    bg_entry(2, normed_out_b),
+                    bg_entry(3, q_out_b),
+                    bg_entry(4, s_out_b),
+                    bg_entry(5, &p_buf),
+                    bg_entry(6, &step_buf),
+                ],
+            })
+        };
+
+        let make_matmul_bg =
+            |proj: &BitLinear, out_b: &wgpu::Buffer, accumulate_mode: u32, residual_scale: f32| {
+                let w_buf = upload_bytes(device, queue, "ternary_w", proj.weights().packed_data());
+                let p_buf = upload_uniform(
+                    device,
+                    queue,
+                    "matmul_params",
+                    &MatmulParams {
+                        rows: proj.out_features() as u32,
+                        cols: proj.in_features() as u32,
+                        accumulate_mode,
+                        _pad0: 0,
+                        weight_scale: proj.weight_scale(),
+                        residual_scale,
+                        _pad1: 0.0,
+                        _pad2: 0.0,
+                    },
+                );
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("matmul_bg"),
+                    layout: &bgl_matmul,
+                    entries: &[
+                        bg_entry(0, &w_buf),
+                        bg_entry(1, &act_q_buf),
+                        bg_entry(2, &act_scale_buf),
+                        bg_entry(3, out_b),
+                        bg_entry(4, &p_buf),
+                        bg_entry(5, &step_buf),
+                    ],
+                })
+            };
+
+        // Upload all decoder blocks
+        let mut layers_static = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            let (attn_norm, attn, ffn_norm, ffn, attn_res_scale, ffn_res_scale) =
+                block.components();
+            let (q_proj, k_proj, v_proj, o_proj) = attn.projections();
+            let (gate_proj, up_proj, down_proj) = ffn.projections();
+
+            let attn_norm_bg = make_norm_quant_bg(
+                &hidden_buf,
+                Some(attn_norm),
+                &dummy_norm_out,
+                &act_q_buf,
+                &act_scale_buf,
+                embed_dim,
+                0,
+            );
+            let q_bg = make_matmul_bg(q_proj, &q_buf, 0, 1.0);
+            let k_bg = make_matmul_bg(k_proj, &k_buf, 0, 1.0);
+            let v_bg = make_matmul_bg(v_proj, &v_buf, 0, 1.0);
+
+            let o_prep_mode = if attn.o_sub_norm().is_some() { 0 } else { 1 };
+            let o_prep_bg = make_norm_quant_bg(
+                &attn_out_buf,
+                attn.o_sub_norm(),
+                &dummy_norm_out,
+                &act_q_buf,
+                &act_scale_buf,
+                q_dim,
+                o_prep_mode,
+            );
+            let o_bg = make_matmul_bg(o_proj, &hidden_buf, 1, attn_res_scale);
+
+            let ffn_norm_bg = make_norm_quant_bg(
+                &hidden_buf,
+                Some(ffn_norm),
+                &dummy_norm_out,
+                &act_q_buf,
+                &act_scale_buf,
+                embed_dim,
+                0,
+            );
+            let gate_bg = make_matmul_bg(gate_proj, &gate_buf, 0, 1.0);
+            let up_bg = make_matmul_bg(up_proj, &up_buf, 0, 1.0);
+
+            let act_type = match ffn.activation() {
+                GateActivation::SiLU => 0u32,
+                GateActivation::ReLU2 => 1u32,
+            };
+            let act_params_buf = upload_uniform(
+                device,
+                queue,
+                "act_params",
+                &ActParams {
+                    intermediate: intermediate as u32,
+                    act_type,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+            );
+            let act_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("act_bg"),
+                layout: &bgl_gated_act,
+                entries: &[
+                    bg_entry(0, &gate_buf),
+                    bg_entry(1, &up_buf),
+                    bg_entry(2, &act_params_buf),
+                    bg_entry(3, &step_buf),
+                ],
+            });
+
+            let down_prep_mode = if ffn.sub_norm().is_some() { 0 } else { 1 };
+            let down_prep_bg = make_norm_quant_bg(
+                &gate_buf,
+                ffn.sub_norm(),
+                &dummy_norm_out,
+                &act_q_buf,
+                &act_scale_buf,
+                intermediate,
+                down_prep_mode,
+            );
+            let down_bg = make_matmul_bg(down_proj, &hidden_buf, 1, ffn_res_scale);
+
+            let rope = attn.rope();
+            let inv_freq_buf = upload_f32(device, queue, "rope_inv_freq", rope.inv_freq());
+            let rope_layout = match rope.layout() {
+                RoPELayout::Interleaved => 0u32,
+                RoPELayout::Halved => 1u32,
+            };
+            let rope_params_buf = upload_uniform(
+                device,
+                queue,
+                "rope_params",
+                &RopeParams {
+                    n_heads: n_heads as u32,
+                    n_kv_heads: n_kv_heads as u32,
+                    head_dim: head_dim as u32,
+                    rope_layout,
+                },
+            );
+
+            layers_static.push(GpuLayerStatic {
+                attn_norm_bg,
+                q_bg,
+                k_bg,
+                v_bg,
+                o_prep_bg,
+                o_bg,
+                ffn_norm_bg,
+                gate_bg,
+                up_bg,
+                act_bg,
+                down_prep_bg,
+                down_bg,
+                inv_freq_buf,
+                rope_params_buf,
+                n_heads: n_heads as u32,
+                n_kv_heads: n_kv_heads as u32,
+                head_dim: head_dim as u32,
+            });
+        }
+
+        // Upload output projection head (ternary or chunked packed IEEE f16)
+        let output_head = match output_proj {
+            OutputProjection::Linear(proj) => {
+                let final_norm_quant_all_bg = make_norm_quant_bg(
+                    &hidden_buf,
+                    Some(final_norm),
+                    &dummy_norm_out,
+                    &act_q_buf,
+                    &act_scale_buf,
+                    embed_dim,
+                    0,
+                );
+                let final_norm_quant_last_bg = make_norm_quant_bg(
+                    &hidden_buf,
+                    Some(final_norm),
+                    &dummy_norm_out,
+                    &act_q_buf,
+                    &act_scale_buf,
+                    embed_dim,
+                    4,
+                );
+                let w_buf =
+                    upload_bytes(device, queue, "out_ternary_w", proj.weights().packed_data());
+                let make_out_bg = |mode: u32| {
+                    let p_buf = upload_uniform(
+                        device,
+                        queue,
+                        "out_matmul_params",
+                        &MatmulParams {
+                            rows: vocab_size as u32,
+                            cols: embed_dim as u32,
+                            accumulate_mode: mode,
+                            _pad0: 0,
+                            weight_scale: proj.weight_scale(),
+                            residual_scale: 1.0,
+                            _pad1: 0.0,
+                            _pad2: 0.0,
+                        },
+                    );
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("out_matmul_bg"),
+                        layout: &bgl_matmul,
+                        entries: &[
+                            bg_entry(0, &w_buf),
+                            bg_entry(1, &act_q_buf),
+                            bg_entry(2, &act_scale_buf),
+                            bg_entry(3, &logits_buf),
+                            bg_entry(4, &p_buf),
+                            bg_entry(5, &step_buf),
+                        ],
+                    })
+                };
+                GpuOutputHead::Ternary {
+                    final_norm_quant_all_bg,
+                    final_norm_quant_last_bg,
+                    proj_all_bg: make_out_bg(0),
+                    proj_last_bg: make_out_bg(2),
+                    vocab_rows: vocab_size as u32,
+                }
+            }
+            OutputProjection::Float(tensor) => Self::build_f16_head(
+                device,
+                queue,
+                &bgl_f16_out,
+                &make_norm_quant_bg,
+                &hidden_buf,
+                final_norm,
+                &final_normed_buf,
+                &dummy_quant_buf,
+                &dummy_scale_buf,
+                &logits_buf,
+                &step_buf,
+                tensor.data(),
+                vocab_size,
+                embed_dim,
+            ),
+            OutputProjection::TiedEmbedding => Self::build_f16_head(
+                device,
+                queue,
+                &bgl_f16_out,
+                &make_norm_quant_bg,
+                &hidden_buf,
+                final_norm,
+                &final_normed_buf,
+                &dummy_quant_buf,
+                &dummy_scale_buf,
+                &logits_buf,
+                &step_buf,
+                embedding_data,
+                vocab_size,
+                embed_dim,
+            ),
+        };
+
+        let dynamic = Self::allocate_kv_state(
+            device,
+            queue,
+            &bgl_rope_kv,
+            &bgl_gqa_attn,
+            &layers_static,
+            &q_buf,
+            &k_buf,
+            &v_buf,
+            &attn_out_buf,
+            &step_buf,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            INITIAL_GPU_MAX_SEQ,
+        );
+
+        Some(Self {
+            ctx,
+            embed_dim,
+            q_dim,
+            kv_dim,
+            intermediate,
+            vocab_size,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            pipe_norm_quant,
+            pipe_matmul,
+            pipe_rope_kv,
+            pipe_gqa_attn,
+            pipe_gated_act,
+            pipe_f16_out,
+            bgl_rope_kv,
+            bgl_gqa_attn,
+            hidden_buf,
+            q_buf,
+            k_buf,
+            v_buf,
+            attn_out_buf,
+            logits_buf,
+            staging_logits_buf,
+            step_buf,
+            layers_static,
+            output_head,
+            dynamic: Mutex::new(dynamic),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_f16_head<F>(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bgl_f16_out: &wgpu::BindGroupLayout,
+        make_norm_quant_bg: &F,
+        hidden_buf: &wgpu::Buffer,
+        final_norm: &RmsNorm,
+        final_normed_buf: &wgpu::Buffer,
+        dummy_quant_buf: &wgpu::Buffer,
+        dummy_scale_buf: &wgpu::Buffer,
+        logits_buf: &wgpu::Buffer,
+        step_buf: &wgpu::Buffer,
+        weights_f32: &[f32],
+        vocab_size: usize,
+        embed_dim: usize,
+    ) -> GpuOutputHead
+    where
+        F: Fn(
+            &wgpu::Buffer,
+            Option<&RmsNorm>,
+            &wgpu::Buffer,
+            &wgpu::Buffer,
+            &wgpu::Buffer,
+            usize,
+            u32,
+        ) -> wgpu::BindGroup,
+    {
+        let final_norm_all_bg = make_norm_quant_bg(
+            hidden_buf,
+            Some(final_norm),
+            final_normed_buf,
+            dummy_quant_buf,
+            dummy_scale_buf,
+            embed_dim,
+            2,
+        );
+        let final_norm_last_bg = make_norm_quant_bg(
+            hidden_buf,
+            Some(final_norm),
+            final_normed_buf,
+            dummy_quant_buf,
+            dummy_scale_buf,
+            embed_dim,
+            3,
+        );
+
+        let packed_u32 = pack_f32_matrix_to_f16_u32(weights_f32, vocab_size, embed_dim);
+        let half_cols = embed_dim / 2;
+        let bytes_per_row = half_cols * 4;
+
+        let max_binding_bytes = (device.limits().max_storage_buffer_binding_size as usize)
+            .min(device.limits().max_buffer_size as usize);
+        let max_rows_per_chunk = (max_binding_bytes / bytes_per_row).max(1) & !7usize;
+        let max_rows_per_chunk = max_rows_per_chunk.max(8);
+
+        let mut chunks = Vec::new();
+        let mut row_offset = 0usize;
+        while row_offset < vocab_size {
+            let chunk_rows = (vocab_size - row_offset).min(max_rows_per_chunk);
+            let slice_u32 =
+                &packed_u32[row_offset * half_cols..(row_offset + chunk_rows) * half_cols];
+            let w_buf = upload_bytes(device, queue, "f16_vocab_chunk", slice_as_bytes(slice_u32));
+            let p_buf = upload_uniform(
+                device,
+                queue,
+                "f16_proj_params",
+                &F16ProjParams {
+                    row_offset: row_offset as u32,
+                    chunk_rows: chunk_rows as u32,
+                    total_vocab: vocab_size as u32,
+                    embed_dim: embed_dim as u32,
+                },
+            );
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("f16_out_bg"),
+                layout: bgl_f16_out,
+                entries: &[
+                    bg_entry(0, &w_buf),
+                    bg_entry(1, final_normed_buf),
+                    bg_entry(2, logits_buf),
+                    bg_entry(3, &p_buf),
+                    bg_entry(4, step_buf),
+                ],
+            });
+            chunks.push((chunk_rows as u32, bg));
+            row_offset += chunk_rows;
+        }
+
+        GpuOutputHead::F16Chunks {
+            final_norm_all_bg,
+            final_norm_last_bg,
+            chunks,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn allocate_kv_state(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bgl_rope_kv: &wgpu::BindGroupLayout,
+        bgl_gqa_attn: &wgpu::BindGroupLayout,
+        layers_static: &[GpuLayerStatic],
+        q_buf: &wgpu::Buffer,
+        k_buf: &wgpu::Buffer,
+        v_buf: &wgpu::Buffer,
+        attn_out_buf: &wgpu::Buffer,
+        step_buf: &wgpu::Buffer,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_seq_len: usize,
+    ) -> GpuDynamicState {
+        let kv_dim = n_kv_heads * head_dim;
+        let rw_usage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC;
+        let scores_buf = create_buf(
+            device,
+            "gpu_attn_scores",
+            MAX_GPU_BATCH * n_heads * max_seq_len * 4,
+            rw_usage,
+        );
+        let scale = 1.0 / (head_dim as f32).sqrt();
+
+        let mut layer_kv = Vec::with_capacity(layers_static.len());
+        for ls in layers_static {
+            let k_cache_buf = create_buf(device, "gpu_k_cache", max_seq_len * kv_dim * 4, rw_usage);
+            let v_cache_buf = create_buf(device, "gpu_v_cache", max_seq_len * kv_dim * 4, rw_usage);
+
+            let rope_kv_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rope_kv_bg"),
+                layout: bgl_rope_kv,
+                entries: &[
+                    bg_entry(0, q_buf),
+                    bg_entry(1, k_buf),
+                    bg_entry(2, v_buf),
+                    bg_entry(3, &ls.inv_freq_buf),
+                    bg_entry(4, &k_cache_buf),
+                    bg_entry(5, &v_cache_buf),
+                    bg_entry(6, &ls.rope_params_buf),
+                    bg_entry(7, step_buf),
+                ],
+            });
+
+            let attn_params_buf = upload_uniform(
+                device,
+                queue,
+                "attn_params",
+                &AttnParams {
+                    n_heads: ls.n_heads,
+                    n_kv_heads: ls.n_kv_heads,
+                    head_dim: ls.head_dim,
+                    max_seq_len: max_seq_len as u32,
+                    scale,
+                    _pad0: 0.0,
+                    _pad1: 0.0,
+                    _pad2: 0.0,
+                },
+            );
+
+            let gqa_attn_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gqa_attn_bg"),
+                layout: bgl_gqa_attn,
+                entries: &[
+                    bg_entry(0, q_buf),
+                    bg_entry(1, &k_cache_buf),
+                    bg_entry(2, &v_cache_buf),
+                    bg_entry(3, &scores_buf),
+                    bg_entry(4, attn_out_buf),
+                    bg_entry(5, &attn_params_buf),
+                    bg_entry(6, step_buf),
+                ],
+            });
+
+            layer_kv.push(GpuLayerKvState {
+                k_cache_buf,
+                v_cache_buf,
+                rope_kv_bg,
+                gqa_attn_bg,
+            });
+        }
+
+        GpuDynamicState {
+            max_seq_len,
+            scores_buf,
+            layer_kv,
+        }
+    }
+
+    fn ensure_kv_capacity(
+        &self,
+        dyn_state: &mut GpuDynamicState,
+        needed_len: usize,
+        keep_len: usize,
+    ) {
+        if needed_len <= dyn_state.max_seq_len {
+            return;
+        }
+        let new_max = needed_len.next_power_of_two().max(INITIAL_GPU_MAX_SEQ);
+        let device = &self.ctx.device;
+        let queue = &self.ctx.queue;
+
+        let new_state = Self::allocate_kv_state(
+            device,
+            queue,
+            &self.bgl_rope_kv,
+            &self.bgl_gqa_attn,
+            &self.layers_static,
+            &self.q_buf,
+            &self.k_buf,
+            &self.v_buf,
+            &self.attn_out_buf,
+            &self.step_buf,
+            self.n_heads,
+            self.n_kv_heads,
+            self.head_dim,
+            new_max,
+        );
+
+        if keep_len > 0 {
+            let copy_bytes = (keep_len * self.kv_dim * 4) as u64;
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kv_cache_grow_copy"),
+            });
+            for (old_kv, new_kv) in dyn_state.layer_kv.iter().zip(new_state.layer_kv.iter()) {
+                enc.copy_buffer_to_buffer(
+                    &old_kv.k_cache_buf,
+                    0,
+                    &new_kv.k_cache_buf,
+                    0,
+                    copy_bytes,
+                );
+                enc.copy_buffer_to_buffer(
+                    &old_kv.v_cache_buf,
+                    0,
+                    &new_kv.v_cache_buf,
+                    0,
+                    copy_bytes,
+                );
+            }
+            queue.submit(Some(enc.finish()));
+        }
+
+        *dyn_state = new_state;
+    }
+
+    /// Execute a cached forward pass entirely on GPU.
+    ///
+    /// When `last_only == true`, computes KV cache updates for every token in `tokens`
+    /// while projecting vocabulary logits only for the final token.
+    pub fn forward_cached(
+        &self,
+        embedding_data: &[f32],
+        tokens: &[u32],
+        cache: &mut ModelKvCache,
+        last_only: bool,
+    ) -> Vec<f32> {
+        let start_pos = cache.seq_len();
+        let total_needed = start_pos + tokens.len();
+        assert!(
+            total_needed <= cache.max_seq_len(),
+            "KV cache overflow: {} + {} > {}",
+            start_pos,
+            tokens.len(),
+            cache.max_seq_len()
+        );
+        let logits = self.run_sequence(embedding_data, tokens, start_pos, last_only);
+        cache.advance_gpu_seq_len(tokens.len());
+        logits
+    }
+
+    /// Execute a stateless (non-cached) forward pass entirely on GPU.
+    pub fn forward_stateless(
+        &self,
+        embedding_data: &[f32],
+        tokens: &[u32],
+        start_pos: usize,
+        last_only: bool,
+    ) -> Vec<f32> {
+        // Note: For non-zero start_pos without prior KV cache (synthetic start_pos test),
+        // positions 0..start_pos have zeroed KV entries; attend only across the sequence
+        // if start_pos == 0. When start_pos > 0, CPU path is used by caller so RoPE
+        // relative-offset semantics match non-cached `forward(tokens, start_pos)`.
+        debug_assert_eq!(start_pos, 0);
+        self.run_sequence(embedding_data, tokens, 0, last_only)
+    }
+
+    fn run_sequence(
+        &self,
+        embedding_data: &[f32],
+        tokens: &[u32],
+        initial_pos: usize,
+        last_only: bool,
+    ) -> Vec<f32> {
+        let seq_len = tokens.len();
+        assert!(seq_len > 0);
+
+        let mut dyn_state = self.dynamic.lock().unwrap();
+        self.ensure_kv_capacity(&mut dyn_state, initial_pos + seq_len, initial_pos);
+
+        let mut all_logits = if last_only {
+            Vec::new()
+        } else {
+            Vec::with_capacity(seq_len * self.vocab_size)
+        };
+
+        let mut emb_staging = Vec::with_capacity(seq_len.min(MAX_GPU_BATCH) * self.embed_dim);
+        let mut offset = 0usize;
+
+        while offset < seq_len {
+            let chunk_len = (seq_len - offset).min(MAX_GPU_BATCH);
+            let is_final_chunk = offset + chunk_len == seq_len;
+            let emit_logits = !last_only || is_final_chunk;
+            let emit_last_only = last_only && is_final_chunk;
+
+            // Gather token embeddings on CPU (`chunk_len * embed_dim` floats — 10 KB for decode!)
+            emb_staging.clear();
+            for &tok in &tokens[offset..offset + chunk_len] {
+                let t = tok as usize;
+                assert!(
+                    t < self.vocab_size,
+                    "token ID {tok} out of range (vocab_size={})",
+                    self.vocab_size
+                );
+                let s = t * self.embed_dim;
+                emb_staging.extend_from_slice(&embedding_data[s..s + self.embed_dim]);
+            }
+
+            let chunk_logits = self.dispatch_chunk(
+                &dyn_state,
+                &emb_staging,
+                initial_pos + offset,
+                chunk_len,
+                emit_logits,
+                emit_last_only,
+            );
+
+            if emit_last_only {
+                return chunk_logits;
+            }
+            if emit_logits {
+                all_logits.extend_from_slice(&chunk_logits);
+            }
+
+            offset += chunk_len;
+        }
+
+        let _ = &dyn_state.scores_buf;
+        all_logits
+    }
+
+    fn dispatch_chunk(
+        &self,
+        dyn_state: &GpuDynamicState,
+        emb_slice: &[f32],
+        start_pos: usize,
+        batch_size: usize,
+        emit_logits: bool,
+        last_only: bool,
+    ) -> Vec<f32> {
+        let device = &self.ctx.device;
+        let queue = &self.ctx.queue;
+
+        let active_out_tokens = if !emit_logits {
+            0usize
+        } else if last_only {
+            1usize
+        } else {
+            batch_size
+        };
+
+        let step = StepParams {
+            start_pos: start_pos as u32,
+            batch_size: batch_size as u32,
+            last_token_offset: (batch_size - 1) as u32,
+            active_out_tokens: active_out_tokens as u32,
+        };
+
+        queue.write_buffer(&self.hidden_buf, 0, slice_as_bytes(emb_slice));
+        queue.write_buffer(&self.step_buf, 0, as_bytes(&step));
+
+        let b_u32 = batch_size as u32;
+        let batch_tiles_4 = batch_size.div_ceil(4) as u32;
+        let q_wg = self.q_dim.div_ceil(8) as u32;
+        let kv_wg = self.kv_dim.div_ceil(8) as u32;
+        let embed_wg = self.embed_dim.div_ceil(8) as u32;
+        let inter_wg = self.intermediate.div_ceil(8) as u32;
+        let rope_pairs = batch_size * self.n_heads * (self.head_dim / 2);
+        let rope_wg = rope_pairs.div_ceil(64) as u32;
+        let act_wg = (batch_size * self.intermediate).div_ceil(256) as u32;
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gpu_transformer_step"),
+        });
+
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("gpu_transformer_pass"),
+                timestamp_writes: None,
+            });
+
+            for (ls, lkv) in self.layers_static.iter().zip(dyn_state.layer_kv.iter()) {
+                // 1. Pre-attention RMSNorm + i8 Quantize
+                pass.set_pipeline(&self.pipe_norm_quant);
+                pass.set_bind_group(0, &ls.attn_norm_bg, &[]);
+                pass.dispatch_workgroups(b_u32, 1, 1);
+
+                // 2. Q, K, V ternary projections
+                pass.set_pipeline(&self.pipe_matmul);
+                pass.set_bind_group(0, &ls.q_bg, &[]);
+                pass.dispatch_workgroups(q_wg, batch_tiles_4, 1);
+                pass.set_bind_group(0, &ls.k_bg, &[]);
+                pass.dispatch_workgroups(kv_wg, batch_tiles_4, 1);
+                pass.set_bind_group(0, &ls.v_bg, &[]);
+                pass.dispatch_workgroups(kv_wg, batch_tiles_4, 1);
+
+                // 3. RoPE on Q & K + append K/V directly to VRAM KV cache
+                pass.set_pipeline(&self.pipe_rope_kv);
+                pass.set_bind_group(0, &lkv.rope_kv_bg, &[]);
+                pass.dispatch_workgroups(rope_wg, 1, 1);
+
+                // 4. Causal GQA Attention
+                pass.set_pipeline(&self.pipe_gqa_attn);
+                pass.set_bind_group(0, &lkv.gqa_attn_bg, &[]);
+                pass.dispatch_workgroups(ls.n_heads, b_u32, 1);
+
+                // 5. Optional o_sub_norm + i8 Quantize -> O projection + residual add
+                pass.set_pipeline(&self.pipe_norm_quant);
+                pass.set_bind_group(0, &ls.o_prep_bg, &[]);
+                pass.dispatch_workgroups(b_u32, 1, 1);
+
+                pass.set_pipeline(&self.pipe_matmul);
+                pass.set_bind_group(0, &ls.o_bg, &[]);
+                pass.dispatch_workgroups(embed_wg, batch_tiles_4, 1);
+
+                // 6. Pre-FFN RMSNorm + i8 Quantize
+                pass.set_pipeline(&self.pipe_norm_quant);
+                pass.set_bind_group(0, &ls.ffn_norm_bg, &[]);
+                pass.dispatch_workgroups(b_u32, 1, 1);
+
+                // 7. Gate & Up ternary projections + Gated activation (ReLU² / SiLU)
+                pass.set_pipeline(&self.pipe_matmul);
+                pass.set_bind_group(0, &ls.gate_bg, &[]);
+                pass.dispatch_workgroups(inter_wg, batch_tiles_4, 1);
+                pass.set_bind_group(0, &ls.up_bg, &[]);
+                pass.dispatch_workgroups(inter_wg, batch_tiles_4, 1);
+
+                pass.set_pipeline(&self.pipe_gated_act);
+                pass.set_bind_group(0, &ls.act_bg, &[]);
+                pass.dispatch_workgroups(act_wg, 1, 1);
+
+                // 8. Optional ffn_sub_norm + i8 Quantize -> Down projection + residual add
+                pass.set_pipeline(&self.pipe_norm_quant);
+                pass.set_bind_group(0, &ls.down_prep_bg, &[]);
+                pass.dispatch_workgroups(b_u32, 1, 1);
+
+                pass.set_pipeline(&self.pipe_matmul);
+                pass.set_bind_group(0, &ls.down_bg, &[]);
+                pass.dispatch_workgroups(embed_wg, batch_tiles_4, 1);
+            }
+
+            // 9. Final RMSNorm + Output Vocabulary Projection (only when emitting logits)
+            if emit_logits {
+                let out_tok_u32 = active_out_tokens as u32;
+                match &self.output_head {
+                    GpuOutputHead::F16Chunks {
+                        final_norm_all_bg,
+                        final_norm_last_bg,
+                        chunks,
+                    } => {
+                        pass.set_pipeline(&self.pipe_norm_quant);
+                        if last_only {
+                            pass.set_bind_group(0, final_norm_last_bg, &[]);
+                            pass.dispatch_workgroups(1, 1, 1);
+                        } else {
+                            pass.set_bind_group(0, final_norm_all_bg, &[]);
+                            pass.dispatch_workgroups(b_u32, 1, 1);
+                        }
+
+                        pass.set_pipeline(&self.pipe_f16_out);
+                        for &(chunk_rows, ref bg) in chunks {
+                            pass.set_bind_group(0, bg, &[]);
+                            pass.dispatch_workgroups(chunk_rows.div_ceil(8), out_tok_u32, 1);
+                        }
+                    }
+                    GpuOutputHead::Ternary {
+                        final_norm_quant_all_bg,
+                        final_norm_quant_last_bg,
+                        proj_all_bg,
+                        proj_last_bg,
+                        vocab_rows,
+                    } => {
+                        pass.set_pipeline(&self.pipe_norm_quant);
+                        if last_only {
+                            pass.set_bind_group(0, final_norm_quant_last_bg, &[]);
+                            pass.dispatch_workgroups(1, 1, 1);
+                        } else {
+                            pass.set_bind_group(0, final_norm_quant_all_bg, &[]);
+                            pass.dispatch_workgroups(b_u32, 1, 1);
+                        }
+
+                        pass.set_pipeline(&self.pipe_matmul);
+                        let vocab_wg = vocab_rows.div_ceil(8);
+                        if last_only {
+                            pass.set_bind_group(0, proj_last_bg, &[]);
+                            pass.dispatch_workgroups(vocab_wg, 1, 1);
+                        } else {
+                            pass.set_bind_group(0, proj_all_bg, &[]);
+                            pass.dispatch_workgroups(vocab_wg, out_tok_u32.div_ceil(4), 1);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !emit_logits {
+            queue.submit(Some(encoder.finish()));
+            return Vec::new();
+        }
+
+        let read_bytes = (active_out_tokens * self.vocab_size * 4) as u64;
+        encoder.copy_buffer_to_buffer(&self.logits_buf, 0, &self.staging_logits_buf, 0, read_bytes);
+        queue.submit(Some(encoder.finish()));
+
+        let slice = self.staging_logits_buf.slice(..read_bytes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            tx.send(res).ok();
+        });
+        device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .expect("GPU logits readback channel closed")
+            .expect("GPU logits staging buffer map failed");
+
+        let mapped = slice.get_mapped_range();
+        let mut out = vec![0.0f32; active_out_tokens * self.vocab_size];
+        // SAFETY: `out` has exact byte size `read_bytes` and native little-endian f32 representation.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                mapped.as_ptr(),
+                out.as_mut_ptr() as *mut u8,
+                read_bytes as usize,
+            );
+        }
+        drop(mapped);
+        self.staging_logits_buf.unmap();
+
+        out
+    }
+
+    fn build_pipeline(
+        device: &wgpu::Device,
+        entry_point: &str,
+        wgsl: &str,
+        entries: &[wgpu::BindGroupLayoutEntry],
+    ) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout) {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(entry_point),
+            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(entry_point),
+            entries,
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(entry_point),
+            bind_group_layouts: &[&bgl],
+            push_constant_ranges: &[],
+        });
+        let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(entry_point),
+            layout: Some(&layout),
+            module: &shader,
+            entry_point: Some(entry_point),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        (pipe, bgl)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wgpu Helper Builders
+// ---------------------------------------------------------------------------
+
+fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn bg_entry(binding: u32, buf: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: buf.as_entire_binding(),
+    }
+}
+
+fn create_buf(
+    device: &wgpu::Device,
+    label: &str,
+    byte_len: usize,
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
+    let aligned = byte_len.max(16).div_ceil(4) * 4;
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: aligned as u64,
+        usage,
+        mapped_at_creation: false,
+    })
+}
+
+fn upload_bytes(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    bytes: &[u8],
+) -> wgpu::Buffer {
+    let aligned = bytes.len().max(4).div_ceil(4) * 4;
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: aligned as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    if bytes.len() == aligned {
+        queue.write_buffer(&buf, 0, bytes);
+    } else {
+        let mut padded = bytes.to_vec();
+        padded.resize(aligned, 0);
+        queue.write_buffer(&buf, 0, &padded);
+    }
+    buf
+}
+
+fn upload_f32(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    floats: &[f32],
+) -> wgpu::Buffer {
+    upload_bytes(device, queue, label, slice_as_bytes(floats))
+}
+
+fn upload_uniform<T: Copy>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    val: &T,
+) -> wgpu::Buffer {
+    let bytes = as_bytes(val);
+    let aligned = bytes.len().max(16).div_ceil(16) * 16;
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: aligned as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    if bytes.len() == aligned {
+        queue.write_buffer(&buf, 0, bytes);
+    } else {
+        let mut padded = bytes.to_vec();
+        padded.resize(aligned, 0);
+        queue.write_buffer(&buf, 0, &padded);
+    }
+    buf
+}

@@ -190,14 +190,15 @@ fn get_cpu_brand_string() -> Option<String> {
 /// Detect GPU adapters using wgpu (if the `gpu` feature is enabled).
 #[cfg(feature = "gpu")]
 fn detect_gpus() -> Vec<GpuInfo> {
-    // wgpu instance creation and adapter enumeration is async,
-    // but we use pollster to block on it since this runs once at startup.
+    // Use PRIMARY backends (Vulkan, DX12, Metal). Legacy OpenGL WGL context
+    // probing can deadlock multi-threaded test runners on Windows drivers and
+    // reports duplicate adapter strings.
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::all(),
+        backends: wgpu::Backends::PRIMARY,
         ..Default::default()
     });
 
-    let adapters = instance.enumerate_adapters(wgpu::Backends::all());
+    let adapters = instance.enumerate_adapters(wgpu::Backends::PRIMARY);
     let mut gpus = Vec::new();
 
     for adapter in adapters {

@@ -18,7 +18,11 @@ fn main() {
         let val = &gguf.metadata()[key];
         let display = match val {
             ternary_rs::MetadataValue::String(s) => {
-                if s.len() > 80 { format!("\"{}...\"", &s[..80]) } else { format!("\"{s}\"") }
+                if s.len() > 80 {
+                    format!("\"{}...\"", &s[..80])
+                } else {
+                    format!("\"{s}\"")
+                }
             }
             ternary_rs::MetadataValue::U32(v) => format!("{v}"),
             ternary_rs::MetadataValue::I32(v) => format!("{v}"),
@@ -36,6 +40,9 @@ fn main() {
     names.sort();
     for name in names {
         let info = &gguf.tensors()[name];
-        println!("  {name}: {:?} {:?} ({} elements)", info.ggml_type, info.shape, info.n_elements);
+        println!(
+            "  {name}: {:?} {:?} ({} elements)",
+            info.ggml_type, info.shape, info.n_elements
+        );
     }
 }

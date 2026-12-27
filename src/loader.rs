@@ -20,7 +20,7 @@
 use tracing::info;
 
 use crate::compute;
-use crate::gguf::{GgufFile, GgufError, ModelConfig};
+use crate::gguf::{GgufError, GgufFile, ModelConfig};
 use crate::layers::attention::MultiHeadAttention;
 use crate::layers::bitlinear::BitLinear;
 use crate::layers::model::{OutputProjection, TransformerModel};
@@ -124,7 +124,11 @@ pub fn load_model(path: &str) -> Result<LoadedModel, GgufError> {
 
     // Auto-detect compute backend (scalar / AVX2 / wgpu)
     let backend = compute::detect();
-    eprintln!("  [boot] Compute: {} ternary kernel", backend.name());
+    eprintln!(
+        "  [boot] Compute: {} ternary kernel (override: {}=avx2|wgpu|scalar)",
+        backend.name(),
+        compute::BACKEND_ENV
+    );
     info!(backend = backend.name(), "compute backend selected");
 
     // Embedding table
@@ -147,8 +151,15 @@ pub fn load_model(path: &str) -> Result<LoadedModel, GgufError> {
         let o_proj = BitLinear::with_backend(o_w, o_s, backend.clone());
 
         let attention = MultiHeadAttention::with_rope_layout(
-            q_proj, k_proj, v_proj, o_proj,
-            n_heads, n_kv_heads, head_dim, config.rope_theta, rope_layout,
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            config.rope_theta,
+            rope_layout,
         );
 
         // FFN projections (ternary)
@@ -161,10 +172,15 @@ pub fn load_model(path: &str) -> Result<LoadedModel, GgufError> {
         let down_proj = BitLinear::with_backend(down_w, down_s, backend.clone());
 
         // Optional ffn_sub_norm [intermediate_dim]: applied between activation(gate)⊙up and down
-        let ffn = if gguf.tensor_info(&format!("blk.{i}.ffn_sub_norm.weight")).is_some() {
+        let ffn = if gguf
+            .tensor_info(&format!("blk.{i}.ffn_sub_norm.weight"))
+            .is_some()
+        {
             let w = gguf.load_float(&format!("blk.{i}.ffn_sub_norm.weight"))?;
             let sub_norm = RmsNorm::new(w.data().to_vec(), config.rms_norm_eps);
-            SwiGLU::with_sub_norm_and_activation(gate_proj, up_proj, down_proj, sub_norm, activation)
+            SwiGLU::with_sub_norm_and_activation(
+                gate_proj, up_proj, down_proj, sub_norm, activation,
+            )
         } else {
             SwiGLU::with_activation(gate_proj, up_proj, down_proj, activation)
         };
@@ -177,19 +193,26 @@ pub fn load_model(path: &str) -> Result<LoadedModel, GgufError> {
         let ffn_norm = RmsNorm::new(ffn_norm_w.data().to_vec(), config.rms_norm_eps);
 
         // Optional attn_sub_norm [embed_dim]: applied to attention output before residual
-        let attn_sub_norm = if gguf.tensor_info(&format!("blk.{i}.attn_sub_norm.weight")).is_some() {
+        let attn_sub_norm = if gguf
+            .tensor_info(&format!("blk.{i}.attn_sub_norm.weight"))
+            .is_some()
+        {
             let w = gguf.load_float(&format!("blk.{i}.attn_sub_norm.weight"))?;
             Some(RmsNorm::new(w.data().to_vec(), config.rms_norm_eps))
         } else {
             None
         };
 
-        let block = TransformerBlock::with_sub_norms(
-            attn_norm, attention, attn_sub_norm, ffn_norm, ffn,
-        );
+        let block =
+            TransformerBlock::with_sub_norms(attn_norm, attention, attn_sub_norm, ffn_norm, ffn);
         blocks.push(block);
 
-        info!(layer = i, "loaded transformer block {}/{}", i + 1, config.n_layers);
+        info!(
+            layer = i,
+            "loaded transformer block {}/{}",
+            i + 1,
+            config.n_layers
+        );
     }
 
     // Final norm

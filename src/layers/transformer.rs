@@ -12,7 +12,7 @@
 //!   out = h + FFN(ffn_norm(h))
 
 use crate::layers::attention::MultiHeadAttention;
-use crate::layers::kv_cache::KvCache;
+use crate::layers::kv_cache::{KvCache, LayerScratch};
 use crate::layers::rmsnorm::RmsNorm;
 use crate::layers::swiglu::SwiGLU;
 
@@ -119,6 +119,12 @@ impl TransformerBlock {
         self.ffn_residual_scale = ffn_scale;
     }
 
+    /// Set the compute backend for every ternary projection in this block.
+    pub fn set_backend(&mut self, backend: std::sync::Arc<dyn crate::compute::ComputeBackend>) {
+        self.attention.set_backend(backend.clone());
+        self.ffn.set_backend(backend);
+    }
+
     /// Embedding dimension.
     pub fn embed_dim(&self) -> usize {
         self.attention.embed_dim()
@@ -127,6 +133,69 @@ impl TransformerBlock {
     /// Access the attention layer (for querying head config).
     pub fn attention(&self) -> &MultiHeadAttention {
         &self.attention
+    }
+
+    /// Intermediate FFN dimension (for sizing preallocated decode workspace).
+    pub fn ffn_intermediate_size(&self) -> usize {
+        self.ffn.intermediate_size()
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn components(
+        &self,
+    ) -> (&RmsNorm, &MultiHeadAttention, &RmsNorm, &SwiGLU, f32, f32) {
+        (
+            &self.attn_norm,
+            &self.attention,
+            &self.ffn_norm,
+            &self.ffn,
+            self.attn_residual_scale,
+            self.ffn_residual_scale,
+        )
+    }
+
+    /// Zero-allocation in-place single-token decode step using shared `LayerScratch` buffers.
+    pub fn forward_decode_step(
+        &self,
+        hidden: &mut [f32],
+        cache: &mut KvCache,
+        ws: &mut LayerScratch,
+    ) {
+        let embed_dim = self.embed_dim();
+        debug_assert_eq!(hidden.len(), embed_dim);
+
+        // 1. Pre-attention norm + fused QKV attention + in-place scaled residual
+        self.attn_norm
+            .forward_into(hidden, &mut ws.normed[..embed_dim]);
+        self.attention.forward_decode_into(
+            &ws.normed[..embed_dim],
+            cache,
+            &mut ws.q_i8,
+            &mut ws.qkv,
+            &mut ws.attn_heads,
+            &mut ws.scores,
+            &mut ws.sublayer_out[..embed_dim],
+        );
+
+        let attn_scale = self.attn_residual_scale;
+        for (h_val, &s_val) in hidden.iter_mut().zip(&ws.sublayer_out[..embed_dim]) {
+            *h_val += attn_scale * s_val;
+        }
+
+        // 2. Pre-FFN norm + fused Gate/Up FFN + in-place scaled residual
+        self.ffn_norm
+            .forward_into(hidden, &mut ws.normed[..embed_dim]);
+        self.ffn.forward_decode_into(
+            &ws.normed[..embed_dim],
+            &mut ws.q_i8,
+            &mut ws.gate_up,
+            &mut ws.sublayer_out[..embed_dim],
+        );
+
+        let ffn_scale = self.ffn_residual_scale;
+        for (h_val, &s_val) in hidden.iter_mut().zip(&ws.sublayer_out[..embed_dim]) {
+            *h_val += ffn_scale * s_val;
+        }
     }
 
     /// Forward pass over a sequence.
@@ -167,18 +236,15 @@ impl TransformerBlock {
     /// Forward pass with KV cache for incremental generation.
     ///
     /// Same as `forward()` but uses the cache for attention K/V storage.
-    pub fn forward_cached(
-        &self,
-        input: &[f32],
-        seq_len: usize,
-        cache: &mut KvCache,
-    ) -> Vec<f32> {
+    pub fn forward_cached(&self, input: &[f32], seq_len: usize, cache: &mut KvCache) -> Vec<f32> {
         let embed_dim = self.embed_dim();
         assert_eq!(input.len(), seq_len * embed_dim, "input shape mismatch");
 
         // 1. Attention sub-block with residual (Block Attention Residuals)
         let normed_for_attn = self.norm_sequence(&self.attn_norm, input, seq_len);
-        let attn_out = self.attention.forward_cached(&normed_for_attn, seq_len, cache);
+        let attn_out = self
+            .attention
+            .forward_cached(&normed_for_attn, seq_len, cache);
 
         let attn_scale = self.attn_residual_scale;
         let mut h = Vec::with_capacity(input.len());
@@ -200,13 +266,8 @@ impl TransformerBlock {
 
     /// Apply RmsNorm to each token in a sequence.
     fn norm_sequence(&self, norm: &RmsNorm, input: &[f32], seq_len: usize) -> Vec<f32> {
-        let embed_dim = self.embed_dim();
-        let mut output = Vec::with_capacity(input.len());
-        for t in 0..seq_len {
-            let start = t * embed_dim;
-            let token = &input[start..start + embed_dim];
-            output.extend_from_slice(&norm.forward(token));
-        }
+        let mut output = vec![0.0f32; input.len()];
+        norm.forward_sequence_into(input, seq_len, &mut output);
         output
     }
 }
@@ -254,7 +315,12 @@ mod tests {
         make_bitlinear(&weights, out_dim, in_dim, 1.0)
     }
 
-    fn make_test_block(embed_dim: usize, n_heads: usize, n_kv_heads: usize, intermediate: usize) -> TransformerBlock {
+    fn make_test_block(
+        embed_dim: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        intermediate: usize,
+    ) -> TransformerBlock {
         let head_dim = embed_dim / n_heads;
         let kv_dim = n_kv_heads * head_dim;
 
@@ -277,8 +343,7 @@ mod tests {
         let o_proj = make_identity_proj(embed_dim, embed_dim);
 
         let attention = MultiHeadAttention::new(
-            q_proj, k_proj, v_proj, o_proj,
-            n_heads, n_kv_heads, head_dim, 10000.0,
+            q_proj, k_proj, v_proj, o_proj, n_heads, n_kv_heads, head_dim, 10000.0,
         );
 
         // FFN projections
@@ -351,7 +416,10 @@ mod tests {
 
         // Output should not be identical to input (sublayers add something)
         assert!(
-            input.iter().zip(output.iter()).any(|(a, b)| (a - b).abs() > 1e-4),
+            input
+                .iter()
+                .zip(output.iter())
+                .any(|(a, b)| (a - b).abs() > 1e-4),
             "residual should modify the output"
         );
     }
@@ -363,7 +431,10 @@ mod tests {
         let out_b = block.forward(&vec![-1.0f32; 8], 1, 0);
 
         assert!(
-            out_a.iter().zip(out_b.iter()).any(|(a, b)| (a - b).abs() > 1e-4),
+            out_a
+                .iter()
+                .zip(out_b.iter())
+                .any(|(a, b)| (a - b).abs() > 1e-4),
             "different inputs should produce different outputs"
         );
     }
@@ -448,7 +519,10 @@ mod tests {
 
         // Different scales should produce different outputs
         assert!(
-            out_full.iter().zip(out_half.iter()).any(|(a, b)| (a - b).abs() > 1e-5),
+            out_full
+                .iter()
+                .zip(out_half.iter())
+                .any(|(a, b)| (a - b).abs() > 1e-5),
             "different residual scales should produce different outputs"
         );
     }
