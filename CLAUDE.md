@@ -66,7 +66,7 @@ Pure-Rust 1.58-bit inference engine. Ternary weights {-1, 0, +1}, zero multiplic
 
 ## Testing
 
-287 tests covering: bit packing roundtrips, I2S correctness, LUT-vs-I2S equivalence (exhaustive 9-combo), sub-byte alignment, quantization fidelity, layer forward passes, compression ratio, f16/bf16 conversion (exhaustive 65,536-pattern F16C/scalar equivalence, normals/subnormals/inf/NaN), GGUF header/metadata/tensor parsing, source-f16 embedding preservation, TQ1_0 base-3 decode, TQ2_0 remap, RoPE properties (identity at pos 0, magnitude preservation, relative position, frequency hierarchy), softmax stability, GQA head grouping, causal masking, SiLU activation, SwiGLU gating, residual connections, full model forward pass with tied/untied embeddings, and GPU/CPU cached equivalence.
+289 tests covering: bit packing roundtrips, I2S correctness, LUT-vs-I2S equivalence (exhaustive 9-combo), sub-byte alignment, quantization fidelity, layer forward passes, compression ratio, f16/bf16 conversion (exhaustive 65,536-pattern F16C/scalar equivalence, normals/subnormals/inf/NaN), GGUF header/metadata/tensor parsing, source-f16 embedding preservation, end-to-end BitNet `I2_S` + `F16` `load_model` GPU/CPU equivalence, control-token/chat-template BPE encoding, TQ1_0 base-3 decode, TQ2_0 remap, RoPE properties (identity at pos 0, magnitude preservation, relative position, frequency hierarchy), softmax stability, GQA head grouping, causal masking, SiLU activation, SwiGLU gating, residual connections, full model forward pass with tied/untied embeddings, and GPU/CPU cached equivalence.
 
 ## Roadmap
 

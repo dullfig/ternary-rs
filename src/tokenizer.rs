@@ -53,6 +53,21 @@ enum PreTokenizerType {
     Llama3,
 }
 
+/// Detected prompt/chat template style for interactive generation and validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatTemplate {
+    /// Raw completion (base model, no role wrapper).
+    Raw,
+    /// `microsoft/BitNet-b1.58-2B-4T` style: `User: {msg}<|eot_id|>Assistant: `
+    BitNetRoleEot,
+    /// LLaMA-3 Instruct header style: `<|start_header_id|>user<|end_header_id|>\n\n{msg}<|eot_id|>...`
+    Llama3Header,
+    /// Falcon-3 Instruct style: `<|user|>\n{msg}\n<|assistant|>\n`
+    Falcon3Role,
+    /// ChatML style: `<|im_start|>user\n{msg}<|im_end|>\n<|im_start|>assistant\n`
+    ChatMl,
+}
+
 /// A BPE tokenizer loaded from GGUF metadata.
 pub struct Tokenizer {
     /// Token ID → token string.
@@ -67,8 +82,14 @@ pub struct Tokenizer {
     byte_to_token: [u32; 256],
     /// Beginning of sequence token ID.
     bos_token_id: u32,
-    /// End of sequence token ID.
+    /// Primary end of sequence token ID.
     eos_token_id: u32,
+    /// All recognized end-of-sequence / end-of-turn stop token IDs (e.g. `128001` and `128009` `<|eot_id|>`).
+    eos_token_ids: Vec<u32>,
+    /// Control / user-defined special tokens matched verbatim before BPE pre-tokenization (longest-first).
+    special_tokens: Vec<(String, u32)>,
+    /// Raw Jinja `tokenizer.chat_template` string from GGUF metadata, if present.
+    chat_template_raw: Option<String>,
     /// BPE variant.
     mode: BpeMode,
     /// Pre-tokenizer type (how text is split before BPE).
@@ -98,10 +119,6 @@ impl Tokenizer {
             .get_metadata("tokenizer.ggml.pre")
             .and_then(|v| v.as_str())
             .unwrap_or("default");
-        let pre_type = match pre_str {
-            "llama3" | "falcon3" | "llama-v3" | "llama-bpe" => PreTokenizerType::Llama3,
-            _ => PreTokenizerType::Gpt2,
-        };
 
         // Extract token strings
         let tokens_meta = gguf
@@ -119,6 +136,18 @@ impl Tokenizer {
             .map(|v| v.as_str().unwrap_or("").to_string())
             .collect();
         let vocab_size = vocab.len();
+
+        let pre_type = match pre_str {
+            "llama3" | "falcon3" | "llama-v3" | "llama-bpe" | "smaug-bpe" => {
+                PreTokenizerType::Llama3
+            }
+            "default"
+                if mode == BpeMode::Gpt2 && vocab.iter().any(|t| t == "<|begin_of_text|>") =>
+            {
+                PreTokenizerType::Llama3
+            }
+            _ => PreTokenizerType::Gpt2,
+        };
 
         // Extract scores (may be absent for GPT-2)
         let scores: Vec<f32> = if let Some(scores_meta) = gguf.get_metadata("tokenizer.ggml.scores")
@@ -174,7 +203,12 @@ impl Tokenizer {
             .and_then(|v| v.as_u32())
             .unwrap_or(2);
 
-        Self::from_parts_with_mode(
+        let chat_template_raw = gguf
+            .get_metadata("tokenizer.chat_template")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        let mut tok = Self::from_parts_with_mode(
             vocab,
             scores,
             token_types,
@@ -183,7 +217,9 @@ impl Tokenizer {
             mode,
             pre_type,
             &merges,
-        )
+        )?;
+        tok.chat_template_raw = chat_template_raw;
+        Ok(tok)
     }
 
     /// Build tokenizer from raw parts (SentencePiece mode, for testing).
@@ -276,6 +312,46 @@ impl Tokenizer {
             }
         }
 
+        // Collect all end-of-sequence / end-of-turn token IDs (e.g. BitNet-b1.58-2B-4T uses
+        // both 128001 `<|end_of_text|>` and 128009 `<|eot_id|>`).
+        let mut eos_token_ids = vec![eos_token_id];
+        for candidate in [
+            "<|eot_id|>",
+            "<|end_of_text|>",
+            "<|endoftext|>",
+            "<|im_end|>",
+            "</s>",
+            "<|end|>",
+        ] {
+            if let Some(&id) = token_to_id.get(candidate) {
+                if !eos_token_ids.contains(&id) {
+                    eos_token_ids.push(id);
+                }
+            }
+        }
+
+        // Collect control / user-defined special tokens so chat templates like `<|eot_id|>`
+        // or `<|start_header_id|>` encode as single token IDs rather than splitting into ASCII punctuation.
+        let mut special_tokens: Vec<(String, u32)> = vocab
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, tok_str)| {
+                if tok_str.is_empty() {
+                    return None;
+                }
+                let ttype = token_types.get(idx).copied().unwrap_or(TokenType::Normal);
+                let is_delimited_special = tok_str.starts_with("<|") && tok_str.ends_with("|>");
+                if matches!(ttype, TokenType::Control | TokenType::UserDefined)
+                    || is_delimited_special
+                {
+                    Some((tok_str.clone(), idx as u32))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+
         Ok(Self {
             vocab,
             scores,
@@ -284,6 +360,9 @@ impl Tokenizer {
             byte_to_token,
             bos_token_id,
             eos_token_id,
+            eos_token_ids,
+            special_tokens,
+            chat_template_raw: None,
             mode,
             pre_type,
             merge_ranks,
@@ -305,6 +384,77 @@ impl Tokenizer {
         self.eos_token_id
     }
 
+    /// All recognized end-of-sequence / end-of-turn stop token IDs.
+    pub fn eos_token_ids(&self) -> &[u32] {
+        &self.eos_token_ids
+    }
+
+    /// Whether `id` is any recognized end-of-sequence or end-of-turn stop token.
+    #[inline]
+    pub fn is_eos_token(&self, id: u32) -> bool {
+        self.eos_token_ids.contains(&id)
+    }
+
+    /// Raw Jinja `tokenizer.chat_template` string from GGUF metadata, if present.
+    pub fn chat_template_raw(&self) -> Option<&str> {
+        self.chat_template_raw.as_deref()
+    }
+
+    /// Detect the appropriate chat/prompt template from GGUF metadata and vocabulary.
+    pub fn detect_chat_template(&self, model_name: Option<&str>) -> ChatTemplate {
+        if let Some(ref tpl) = self.chat_template_raw {
+            if tpl.contains("<|start_header_id|>") {
+                return ChatTemplate::Llama3Header;
+            }
+            if tpl.contains("Assistant:") && tpl.contains("<|eot_id|>") {
+                return ChatTemplate::BitNetRoleEot;
+            }
+            if tpl.contains("<|im_start|>") {
+                return ChatTemplate::ChatMl;
+            }
+            if tpl.contains("<|user|>") {
+                return ChatTemplate::Falcon3Role;
+            }
+        }
+
+        let name_lower = model_name.unwrap_or("").to_lowercase();
+        if name_lower.contains("instruct") || name_lower.contains("chat") {
+            if self.token_to_id.contains_key("<|user|>") {
+                return ChatTemplate::Falcon3Role;
+            }
+            if self.token_to_id.contains_key("<|start_header_id|>") && name_lower.contains("llama")
+            {
+                return ChatTemplate::Llama3Header;
+            }
+            if self.token_to_id.contains_key("<|im_start|>") {
+                return ChatTemplate::ChatMl;
+            }
+            if self.token_to_id.contains_key("<|eot_id|>") {
+                return ChatTemplate::BitNetRoleEot;
+            }
+        }
+
+        ChatTemplate::Raw
+    }
+
+    /// Format a single user turn according to `template`.
+    pub fn format_chat_user_turn(&self, template: ChatTemplate, user_msg: &str) -> String {
+        match template {
+            ChatTemplate::Raw => user_msg.to_string(),
+            ChatTemplate::BitNetRoleEot => {
+                format!("User: {}<|eot_id|>Assistant: ", user_msg.trim())
+            }
+            ChatTemplate::Llama3Header => format!(
+                "<|start_header_id|>user<|end_header_id|>\n\n{}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
+                user_msg.trim()
+            ),
+            ChatTemplate::Falcon3Role => format!("<|user|>\n{}\n<|assistant|>\n", user_msg),
+            ChatTemplate::ChatMl => {
+                format!("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n", user_msg)
+            }
+        }
+    }
+
     /// Get token string by ID.
     pub fn token(&self, id: u32) -> &str {
         &self.vocab[id as usize]
@@ -320,22 +470,69 @@ impl Tokenizer {
         self.token_types[id as usize]
     }
 
-    /// Encode text to token IDs.
+    /// Encode text to token IDs, matching control/special tokens verbatim before BPE.
     pub fn encode(&self, text: &str, add_bos: bool) -> Vec<u32> {
-        let mut tokens = Vec::new();
-        if add_bos {
-            tokens.push(self.bos_token_id);
-        }
         if text.is_empty() {
-            return tokens;
+            return if add_bos {
+                vec![self.bos_token_id]
+            } else {
+                Vec::new()
+            };
         }
 
+        let mut encoded = Vec::new();
+        let mut seg_start = 0usize;
+        let mut pos = 0usize;
+
+        while pos < text.len() {
+            let mut matched: Option<(&str, u32)> = None;
+            if !self.special_tokens.is_empty() {
+                let rest = &text[pos..];
+                for (spec_str, spec_id) in &self.special_tokens {
+                    if rest.starts_with(spec_str.as_str()) {
+                        matched = Some((spec_str.as_str(), *spec_id));
+                        break;
+                    }
+                }
+            }
+
+            if let Some((spec_str, spec_id)) = matched {
+                if seg_start < pos {
+                    self.encode_plain_segment(&text[seg_start..pos], seg_start == 0, &mut encoded);
+                }
+                encoded.push(spec_id);
+                pos += spec_str.len();
+                seg_start = pos;
+            } else {
+                let ch = text[pos..].chars().next().unwrap();
+                pos += ch.len_utf8();
+            }
+        }
+
+        if seg_start < text.len() {
+            self.encode_plain_segment(&text[seg_start..], seg_start == 0, &mut encoded);
+        }
+
+        if add_bos && encoded.first() != Some(&self.bos_token_id) {
+            let mut with_bos = Vec::with_capacity(encoded.len() + 1);
+            with_bos.push(self.bos_token_id);
+            with_bos.extend_from_slice(&encoded);
+            return with_bos;
+        }
+
+        encoded
+    }
+
+    fn encode_plain_segment(&self, segment: &str, is_first_segment: bool, tokens: &mut Vec<u32>) {
+        if segment.is_empty() {
+            return;
+        }
         match self.mode {
-            BpeMode::SentencePiece => self.encode_sentencepiece(text, &mut tokens),
-            BpeMode::Gpt2 => self.encode_gpt2(text, &mut tokens),
+            BpeMode::SentencePiece => {
+                self.encode_sentencepiece_segment(segment, is_first_segment, tokens)
+            }
+            BpeMode::Gpt2 => self.encode_gpt2(segment, tokens),
         }
-
-        tokens
     }
 
     /// Decode token IDs back to text.
@@ -350,9 +547,12 @@ impl Tokenizer {
     // SentencePiece BPE
     // -----------------------------------------------------------------------
 
-    fn encode_sentencepiece(&self, text: &str, tokens: &mut Vec<u32>) {
-        // Prepend space, replace all spaces with ▁
-        let text = format!(" {}", text).replace(' ', "\u{2581}");
+    fn encode_sentencepiece_segment(&self, text: &str, prepend_space: bool, tokens: &mut Vec<u32>) {
+        let text = if prepend_space {
+            format!(" {}", text).replace(' ', "\u{2581}")
+        } else {
+            text.replace(' ', "\u{2581}")
+        };
 
         let mut symbols = self.sp_initial_tokenize(&text);
         self.sp_bpe_merge(&mut symbols);
@@ -1349,5 +1549,41 @@ mod tests {
         assert_eq!(words[0], "hello");
         // Space should be separate from "world"
         assert!(words.iter().any(|w| w == "world"), "got: {:?}", words);
+    }
+
+    #[test]
+    fn gpt2_special_tokens_encode_verbatim_and_prevent_double_bos_and_detect_eot() {
+        let mut vocab = vec!["<|begin_of_text|>".to_string()];
+        let mut types = vec![TokenType::Control];
+        for b in 0..=255u8 {
+            vocab.push(gpt2_byte_to_char(b).to_string());
+            types.push(TokenType::Normal);
+        }
+        let end_of_text_id = vocab.len() as u32;
+        vocab.push("<|end_of_text|>".to_string());
+        types.push(TokenType::Control);
+        let eot_id = vocab.len() as u32;
+        vocab.push("<|eot_id|>".to_string());
+        types.push(TokenType::Control);
+
+        let tok = Tokenizer::from_parts_gpt2(vocab, types, 0, end_of_text_id, &[]).unwrap();
+        assert!(tok.is_eos_token(end_of_text_id));
+        assert!(tok.is_eos_token(eot_id));
+        assert!(!tok.is_eos_token(0));
+
+        let formatted = tok.format_chat_user_turn(ChatTemplate::BitNetRoleEot, "Hi");
+        assert_eq!(formatted, "User: Hi<|eot_id|>Assistant: ");
+
+        let ids = tok.encode(&formatted, true);
+        assert_eq!(ids[0], 0);
+        assert!(
+            ids.contains(&eot_id),
+            "expected single <|eot_id|> token {eot_id} in {ids:?}"
+        );
+
+        // Input already starting with <|begin_of_text|> must not double-insert BOS.
+        let with_explicit_bos = format!("<|begin_of_text|>{formatted}");
+        let ids2 = tok.encode(&with_explicit_bos, true);
+        assert_eq!(ids, ids2);
     }
 }

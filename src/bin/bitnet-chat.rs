@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use ternary_rs::layers::sampler::SamplerConfig;
 use ternary_rs::loader::load_model;
+use ternary_rs::tokenizer::ChatTemplate;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -20,6 +21,7 @@ fn main() {
         eprintln!("  --top-p <f32>       Nucleus sampling (default: 0.9)");
         eprintln!("  --max-tokens <n>    Max tokens per response (default: 256)");
         eprintln!("  --max-seq <n>       Max sequence length / KV cache (default: 2048)");
+        eprintln!("  --raw               Disable chat template wrapping (raw base completion)");
         std::process::exit(1);
     }
 
@@ -31,6 +33,7 @@ fn main() {
     let mut max_seq_len = 2048usize;
     let mut rep_penalty = 1.2f32;
     let mut rep_window = 64usize;
+    let mut force_raw = false;
 
     // Parse optional args
     let mut i = 2;
@@ -63,6 +66,10 @@ fn main() {
             "--rep-window" => {
                 rep_window = args[i + 1].parse().expect("invalid --rep-window value");
                 i += 2;
+            }
+            "--raw" => {
+                force_raw = true;
+                i += 1;
             }
             _ => {
                 eprintln!("Unknown option: {}", args[i]);
@@ -101,13 +108,16 @@ fn main() {
     let model = &loaded.model;
     let tokenizer = &loaded.tokenizer;
 
-    // Detect chat template from model name
-    let model_name = loaded.config.model_name.as_deref().unwrap_or("");
-    let is_instruct = model_name.to_lowercase().contains("instruct")
-        || model_name.to_lowercase().contains("chat");
-    if is_instruct {
+    // Detect chat template from GGUF metadata (`tokenizer.chat_template`) or model name
+    let chat_template = if force_raw {
+        ChatTemplate::Raw
+    } else {
+        tokenizer.detect_chat_template(loaded.config.model_name.as_deref())
+    };
+    if chat_template != ChatTemplate::Raw {
         eprintln!(
-            "Chat mode: instruct model detected, wrapping with <|user|>/<|assistant|> template"
+            "Chat mode: {:?} template active (pass --raw for raw completion)",
+            chat_template
         );
     }
 
@@ -152,13 +162,8 @@ fn main() {
             continue;
         }
 
-        // Wrap input with chat template if instruct model
-        // Format: <|user|>\n{message}\n<|assistant|>\n
-        let formatted_input = if is_instruct {
-            format!("<|user|>\n{}\n<|assistant|>\n", line)
-        } else {
-            line.to_string()
-        };
+        // Wrap input with detected chat template unless running in raw completion mode
+        let formatted_input = tokenizer.format_chat_user_turn(chat_template, line);
 
         // Tokenize input
         let add_bos = total_tokens == 0; // BOS only on first turn
@@ -212,12 +217,29 @@ fn main() {
         let mut generated = 0usize;
         let mut recent_text = String::new();
 
-        let eos = tokenizer.eos_token_id();
+        // Role markers that signal the model is starting a new turn without emitting EOT
+        let stop_markers: &[&str] = match chat_template {
+            ChatTemplate::BitNetRoleEot => &[
+                "User: ",
+                "\nUser:",
+                "<|eot_id|>",
+                "<|end_of_text|>",
+                "<|begin_of_text|>",
+            ],
+            _ => &[
+                "<|user|>",
+                "<|assistant|>",
+                "<|system|>",
+                "<|endoftext|>",
+                "<|eot_id|>",
+                "<|im_end|>",
+            ],
+        };
 
-        // Role markers that signal the model is starting a new turn
-        let stop_markers = ["<|user|>", "<|assistant|>", "<|system|>", "<|endoftext|>"];
-
-        while generated < max_tokens && next_token != eos && total_tokens < max_seq_len {
+        while generated < max_tokens
+            && !tokenizer.is_eos_token(next_token)
+            && total_tokens < max_seq_len
+        {
             // Decode the token and check for role markers
             let text = tokenizer.decode(&[next_token]);
 
@@ -242,8 +264,18 @@ fn main() {
             generated += 1;
 
             // Forward one token
-            let logits = model.forward_cached(&[next_token], &mut cache);
+            let logits = model.forward_cached_last(&[next_token], &mut cache);
             next_token = sampler.sample(&logits);
+        }
+
+        // In BitNet `User: ...<|eot_id|>Assistant: ...<|eot_id|>` sessions, feed `<|eot_id|>`
+        // into the KV cache if generation stopped at `<|eot_id|>` so multi-turn context stays aligned.
+        if chat_template == ChatTemplate::BitNetRoleEot
+            && tokenizer.is_eos_token(next_token)
+            && total_tokens < max_seq_len
+        {
+            let _ = model.forward_cached_last(&[next_token], &mut cache);
+            total_tokens += 1;
         }
 
         let decode_time = decode_start.elapsed();

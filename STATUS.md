@@ -4,8 +4,11 @@ Last verified: 2026-12-26, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
 
 ## Built
 
-- GGUF v3 loading (TQ1_0, TQ2_0, I2S, F32, F16, BF16), tokenizer, sampler, and
-  `load_model()` wiring into the full transformer.
+- GGUF v3 loading (TQ1_0, TQ2_0, I2S 32-byte scale tail, F32, F16, BF16),
+  tokenizer (including verbatim `<|eot_id|>` / `<|begin_of_text|>` control-token
+  matching, multi-EOS stop IDs, and `tokenizer.chat_template` detection for
+  BitNet `User: ...<|eot_id|>Assistant: `, LLaMA-3, Falcon-3, and ChatML),
+  sampler, and `load_model()` wiring into the full transformer.
 - F32 activations at layer boundaries; i8 is used only for quantized ternary
   projection inputs. F16 is a **weight-storage** format, never an intermediate
   activation format. `EmbeddingTable` and `GgufFile::load_embedding_table()`
@@ -36,9 +39,12 @@ Last verified: 2026-12-26, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
 
 ## Verification
 
-- `cargo test --release -- --test-threads=1`: **287 passed**.
-- `cargo test --no-default-features --release --lib`: **275 passed**.
+- `cargo test --release -- --test-threads=1`: **289 passed**.
+- `cargo test --no-default-features --release --lib`: **277 passed**.
 - `cargo clippy --lib --bins -- -D warnings`: clean, with and without GPU.
+- End-to-end `load_model()` integration test builds a BitNet-b1.58 GGUF v3 file
+  (`I2_S` 32-byte scale tail, `F16` `token_embd.weight`, sub-norms, `<|eot_id|>`
+  chat template) and verifies GPU-vs-AVX2 cached prefill/decode equivalence.
 - Direct GPU-resident vs AVX2 cached prefill/decode regressions cover both `f32`
   and source-`f16` embeddings, grouped query attention, distinct projection
   scales, sub-norms, RoPE, ReLU², residuals, all-token prefill logits, and
@@ -58,6 +64,7 @@ intermediate, 20 query / 5 KV heads, 128256 source-`f16` tied vocabulary
 | 8-tok prefill / 16-tok decode | 90.3 ms (88.6 tok/s) / 39.3 ms (25.47 tok/s) | **22.8 ms (350.9 tok/s)** / **7.1 ms (141.39 tok/s)** | 0.034948 |
 | 32-tok prefill / 32-tok decode | 240.9 ms (132.9 tok/s) / 40.4 ms (24.75 tok/s) | **72.7 ms (440.1 tok/s)** / **6.8 ms (147.80 tok/s)** | 0.010931 |
 | 128-tok prefill / 32-tok decode | 818.3 ms (156.4 tok/s) / 43.5 ms (23.01 tok/s) | **267.7 ms (478.1 tok/s)** / **7.1 ms (139.90 tok/s)** | 0.012006 |
+| Sustained 3-trial (32 prefill / 64 decode, median) | 256.0 ms (125.0 tok/s) / 45.2 ms (22.10 tok/s) | **62.6 ms (511.3 tok/s)** / **6.9 ms (144.65 tok/s)** | 0.018651 |
 
 Attribution of the GPU prefill gains over the post-fusion baseline (554.5 ms /
 57.7 tok/s at 32 tokens; 651.0 ms / 196.6 tok/s at 128 tokens):
