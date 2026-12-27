@@ -8,7 +8,11 @@ Last verified: 2026-12-26, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
   `load_model()` wiring into the full transformer.
 - F32 activations at layer boundaries; i8 is used only for quantized ternary
   projection inputs. F16 is a **weight-storage** format, never an intermediate
-  activation format.
+  activation format. `EmbeddingTable` and `GgufFile::load_embedding_table()`
+  preserve source `F16` GGUF embeddings and float output heads as 16-bit weights
+  in host memory (avoiding 1.25 GiB `f32` expansion and 626 MiB duplicate
+  `output_f16` / GPU upload buffers on 128K × 2560 tables) while converting
+  selected rows to `f32` on lookup.
 - KV-cached autoregressive generation, including GPU-side sequence tracking.
 - BitNet b1.58 architecture: tied embeddings, halved RoPE, ReLU² gated FFN,
   and sub-normalization before O/down projections.
@@ -26,13 +30,14 @@ Last verified: 2026-12-26, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
 
 ## Verification
 
-- `cargo test --release -- --test-threads=1`: **281 passed**.
-- `cargo test --no-default-features --release --lib`: **270 passed**.
+- `cargo test --release -- --test-threads=1`: **287 passed**.
+- `cargo test --no-default-features --release --lib`: **275 passed**.
 - `cargo clippy --lib --bins -- -D warnings`: clean, with and without GPU.
-- Direct GPU-resident vs AVX2 cached prefill/decode regression covers grouped
-  query attention, distinct projection scales, sub-norms, RoPE, ReLU²,
-  residuals, all-token prefill logits, and a tied output head. Fused packing
-  and sibling-scale preservation also have a deterministic regression.
+- Direct GPU-resident vs AVX2 cached prefill/decode regressions cover both `f32`
+  and source-`f16` embeddings, grouped query attention, distinct projection
+  scales, sub-norms, RoPE, ReLU², residuals, all-token prefill logits, and
+  tied/untied float output heads. Fused packing and sibling-scale preservation
+  also have a deterministic regression.
 - Synthetic 2B end-to-end comparison reports CPU/GPU logit max absolute
   difference; it is not a real-model quality or correctness evaluation.
 
@@ -69,11 +74,9 @@ not used as a proxy for model-level backend selection.
 2. Integrate `device-probe` for measured GPU capabilities/device selection and
    `vram-heap` for budgeted static weights, KV storage, and reusable workspaces.
    Their wgpu version must match ours; adoption alone is not a speedup claim.
-3. Preserve f16 source embedding storage instead of eagerly expanding real
-   GGUF weights to f32. Do not downcast f32 activations to f16.
-4. Benchmark real GGUF weights and verify generated answers against a trusted
+3. Benchmark real GGUF weights and verify generated answers against a trusted
    reference before calling the engine model-compatible or production-ready.
-5. Add ARM NEON and AVX-512 kernels, retaining scalar and AVX2 fallbacks.
+4. Add ARM NEON and AVX-512 kernels, retaining scalar and AVX2 fallbacks.
 
 ## Guardrails
 

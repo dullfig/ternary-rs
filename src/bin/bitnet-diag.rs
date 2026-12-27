@@ -245,16 +245,15 @@ fn attention_probe(gguf: &GgufFile, loaded: &ternary_rs::loader::LoadedModel) {
         tok.token(tok1)
     );
 
-    // Look up embeddings
-    let embed_data = loaded.model.embedding_data();
-    let emb0 = &embed_data[tok0 as usize * embed_dim..(tok0 as usize + 1) * embed_dim];
-    let emb1 = &embed_data[tok1 as usize * embed_dim..(tok1 as usize + 1) * embed_dim];
+    // Look up f32 embeddings for the selected tokens (converts on demand if stored as f16)
+    let emb0 = loaded.model.token_embedding(tok0);
+    let emb1 = loaded.model.token_embedding(tok1);
 
     // Project through Q and K
-    let q0 = q_proj.forward(emb0);
-    let q1 = q_proj.forward(emb1);
-    let k0 = k_proj.forward(emb0);
-    let k1 = k_proj.forward(emb1);
+    let q0 = q_proj.forward(&emb0);
+    let q1 = q_proj.forward(&emb1);
+    let k0 = k_proj.forward(&emb0);
+    let k1 = k_proj.forward(&emb1);
 
     println!("  Q0 first 8: {:?}", &q0[..8.min(q0.len())]);
     println!("  K0 first 8: {:?}", &k0[..8.min(k0.len())]);

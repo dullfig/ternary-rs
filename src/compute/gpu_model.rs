@@ -18,7 +18,7 @@ use crate::layers::rmsnorm::RmsNorm;
 use crate::layers::rope::RoPELayout;
 use crate::layers::swiglu::GateActivation;
 use crate::layers::transformer::TransformerBlock;
-use crate::tensor::INTERLEAVE_WIDTH;
+use crate::tensor::{f32_to_f16, EmbeddingTable, INTERLEAVE_WIDTH};
 
 /// Maximum tokens processed per single GPU dispatch batch during prompt prefill.
 const MAX_GPU_BATCH: usize = 32;
@@ -749,43 +749,8 @@ fn as_bytes<T: Copy>(val: &T) -> &[u8] {
 
 fn slice_as_bytes<T: Copy>(vals: &[T]) -> &[u8] {
     let ptr = vals.as_ptr() as *const u8;
-    // SAFETY: Used only for plain f32 / u32 slices.
+    // SAFETY: Used only for plain f32, u32, and little-endian u16 slices (all POD with no padding).
     unsafe { std::slice::from_raw_parts(ptr, std::mem::size_of_val(vals)) }
-}
-
-/// IEEE-754 round-to-nearest-even `f32 -> f16` conversion.
-#[inline]
-fn f32_to_f16_bits(val: f32) -> u16 {
-    let bits = val.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32;
-    let mant = bits & 0x007F_FFFF;
-
-    if exp == 255 {
-        return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
-    }
-    let new_exp = exp - 127 + 15;
-    if new_exp >= 31 {
-        return sign | 0x7BFF;
-    }
-    if new_exp <= 0 {
-        if new_exp < -10 {
-            return sign;
-        }
-        let full_mant = mant | 0x0080_0000;
-        let shift = (14 - new_exp) as u32;
-        return sign | ((full_mant >> shift) as u16);
-    }
-    let rne = (mant + 0x0FFF + ((mant >> 13) & 1)) >> 13;
-    if rne >= 0x0400 {
-        if new_exp + 1 >= 31 {
-            sign | 0x7BFF
-        } else {
-            sign | (((new_exp + 1) as u16) << 10)
-        }
-    } else {
-        sign | ((new_exp as u16) << 10) | (rne as u16)
-    }
 }
 
 /// Pack row-major `[rows, cols]` `f32` matrix into `[rows, cols / 2]` `u32` words (`2 × f16` per `u32`).
@@ -798,8 +763,8 @@ fn pack_f32_matrix_to_f16_u32(data: &[f32], rows: usize, cols: usize) -> Vec<u32
         .zip(data.par_chunks(1024 * cols))
         .for_each(|(dst_chunk, src_chunk)| {
             for (u_dst, pair) in dst_chunk.iter_mut().zip(src_chunk.chunks_exact(2)) {
-                let lo = f32_to_f16_bits(pair[0]) as u32;
-                let hi = f32_to_f16_bits(pair[1]) as u32;
+                let lo = f32_to_f16(pair[0]) as u32;
+                let hi = f32_to_f16(pair[1]) as u32;
                 *u_dst = lo | (hi << 16);
             }
         });
@@ -932,7 +897,7 @@ impl GpuModelRunner {
     /// Returns `None` if dimensions are not multiples of 128 (`Interleaved128` requirement)
     /// or if no `WgpuContext` is available.
     pub fn try_new(
-        embedding_data: &[f32],
+        embedding: &EmbeddingTable,
         blocks: &[TransformerBlock],
         final_norm: &RmsNorm,
         output_proj: &OutputProjection,
@@ -1411,7 +1376,7 @@ impl GpuModelRunner {
                     vocab_rows: vocab_size as u32,
                 }
             }
-            OutputProjection::Float(tensor) => Self::build_f16_head(
+            OutputProjection::Float(tensor) => Self::build_f16_head_from_f32(
                 device,
                 queue,
                 &bgl_f16_out,
@@ -1427,7 +1392,7 @@ impl GpuModelRunner {
                 vocab_size,
                 embed_dim,
             ),
-            OutputProjection::TiedEmbedding => Self::build_f16_head(
+            OutputProjection::FloatTable(table) => Self::build_f16_head_from_table(
                 device,
                 queue,
                 &bgl_f16_out,
@@ -1439,7 +1404,23 @@ impl GpuModelRunner {
                 &dummy_scale_buf,
                 &logits_buf,
                 &step_buf,
-                embedding_data,
+                table,
+                vocab_size,
+                embed_dim,
+            ),
+            OutputProjection::TiedEmbedding => Self::build_f16_head_from_table(
+                device,
+                queue,
+                &bgl_f16_out,
+                &make_norm_quant_bg,
+                &hidden_buf,
+                final_norm,
+                &final_normed_buf,
+                &dummy_quant_buf,
+                &dummy_scale_buf,
+                &logits_buf,
+                &step_buf,
+                embedding,
                 vocab_size,
                 embed_dim,
             ),
@@ -1491,7 +1472,194 @@ impl GpuModelRunner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_f16_head<F>(
+    fn build_f16_head_from_table<F>(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bgl_f16_out: &wgpu::BindGroupLayout,
+        make_norm_quant_bg: &F,
+        hidden_buf: &wgpu::Buffer,
+        final_norm: &RmsNorm,
+        final_normed_buf: &wgpu::Buffer,
+        dummy_quant_buf: &wgpu::Buffer,
+        dummy_scale_buf: &wgpu::Buffer,
+        logits_buf: &wgpu::Buffer,
+        step_buf: &wgpu::Buffer,
+        table: &EmbeddingTable,
+        vocab_size: usize,
+        embed_dim: usize,
+    ) -> GpuOutputHead
+    where
+        F: Fn(
+            &wgpu::Buffer,
+            Option<&RmsNorm>,
+            &wgpu::Buffer,
+            &wgpu::Buffer,
+            &wgpu::Buffer,
+            usize,
+            u32,
+            usize,
+        ) -> wgpu::BindGroup,
+    {
+        if let Some(weights_f16) = table.as_f16_slice() {
+            return Self::build_f16_head_from_f16(
+                device,
+                queue,
+                bgl_f16_out,
+                make_norm_quant_bg,
+                hidden_buf,
+                final_norm,
+                final_normed_buf,
+                dummy_quant_buf,
+                dummy_scale_buf,
+                logits_buf,
+                step_buf,
+                weights_f16,
+                vocab_size,
+                embed_dim,
+            );
+        }
+
+        let weights_f32 = table
+            .as_f32_slice()
+            .expect("EmbeddingTable must store either f16 or f32 weights");
+        Self::build_f16_head_from_f32(
+            device,
+            queue,
+            bgl_f16_out,
+            make_norm_quant_bg,
+            hidden_buf,
+            final_norm,
+            final_normed_buf,
+            dummy_quant_buf,
+            dummy_scale_buf,
+            logits_buf,
+            step_buf,
+            weights_f32,
+            vocab_size,
+            embed_dim,
+        )
+    }
+
+    /// Upload pre-packed IEEE 754 `f16` (`u16`) vocabulary weights directly to VRAM chunks
+    /// without materializing a temporary `f32` or repacked `Vec<u32>` table on little-endian hosts.
+    #[allow(clippy::too_many_arguments)]
+    fn build_f16_head_from_f16<F>(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bgl_f16_out: &wgpu::BindGroupLayout,
+        make_norm_quant_bg: &F,
+        hidden_buf: &wgpu::Buffer,
+        final_norm: &RmsNorm,
+        final_normed_buf: &wgpu::Buffer,
+        dummy_quant_buf: &wgpu::Buffer,
+        dummy_scale_buf: &wgpu::Buffer,
+        logits_buf: &wgpu::Buffer,
+        step_buf: &wgpu::Buffer,
+        weights_f16: &[u16],
+        vocab_size: usize,
+        embed_dim: usize,
+    ) -> GpuOutputHead
+    where
+        F: Fn(
+            &wgpu::Buffer,
+            Option<&RmsNorm>,
+            &wgpu::Buffer,
+            &wgpu::Buffer,
+            &wgpu::Buffer,
+            usize,
+            u32,
+            usize,
+        ) -> wgpu::BindGroup,
+    {
+        assert!(embed_dim.is_multiple_of(2));
+        assert_eq!(weights_f16.len(), vocab_size * embed_dim);
+
+        let final_norm_all_bg = make_norm_quant_bg(
+            hidden_buf,
+            Some(final_norm),
+            final_normed_buf,
+            dummy_quant_buf,
+            dummy_scale_buf,
+            embed_dim,
+            2,
+            embed_dim,
+        );
+        let final_norm_last_bg = make_norm_quant_bg(
+            hidden_buf,
+            Some(final_norm),
+            final_normed_buf,
+            dummy_quant_buf,
+            dummy_scale_buf,
+            embed_dim,
+            3,
+            embed_dim,
+        );
+
+        let bytes_per_row = embed_dim * 2;
+        let max_binding_bytes = (device.limits().max_storage_buffer_binding_size as usize)
+            .min(device.limits().max_buffer_size as usize);
+        let max_rows_per_chunk = (max_binding_bytes / bytes_per_row).max(1) & !7usize;
+        let max_rows_per_chunk = max_rows_per_chunk.max(8);
+
+        let mut chunks = Vec::new();
+        let mut row_offset = 0usize;
+        while row_offset < vocab_size {
+            let chunk_rows = (vocab_size - row_offset).min(max_rows_per_chunk);
+            let slice_u16 =
+                &weights_f16[row_offset * embed_dim..(row_offset + chunk_rows) * embed_dim];
+
+            #[cfg(target_endian = "little")]
+            let w_buf = upload_bytes(device, queue, "f16_vocab_chunk", slice_as_bytes(slice_u16));
+
+            #[cfg(not(target_endian = "little"))]
+            let w_buf = {
+                let packed_chunk: Vec<u32> = slice_u16
+                    .chunks_exact(2)
+                    .map(|pair| (pair[0] as u32) | ((pair[1] as u32) << 16))
+                    .collect();
+                upload_bytes(
+                    device,
+                    queue,
+                    "f16_vocab_chunk",
+                    slice_as_bytes(&packed_chunk),
+                )
+            };
+
+            let p_buf = upload_uniform(
+                device,
+                queue,
+                "f16_proj_params",
+                &F16ProjParams {
+                    row_offset: row_offset as u32,
+                    chunk_rows: chunk_rows as u32,
+                    total_vocab: vocab_size as u32,
+                    embed_dim: embed_dim as u32,
+                },
+            );
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("f16_out_bg"),
+                layout: bgl_f16_out,
+                entries: &[
+                    bg_entry(0, &w_buf),
+                    bg_entry(1, final_normed_buf),
+                    bg_entry(2, logits_buf),
+                    bg_entry(3, &p_buf),
+                    bg_entry(4, step_buf),
+                ],
+            });
+            chunks.push((chunk_rows as u32, bg));
+            row_offset += chunk_rows;
+        }
+
+        GpuOutputHead::F16Chunks {
+            final_norm_all_bg,
+            final_norm_last_bg,
+            chunks,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_f16_head_from_f32<F>(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         bgl_f16_out: &wgpu::BindGroupLayout,
@@ -1740,7 +1908,7 @@ impl GpuModelRunner {
     /// while projecting vocabulary logits only for the final token.
     pub fn forward_cached(
         &self,
-        embedding_data: &[f32],
+        embedding: &EmbeddingTable,
         tokens: &[u32],
         cache: &mut ModelKvCache,
         last_only: bool,
@@ -1754,7 +1922,7 @@ impl GpuModelRunner {
             tokens.len(),
             cache.max_seq_len()
         );
-        let logits = self.run_sequence(embedding_data, tokens, start_pos, last_only);
+        let logits = self.run_sequence(embedding, tokens, start_pos, last_only);
         cache.advance_gpu_seq_len(tokens.len());
         logits
     }
@@ -1762,7 +1930,7 @@ impl GpuModelRunner {
     /// Execute a stateless (non-cached) forward pass entirely on GPU.
     pub fn forward_stateless(
         &self,
-        embedding_data: &[f32],
+        embedding: &EmbeddingTable,
         tokens: &[u32],
         start_pos: usize,
         last_only: bool,
@@ -1772,12 +1940,12 @@ impl GpuModelRunner {
         // if start_pos == 0. When start_pos > 0, CPU path is used by caller so RoPE
         // relative-offset semantics match non-cached `forward(tokens, start_pos)`.
         debug_assert_eq!(start_pos, 0);
-        self.run_sequence(embedding_data, tokens, 0, last_only)
+        self.run_sequence(embedding, tokens, 0, last_only)
     }
 
     fn run_sequence(
         &self,
-        embedding_data: &[f32],
+        embedding: &EmbeddingTable,
         tokens: &[u32],
         initial_pos: usize,
         last_only: bool,
@@ -1794,7 +1962,7 @@ impl GpuModelRunner {
             Vec::with_capacity(seq_len * self.vocab_size)
         };
 
-        let mut emb_staging = Vec::with_capacity(seq_len.min(MAX_GPU_BATCH) * self.embed_dim);
+        let mut emb_staging = vec![0.0f32; seq_len.min(MAX_GPU_BATCH) * self.embed_dim];
         let mut offset = 0usize;
 
         while offset < seq_len {
@@ -1803,22 +1971,24 @@ impl GpuModelRunner {
             let emit_logits = !last_only || is_final_chunk;
             let emit_last_only = last_only && is_final_chunk;
 
-            // Gather token embeddings on CPU (`chunk_len * embed_dim` floats — 10 KB for decode!)
-            emb_staging.clear();
-            for &tok in &tokens[offset..offset + chunk_len] {
+            // Gather token embeddings on CPU as f32 activations (`chunk_len * embed_dim` floats — 10 KB for decode!)
+            let active_floats = chunk_len * self.embed_dim;
+            for (slot, &tok) in tokens[offset..offset + chunk_len].iter().enumerate() {
                 let t = tok as usize;
                 assert!(
                     t < self.vocab_size,
                     "token ID {tok} out of range (vocab_size={})",
                     self.vocab_size
                 );
-                let s = t * self.embed_dim;
-                emb_staging.extend_from_slice(&embedding_data[s..s + self.embed_dim]);
+                embedding.write_row_f32(
+                    t,
+                    &mut emb_staging[slot * self.embed_dim..(slot + 1) * self.embed_dim],
+                );
             }
 
             let chunk_logits = self.dispatch_chunk(
                 &dyn_state,
-                &emb_staging,
+                &emb_staging[..active_floats],
                 initial_pos + offset,
                 chunk_len,
                 emit_logits,

@@ -519,6 +519,12 @@ impl FloatTensor {
         self.data.is_empty()
     }
 
+    /// Consume this tensor and return its underlying `f32` storage without copying.
+    #[inline]
+    pub fn into_data(self) -> Vec<f32> {
+        self.data
+    }
+
     /// Quantize this float tensor to an 8-bit activation tensor.
     pub fn to_activation(&self) -> ActivationTensor {
         ActivationTensor::quantize(&self.data, self.shape.clone())
@@ -528,6 +534,279 @@ impl FloatTensor {
 impl fmt::Debug for FloatTensor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "FloatTensor({:?})", self.shape)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IEEE 754 f16 helpers & source-precision EmbeddingTable
+// ---------------------------------------------------------------------------
+
+/// Convert an IEEE 754 half-precision (`f16`) bit pattern to `f32`.
+///
+/// Layout: `1 sign | 5 exponent | 10 mantissa`.
+#[inline]
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) & 1) as u32;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let mant = (bits & 0x3FF) as u32;
+
+    if exp == 0 {
+        if mant == 0 {
+            f32::from_bits(sign << 31)
+        } else {
+            // Subnormal: (-1)^sign * 2^-14 * (mant / 1024) = (-1)^sign * mant * 2^-24.
+            // 0x3380_0000 is exact 2^-24 in IEEE 754 f32.
+            let val = (mant as f32) * f32::from_bits(0x3380_0000);
+            if sign == 1 {
+                -val
+            } else {
+                val
+            }
+        }
+    } else if exp == 31 {
+        let f32_mant = if mant == 0 { 0 } else { (mant | 0x200) << 13 };
+        f32::from_bits((sign << 31) | (0xFF << 23) | f32_mant)
+    } else {
+        let f32_exp = exp + 127 - 15;
+        f32::from_bits((sign << 31) | (f32_exp << 23) | (mant << 13))
+    }
+}
+
+/// Convert an `f32` value to IEEE 754 half-precision (`f16`) bits using round-to-nearest-even.
+///
+/// Finite values beyond normal `f16` range clamp to `±65504.0` (`0x7BFF` / `0xFBFF`).
+#[inline]
+pub fn f32_to_f16(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+
+    if exp == 255 {
+        return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7BFF;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let full_mant = mant | 0x0080_0000;
+        let shift = (14 - new_exp) as u32;
+        return sign | ((full_mant >> shift) as u16);
+    }
+    let rne = (mant + 0x0FFF + ((mant >> 13) & 1)) >> 13;
+    if rne >= 0x0400 {
+        if new_exp + 1 >= 31 {
+            sign | 0x7BFF
+        } else {
+            sign | (((new_exp + 1) as u16) << 10)
+        }
+    } else {
+        sign | ((new_exp as u16) << 10) | (rne as u16)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn convert_f16_to_f32_f16c(src: &[u16], dst: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = src.len();
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let h = _mm_loadu_si128(sp.add(i) as *const __m128i);
+        let f = _mm256_cvtph_ps(h);
+        _mm256_storeu_ps(dp.add(i), f);
+        i += 8;
+    }
+    while i < n {
+        *dp.add(i) = f16_to_f32(*sp.add(i));
+        i += 1;
+    }
+}
+
+/// Convert a slice of IEEE 754 `f16` values into `f32` activations.
+#[inline]
+pub fn convert_f16_slice_to_f32(src: &[u16], dst: &mut [f32]) {
+    assert_eq!(src.len(), dst.len(), "f16->f32 slice lengths must match");
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c") {
+        // SAFETY: AVX2 and F16C are detected at runtime and src.len() == dst.len().
+        unsafe { convert_f16_to_f32_f16c(src, dst) };
+        return;
+    }
+
+    for (d, &bits) in dst.iter_mut().zip(src.iter()) {
+        *d = f16_to_f32(bits);
+    }
+}
+
+/// Precision-preserving 2D weight matrix for token embeddings and float output heads.
+///
+/// Keeps GGUF `F16` weights as packed `u16` halves in host memory instead of eagerly
+/// expanding 128K-row tables to `f32`, while still producing `f32` activations at
+/// layer boundaries on every row lookup.
+#[derive(Clone)]
+pub struct EmbeddingTable {
+    storage: EmbeddingStorage,
+    rows: usize,
+    cols: usize,
+}
+
+#[derive(Clone)]
+enum EmbeddingStorage {
+    F32(Vec<f32>),
+    F16(Vec<u16>),
+}
+
+impl EmbeddingTable {
+    /// Construct an `f32`-backed `[rows, cols]` table.
+    pub fn from_f32(data: Vec<f32>, rows: usize, cols: usize) -> Self {
+        let expected = rows
+            .checked_mul(cols)
+            .expect("embedding table dimensions overflow usize");
+        assert_eq!(
+            data.len(),
+            expected,
+            "f32 embedding data length ({}) must match rows*cols ({rows}*{cols}={expected})",
+            data.len()
+        );
+        Self {
+            storage: EmbeddingStorage::F32(data),
+            rows,
+            cols,
+        }
+    }
+
+    /// Construct an IEEE 754 `f16`-backed `[rows, cols]` table from raw `u16` bit patterns.
+    pub fn from_f16(data: Vec<u16>, rows: usize, cols: usize) -> Self {
+        let expected = rows
+            .checked_mul(cols)
+            .expect("embedding table dimensions overflow usize");
+        assert_eq!(
+            data.len(),
+            expected,
+            "f16 embedding data length ({}) must match rows*cols ({rows}*{cols}={expected})",
+            data.len()
+        );
+        Self {
+            storage: EmbeddingStorage::F16(data),
+            rows,
+            cols,
+        }
+    }
+
+    /// Convert a 2D `FloatTensor` into an `EmbeddingTable` without copying its `Vec<f32>`.
+    pub fn from_float_tensor(tensor: FloatTensor) -> Self {
+        assert_eq!(tensor.shape().len(), 2, "embedding must be 2D");
+        let rows = tensor.shape()[0];
+        let cols = tensor.shape()[1];
+        Self::from_f32(tensor.into_data(), rows, cols)
+    }
+
+    #[inline]
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    #[inline]
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    #[inline]
+    pub fn shape(&self) -> [usize; 2] {
+        [self.rows, self.cols]
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.rows * self.cols
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Whether this table stores raw IEEE 754 `f16` weights rather than `f32`.
+    #[inline]
+    pub fn is_f16(&self) -> bool {
+        matches!(self.storage, EmbeddingStorage::F16(_))
+    }
+
+    /// Resident host memory footprint of the weight buffer in bytes.
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        match &self.storage {
+            EmbeddingStorage::F32(v) => v.len() * std::mem::size_of::<f32>(),
+            EmbeddingStorage::F16(v) => v.len() * std::mem::size_of::<u16>(),
+        }
+    }
+
+    /// Borrow the underlying `f32` slice if stored in `f32` precision.
+    #[inline]
+    pub fn as_f32_slice(&self) -> Option<&[f32]> {
+        match &self.storage {
+            EmbeddingStorage::F32(v) => Some(v.as_slice()),
+            EmbeddingStorage::F16(_) => None,
+        }
+    }
+
+    /// Borrow the underlying `f16` (`u16` bits) slice if stored in `f16` precision.
+    #[inline]
+    pub fn as_f16_slice(&self) -> Option<&[u16]> {
+        match &self.storage {
+            EmbeddingStorage::F32(_) => None,
+            EmbeddingStorage::F16(v) => Some(v.as_slice()),
+        }
+    }
+
+    /// Look up a single row and write its `f32` activation vector into `dst` (zero heap allocation).
+    #[inline]
+    pub fn write_row_f32(&self, row: usize, dst: &mut [f32]) {
+        assert!(
+            row < self.rows,
+            "row {row} out of range (rows={})",
+            self.rows
+        );
+        assert_eq!(
+            dst.len(),
+            self.cols,
+            "destination slice len ({}) must match cols ({})",
+            dst.len(),
+            self.cols
+        );
+        let start = row * self.cols;
+        let end = start + self.cols;
+        match &self.storage {
+            EmbeddingStorage::F32(data) => dst.copy_from_slice(&data[start..end]),
+            EmbeddingStorage::F16(data) => convert_f16_slice_to_f32(&data[start..end], dst),
+        }
+    }
+
+    /// Look up a single row as an owned `Vec<f32>`.
+    pub fn row_to_f32(&self, row: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; self.cols];
+        self.write_row_f32(row, &mut out);
+        out
+    }
+}
+
+impl From<FloatTensor> for EmbeddingTable {
+    fn from(tensor: FloatTensor) -> Self {
+        Self::from_float_tensor(tensor)
+    }
+}
+
+impl fmt::Debug for EmbeddingTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let dtype = if self.is_f16() { "f16" } else { "f32" };
+        write!(f, "EmbeddingTable([{}, {}], {dtype})", self.rows, self.cols)
     }
 }
 
@@ -769,5 +1048,52 @@ mod tests {
             (ratio - 16.0).abs() < 0.1,
             "expected ~16× compression, got {ratio}×"
         );
+    }
+
+    #[test]
+    fn f16_slice_conversion_matches_scalar_all_65536_patterns() {
+        // 65,536 exhaustive u16 values + 5 extra tail items to cover both 8-wide F16C and scalar tail.
+        let mut all_bits: Vec<u16> = (0u32..=65_535).map(|b| b as u16).collect();
+        all_bits.extend_from_slice(&[0x0001, 0x3C00, 0xBC00, 0x7BFF, 0x8000]);
+
+        let mut actual = vec![0.0f32; all_bits.len()];
+        convert_f16_slice_to_f32(&all_bits, &mut actual);
+
+        for (&bits, &got) in all_bits.iter().zip(actual.iter()) {
+            let expected = f16_to_f32(bits);
+            if expected.is_nan() {
+                assert!(got.is_nan(), "expected NaN for 0x{bits:04X}, got {got}");
+            } else {
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "f16->f32 bit mismatch for 0x{bits:04X}: got {got} (0x{:08X}), expected {expected} (0x{:08X})",
+                    got.to_bits(),
+                    expected.to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn embedding_table_f16_preserves_half_footprint_and_lookup_f32() {
+        let rows = 4;
+        let cols = 19; // intentionally non-multiple of 8 to test SIMD + scalar remainder
+        let f32_vals: Vec<f32> = (0..rows * cols)
+            .map(|i| (i as f32 - 35.0) * 0.125) // exact binary fractions in f16
+            .collect();
+        let f16_vals: Vec<u16> = f32_vals.iter().map(|&v| f32_to_f16(v)).collect();
+
+        let table = EmbeddingTable::from_f16(f16_vals.clone(), rows, cols);
+        assert!(table.is_f16());
+        assert_eq!(table.shape(), [rows, cols]);
+        assert_eq!(table.byte_len(), rows * cols * 2);
+        assert!(table.as_f32_slice().is_none());
+        assert_eq!(table.as_f16_slice(), Some(f16_vals.as_slice()));
+
+        for r in 0..rows {
+            let looked_up = table.row_to_f32(r);
+            assert_eq!(looked_up, &f32_vals[r * cols..(r + 1) * cols]);
+        }
     }
 }

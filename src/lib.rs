@@ -28,5 +28,5 @@ pub mod tokenizer;
 
 pub use gguf::{GgmlType, GgufError, GgufFile, MetadataValue, ModelConfig, TensorInfo};
 pub use loader::{load_model, LoadedModel};
-pub use tensor::{ActivationTensor, Ternary, TernaryTensor};
+pub use tensor::{ActivationTensor, EmbeddingTable, FloatTensor, Ternary, TernaryTensor};
 pub use tokenizer::Tokenizer;

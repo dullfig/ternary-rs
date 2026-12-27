@@ -53,14 +53,27 @@ pub fn load_model(path: &str) -> Result<LoadedModel, GgufError> {
     let config = gguf.model_config()?;
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
 
+    let emb_bytes_per_elem = match gguf
+        .tensor_info("token_embd.weight")
+        .map(|info| info.ggml_type)
+    {
+        Some(crate::gguf::GgmlType::F16) => 2.0,
+        _ => 4.0,
+    };
+
     eprintln!(
         "  [boot] Model: {} layers, {} embed, {} vocab, {:.0}MB weights",
         config.n_layers,
         config.embedding_dim,
         config.vocab_size,
-        // Ternary weights: 2 bits per param, plus float norms/embeddings
-        (config.vocab_size * config.embedding_dim) as f64 * 4.0 / (1024.0 * 1024.0)
-            + (config.n_layers * config.embedding_dim * config.embedding_dim * 7) as f64 * 0.25
+        // Ternary weights: 2 bits per param, plus source-precision embeddings
+        (config.vocab_size as f64 * config.embedding_dim as f64) * emb_bytes_per_elem
+            / (1024.0 * 1024.0)
+            + (config.n_layers as f64
+                * config.embedding_dim as f64
+                * config.embedding_dim as f64
+                * 7.0)
+                * 0.25
                 / (1024.0 * 1024.0),
     );
 
@@ -131,9 +144,14 @@ pub fn load_model(path: &str) -> Result<LoadedModel, GgufError> {
     );
     info!(backend = backend.name(), "compute backend selected");
 
-    // Embedding table
-    let embedding = gguf.load_float("token_embd.weight")?;
-    info!("loaded embedding: {:?}", embedding.shape());
+    // Embedding table (preserves source f16 without eager f32 expansion)
+    let embedding = gguf.load_embedding_table("token_embd.weight")?;
+    info!(
+        shape = ?embedding.shape(),
+        dtype = if embedding.is_f16() { "f16" } else { "f32" },
+        bytes_mb = embedding.byte_len() / (1024 * 1024),
+        "loaded embedding"
+    );
 
     // Transformer blocks
     let mut blocks = Vec::with_capacity(config.n_layers as usize);
@@ -224,13 +242,13 @@ pub fn load_model(path: &str) -> Result<LoadedModel, GgufError> {
         use crate::gguf::GgmlType;
         match out_info.ggml_type {
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 => {
-                let out_tensor = gguf.load_float("output.weight")?;
+                let out_table = gguf.load_embedding_table("output.weight")?;
                 info!(
-                    shape = ?out_tensor.shape(),
+                    shape = ?out_table.shape(),
                     dtype = ?out_info.ggml_type,
-                    "loaded output projection (float)"
+                    "loaded output projection (float table)"
                 );
-                OutputProjection::Float(out_tensor)
+                OutputProjection::FloatTable(out_table)
             }
             _ => {
                 // Ternary (I2S, TQ1, TQ2)
@@ -248,7 +266,7 @@ pub fn load_model(path: &str) -> Result<LoadedModel, GgufError> {
         OutputProjection::TiedEmbedding
     };
 
-    let model = TransformerModel::new(embedding, blocks, final_norm, output_proj);
+    let model = TransformerModel::with_embedding_table(embedding, blocks, final_norm, output_proj);
     info!(
         vocab = model.vocab_size(),
         embed = model.embed_dim(),

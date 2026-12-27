@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tracing::{debug, info};
 
-use crate::tensor::{FloatTensor, Ternary, TernaryTensor};
+use crate::tensor::{f16_to_f32, EmbeddingTable, FloatTensor, Ternary, TernaryTensor};
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -349,40 +349,6 @@ impl<R: Read + Seek> GgufReader<R> {
 // Float conversion helpers
 // ---------------------------------------------------------------------------
 
-/// Convert an IEEE 754 half-precision (f16) value to f32.
-///
-/// Layout: 1 sign | 5 exponent | 10 mantissa
-fn f16_to_f32(bits: u16) -> f32 {
-    let sign = ((bits >> 15) & 1) as u32;
-    let exp = ((bits >> 10) & 0x1F) as u32;
-    let mant = (bits & 0x3FF) as u32;
-
-    if exp == 0 {
-        if mant == 0 {
-            // Signed zero
-            f32::from_bits(sign << 31)
-        } else {
-            // Subnormal: convert to normalized f32
-            // Value = (-1)^sign * 2^(-14) * (mant / 1024)
-            let val = (mant as f32) / 1024.0 * (2.0f32).powi(-14);
-            if sign == 1 {
-                -val
-            } else {
-                val
-            }
-        }
-    } else if exp == 31 {
-        // Inf or NaN
-        let f32_bits = (sign << 31) | (0xFF << 23) | (mant << 13);
-        f32::from_bits(f32_bits)
-    } else {
-        // Normalized: rebias exponent from f16 bias (15) to f32 bias (127)
-        let f32_exp = exp + 127 - 15;
-        let f32_bits = (sign << 31) | (f32_exp << 23) | (mant << 13);
-        f32::from_bits(f32_bits)
-    }
-}
-
 /// Convert a BF16 value to f32. BF16 is just the upper 16 bits of f32.
 fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
@@ -663,6 +629,39 @@ fn load_float_data(data: &[u8], ggml_type: GgmlType, n_elements: u64) -> Vec<f32
     }
 }
 
+/// Load a 2D float weight matrix while keeping `F16` tensors in native 16-bit storage.
+fn load_embedding_table_data(
+    data: &[u8],
+    ggml_type: GgmlType,
+    shape: &[usize],
+    n_elements: u64,
+) -> Result<EmbeddingTable> {
+    if shape.len() != 2 {
+        return Err(GgufError::TensorShapeMismatch {
+            expected: 2,
+            actual: shape.len() as u64,
+        });
+    }
+    let rows = shape[0];
+    let cols = shape[1];
+    let n = n_elements as usize;
+
+    match ggml_type {
+        GgmlType::F16 => {
+            let mut out = Vec::with_capacity(n);
+            for chunk in data[..n * 2].chunks_exact(2) {
+                out.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+            Ok(EmbeddingTable::from_f16(out, rows, cols))
+        }
+        GgmlType::F32 | GgmlType::BF16 => {
+            let float_data = load_float_data(data, ggml_type, n_elements);
+            Ok(EmbeddingTable::from_f32(float_data, rows, cols))
+        }
+        other => Err(GgufError::UnsupportedTensorType(other as u32)),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // GgufFile — main public API
 // ---------------------------------------------------------------------------
@@ -932,6 +931,29 @@ impl GgufFile {
         Ok(FloatTensor::new(float_data, info.shape.clone()))
     }
 
+    /// Load a 2D float table (`token_embd.weight` or float `output.weight`) while
+    /// preserving `GgmlType::F16` weights as raw `u16` halves instead of expanding to `f32`.
+    pub fn load_embedding_table(&self, name: &str) -> Result<EmbeddingTable> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| GgufError::MissingMetadata(name.to_string()))?;
+
+        let data = self.read_tensor_data(info)?;
+        let table = load_embedding_table_data(&data, info.ggml_type, &info.shape, info.n_elements)?;
+
+        debug!(
+            name,
+            ?info.ggml_type,
+            rows = table.rows(),
+            cols = table.cols(),
+            byte_len = table.byte_len(),
+            "loaded embedding table"
+        );
+
+        Ok(table)
+    }
+
     /// Load the first `n` raw bytes of a tensor (for diagnostics).
     pub fn load_raw_bytes(&self, name: &str, n: usize) -> Result<Vec<u8>> {
         let info = self
@@ -1024,6 +1046,27 @@ impl GgufFile {
 
         let float_data = load_float_data(&buf, info.ggml_type, info.n_elements);
         Ok(FloatTensor::new(float_data, info.shape.clone()))
+    }
+
+    /// Load a precision-preserving 2D float table from an in-memory reader source.
+    pub fn load_embedding_table_from_reader<R: Read + Seek>(
+        &self,
+        name: &str,
+        mut reader: R,
+    ) -> Result<EmbeddingTable> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| GgufError::MissingMetadata(name.to_string()))?;
+
+        let byte_size = tensor_byte_size(info.ggml_type, info.n_elements, self.alignment);
+        let abs_offset = self.tensor_data_offset + info.offset;
+        reader.seek(SeekFrom::Start(abs_offset))?;
+
+        let mut buf = vec![0u8; byte_size];
+        reader.read_exact(&mut buf)?;
+
+        load_embedding_table_data(&buf, info.ggml_type, &info.shape, info.n_elements)
     }
 }
 
@@ -1723,5 +1766,94 @@ mod tests {
         assert!(debug.contains("GgufFile"));
         assert!(debug.contains("0 metadata"));
         assert!(debug.contains("0 tensors"));
+    }
+
+    #[test]
+    fn load_embedding_table_preserves_f16_storage_and_matches_load_float() {
+        let mut b = GgufBuilder::new();
+        let rows = 3usize;
+        let cols = 4usize;
+        let raw_halves: [u16; 12] = [
+            0x3C00, // 1.0
+            0xBC00, // -1.0
+            0x3800, // 0.5
+            0x0001, // smallest positive f16 subnormal
+            0x0000, // +0.0
+            0x8000, // -0.0
+            0x4200, // 3.0
+            0xC400, // -4.0
+            0x3555, // ~0.33325
+            0xB555, // ~-0.33325
+            0x7BFF, // max normal f16 (65504.0)
+            0x3111, // normal fraction
+        ];
+        let mut tensor_bytes = Vec::with_capacity(raw_halves.len() * 2);
+        for &h in &raw_halves {
+            tensor_bytes.extend_from_slice(&h.to_le_bytes());
+        }
+        b.add_tensor(
+            "token_embd.weight",
+            &[rows as u64, cols as u64],
+            GgmlType::F16 as u32,
+            tensor_bytes,
+        );
+        let data = b.build();
+
+        let gguf = GgufFile::open_reader(Cursor::new(data.clone())).unwrap();
+        let table = gguf
+            .load_embedding_table_from_reader("token_embd.weight", Cursor::new(data.clone()))
+            .unwrap();
+        let expanded = gguf
+            .load_float_from_reader("token_embd.weight", Cursor::new(data))
+            .unwrap();
+
+        assert!(table.is_f16());
+        assert!(table.as_f32_slice().is_none());
+        assert_eq!(table.shape(), [rows, cols]);
+        assert_eq!(table.byte_len(), rows * cols * 2);
+        assert_eq!(table.as_f16_slice(), Some(&raw_halves[..]));
+
+        for r in 0..rows {
+            let row = table.row_to_f32(r);
+            let exp_row = &expanded.data()[r * cols..(r + 1) * cols];
+            for (got, exp) in row.iter().zip(exp_row.iter()) {
+                assert_eq!(got.to_bits(), exp.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn load_embedding_table_supports_f32_and_rejects_1d() {
+        let mut b = GgufBuilder::new();
+        let f32_bytes: Vec<u8> = [1.25f32, -2.5, 0.5, 4.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        b.add_tensor(
+            "token_embd.weight",
+            &[2, 2],
+            GgmlType::F32 as u32,
+            f32_bytes,
+        );
+        b.add_tensor(
+            "output_norm.weight",
+            &[2],
+            GgmlType::F16 as u32,
+            vec![0u8; 4],
+        );
+        let data = b.build();
+
+        let gguf = GgufFile::open_reader(Cursor::new(data.clone())).unwrap();
+        let table = gguf
+            .load_embedding_table_from_reader("token_embd.weight", Cursor::new(data.clone()))
+            .unwrap();
+        assert!(!table.is_f16());
+        assert_eq!(table.byte_len(), 16);
+        assert_eq!(table.as_f32_slice(), Some(&[1.25f32, -2.5, 0.5, 4.0][..]));
+
+        let err = gguf
+            .load_embedding_table_from_reader("output_norm.weight", Cursor::new(data))
+            .unwrap_err();
+        assert!(matches!(err, GgufError::TensorShapeMismatch { .. }));
     }
 }
