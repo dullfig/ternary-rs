@@ -5,7 +5,7 @@ Pure-Rust 1.58-bit inference engine. Ternary weights {-1, 0, +1}, zero multiplic
 ## Architecture
 
 ### Core
-- **Tensor** (`tensor.rs`) — 2-bit packed ternary storage (4 weights/byte, 16× vs f32). 8-bit quantized activations with absmax scaling. Float tensors for non-quantized ops.
+- **Tensor** (`tensor.rs`) — 2-bit packed ternary storage (4 weights/byte, 16× vs f32). 8-bit quantized activations with absmax scaling. `FloatTensor` for `f32` norms/activations and `EmbeddingTable` for source-precision (`f16` or `f32`) embedding/output weights.
 - **I2S Kernel** (`ops/matmul.rs`) — Ternary matrix-vector product via conditional add/sub/skip. Branch-free inner loop, byte-level unpacking with sub-byte row offset support.
 - **LUT Kernel** (`ops/lut.rs`) — TL1 lookup-table kernel: pairs 2 weights → 4-bit index into 9-entry precomputed table. Zero arithmetic in hot loop.
 - **Quantize** (`ops/quantize.rs`) — Absmax 8-bit activation quantization. Per-token scaling for batched inference.
@@ -56,15 +56,17 @@ Pure-Rust 1.58-bit inference engine. Ternary weights {-1, 0, +1}, zero multiplic
 - `SwiGLU::new(gate, up, down).forward(input)` — Gated FFN
 - `TransformerBlock::new(...).forward(input, seq_len, start_pos)` — Single decoder layer
 - `TransformerModel::new(...).forward(tokens, start_pos)` — Token IDs → logits
+- `TransformerModel::with_embedding_table(...)` — Construct model preserving source `f16`/`f32` embeddings
 - `TransformerModel::forward_last(tokens, start_pos)` — Logits for last token only
 - `GgufFile::open(path)` / `open_reader(reader)` — Parse GGUF header
 - `GgufFile::load_ternary(name)` → `(TernaryTensor, f32)` — Load ternary weights
 - `GgufFile::load_float(name)` → `FloatTensor` — Load float weights
+- `GgufFile::load_embedding_table(name)` → `EmbeddingTable` — Load 2D float weights preserving source `F16`
 - `GgufFile::model_config()` → `ModelConfig` — Extract LLaMA hyperparameters
 
 ## Testing
 
-281 tests covering: bit packing roundtrips, I2S correctness, LUT-vs-I2S equivalence (exhaustive 9-combo), sub-byte alignment, quantization fidelity, layer forward passes, compression ratio, f16/bf16 conversion (normals/subnormals/inf/NaN), GGUF header/metadata/tensor parsing, TQ1_0 base-3 decode, TQ2_0 remap, RoPE properties (identity at pos 0, magnitude preservation, relative position, frequency hierarchy), softmax stability, GQA head grouping, causal masking, SiLU activation, SwiGLU gating, residual connections, full model forward pass with tied/untied embeddings.
+287 tests covering: bit packing roundtrips, I2S correctness, LUT-vs-I2S equivalence (exhaustive 9-combo), sub-byte alignment, quantization fidelity, layer forward passes, compression ratio, f16/bf16 conversion (exhaustive 65,536-pattern F16C/scalar equivalence, normals/subnormals/inf/NaN), GGUF header/metadata/tensor parsing, source-f16 embedding preservation, TQ1_0 base-3 decode, TQ2_0 remap, RoPE properties (identity at pos 0, magnitude preservation, relative position, frequency hierarchy), softmax stability, GQA head grouping, causal masking, SiLU activation, SwiGLU gating, residual connections, full model forward pass with tied/untied embeddings, and GPU/CPU cached equivalence.
 
 ## Roadmap
 
@@ -79,6 +81,7 @@ Pure-Rust 1.58-bit inference engine. Ternary weights {-1, 0, +1}, zero multiplic
 - [x] VRAM-resident WGSL full-model GPU inference
 - [x] Wire GGUF loader → TransformerModel construction (load_model helper)
 - [x] GPU projection fusion and initial prefill optimization (synthetic benchmark)
+- [x] Source-f16 embedding and float output storage preservation
 - [ ] Real-GGUF numerical/quality validation and broader backend benchmarking
 - [ ] AVX-512 and ARM NEON kernels via std::arch
 - [ ] Engine trait matching SharedEngine interface

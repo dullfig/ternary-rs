@@ -19,7 +19,7 @@ use ternary_rs::layers::rope::RoPELayout;
 use ternary_rs::layers::swiglu::{GateActivation, SwiGLU};
 use ternary_rs::layers::transformer::TransformerBlock;
 use ternary_rs::ops::quantize::quantize_absmax;
-use ternary_rs::tensor::{FloatTensor, TernaryTensor};
+use ternary_rs::tensor::{f32_to_f16, EmbeddingTable, TernaryTensor};
 
 /// Benchmark a single backend on a weight matrix.
 /// Returns average microseconds per call.
@@ -79,7 +79,7 @@ fn build_synthetic_model(
     n_heads: usize,
     n_kv_heads: usize,
     vocab_size: usize,
-    embedding: FloatTensor,
+    embedding: EmbeddingTable,
     backend: Arc<dyn ComputeBackend>,
 ) -> TransformerModel {
     let lut = build_valid_byte_lut();
@@ -144,7 +144,7 @@ fn build_synthetic_model(
 
     let final_norm = RmsNorm::new(vec![1.0; embed_dim], 1e-5);
     let _ = vocab_size;
-    TransformerModel::new(
+    TransformerModel::with_embedding_table(
         embedding,
         blocks,
         final_norm,
@@ -365,16 +365,17 @@ fn run_synthetic_2b_bench(
         );
     }
 
-    // End-to-end full TransformerModel benchmark (includes norms, RoPE, KV cache, attention, tied 128K vocab head)
-    println!("\n--- End-to-End Full TransformerModel ({n_layers} layers, 128K tied vocab) ---");
+    // End-to-end full TransformerModel benchmark (includes norms, RoPE, KV cache, attention, tied 128K f16 vocab head)
+    println!("\n--- End-to-End Full TransformerModel ({n_layers} layers, 128K source-f16 tied vocab) ---");
     let emb_build_start = Instant::now();
-    let mut emb_data = vec![0.0f32; vocab_size * embed_dim];
+    let mut emb_data = vec![0u16; vocab_size * embed_dim];
     for (idx, val) in emb_data.iter_mut().enumerate() {
-        *val = (((idx * 7 + 3) % 251) as f32 - 125.0) * 0.001;
+        *val = f32_to_f16((((idx * 7 + 3) % 251) as f32 - 125.0) * 0.001);
     }
-    let embedding = FloatTensor::new(emb_data, vec![vocab_size, embed_dim]);
+    let embedding = EmbeddingTable::from_f16(emb_data, vocab_size, embed_dim);
     println!(
-        "  (Built synthetic embedding in {:.2}s)",
+        "  (Built {:.1} MB source-f16 synthetic embedding in {:.2}s)",
+        embedding.byte_len() as f64 / (1024.0 * 1024.0),
         emb_build_start.elapsed().as_secs_f64()
     );
 

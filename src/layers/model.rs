@@ -13,7 +13,7 @@ use crate::layers::kv_cache::ModelKvCache;
 use crate::layers::rmsnorm::RmsNorm;
 use crate::layers::sampler::{Sampler, SamplerConfig};
 use crate::layers::transformer::TransformerBlock;
-use crate::tensor::FloatTensor;
+use crate::tensor::{f16_to_f32, EmbeddingTable, FloatTensor};
 
 /// Vocabulary rows per Rayon chunk for float/f16 output projection.
 const VOCAB_CHUNK_SIZE: usize = 1024;
@@ -41,6 +41,30 @@ fn dot_product_scalar(a: &[f32], b: &[f32]) -> f32 {
     let mut sum = sum0 + sum1 + sum2 + sum3;
     for i in (chunks * 4)..n {
         sum += a[i] * b[i];
+    }
+    sum
+}
+
+/// Scalar `f32 · f16` dot product fallback when hardware F16C is unavailable.
+#[inline]
+fn dot_product_f16_scalar(a: &[f32], b: &[u16]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    let n = a.len();
+    let chunks = n / 4;
+    let mut sum0 = 0.0f32;
+    let mut sum1 = 0.0f32;
+    let mut sum2 = 0.0f32;
+    let mut sum3 = 0.0f32;
+    for i in 0..chunks {
+        let j = i * 4;
+        sum0 += a[j] * f16_to_f32(b[j]);
+        sum1 += a[j + 1] * f16_to_f32(b[j + 1]);
+        sum2 += a[j + 2] * f16_to_f32(b[j + 2]);
+        sum3 += a[j + 3] * f16_to_f32(b[j + 3]);
+    }
+    let mut sum = sum0 + sum1 + sum2 + sum3;
+    for i in (chunks * 4)..n {
+        sum += a[i] * f16_to_f32(b[i]);
     }
     sum
 }
@@ -245,42 +269,77 @@ unsafe fn dot_f16_2rows_avx2(h: &[f32], r0: *const u16, r1: *const u16) -> (f32,
 /// Rayon-parallel float/f16 output projection: `logits = normed · W^T`.
 fn float_output_projection(
     normed: &[f32],
-    weight_data: &[f32],
+    weight_f32: Option<&[f32]>,
     weight_f16: Option<&[u16]>,
     seq_len: usize,
     vocab_size: usize,
     embed_dim: usize,
 ) -> Vec<f32> {
     let mut logits = vec![0.0f32; seq_len * vocab_size];
+    let use_parallel = vocab_size * embed_dim >= F16_OUTPUT_MIN_WEIGHTS;
 
     #[cfg(target_arch = "x86_64")]
     if let Some(w16) = weight_f16 {
-        for t in 0..seq_len {
-            let h_vec = &normed[t * embed_dim..(t + 1) * embed_dim];
-            let token_logits = &mut logits[t * vocab_size..(t + 1) * vocab_size];
-            token_logits
-                .par_chunks_mut(VOCAB_CHUNK_SIZE)
-                .enumerate()
-                .for_each(|(chunk_idx, chunk)| {
-                    let v_start = chunk_idx * VOCAB_CHUNK_SIZE;
-                    let mut i = 0usize;
-                    while i + 2 <= chunk.len() {
-                        let v0 = v_start + i;
-                        let v1 = v0 + 1;
-                        // SAFETY: w16 was only constructed when AVX2 + FMA + F16C are present.
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            for t in 0..seq_len {
+                let h_vec = &normed[t * embed_dim..(t + 1) * embed_dim];
+                let token_logits = &mut logits[t * vocab_size..(t + 1) * vocab_size];
+                if use_parallel {
+                    token_logits
+                        .par_chunks_mut(VOCAB_CHUNK_SIZE)
+                        .enumerate()
+                        .for_each(|(chunk_idx, chunk)| {
+                            let v_start = chunk_idx * VOCAB_CHUNK_SIZE;
+                            let mut i = 0usize;
+                            while i + 2 <= chunk.len() {
+                                let v0 = v_start + i;
+                                let v1 = v0 + 1;
+                                // SAFETY: AVX2 + FMA + F16C were checked at runtime above,
+                                // and v0/v1 < vocab_size so row pointers stay within w16.
+                                let (l0, l1) = unsafe {
+                                    dot_f16_2rows_avx2(
+                                        h_vec,
+                                        w16.as_ptr().add(v0 * embed_dim),
+                                        w16.as_ptr().add(v1 * embed_dim),
+                                    )
+                                };
+                                chunk[i] = l0;
+                                chunk[i + 1] = l1;
+                                i += 2;
+                            }
+                            if i < chunk.len() {
+                                let v = v_start + i;
+                                // SAFETY: Same runtime feature and bounds guarantees as above.
+                                let (l0, _) = unsafe {
+                                    dot_f16_2rows_avx2(
+                                        h_vec,
+                                        w16.as_ptr().add(v * embed_dim),
+                                        w16.as_ptr().add(v * embed_dim),
+                                    )
+                                };
+                                chunk[i] = l0;
+                            }
+                        });
+                } else {
+                    let mut v = 0usize;
+                    while v + 2 <= vocab_size {
+                        // SAFETY: AVX2 + FMA + F16C were checked at runtime above.
                         let (l0, l1) = unsafe {
                             dot_f16_2rows_avx2(
                                 h_vec,
-                                w16.as_ptr().add(v0 * embed_dim),
-                                w16.as_ptr().add(v1 * embed_dim),
+                                w16.as_ptr().add(v * embed_dim),
+                                w16.as_ptr().add((v + 1) * embed_dim),
                             )
                         };
-                        chunk[i] = l0;
-                        chunk[i + 1] = l1;
-                        i += 2;
+                        token_logits[v] = l0;
+                        token_logits[v + 1] = l1;
+                        v += 2;
                     }
-                    if i < chunk.len() {
-                        let v = v_start + i;
+                    if v < vocab_size {
+                        // SAFETY: AVX2 + FMA + F16C were checked at runtime above.
                         let (l0, _) = unsafe {
                             dot_f16_2rows_avx2(
                                 h_vec,
@@ -288,65 +347,95 @@ fn float_output_projection(
                                 w16.as_ptr().add(v * embed_dim),
                             )
                         };
-                        chunk[i] = l0;
+                        token_logits[v] = l0;
                     }
-                });
+                }
+            }
+            return logits;
+        }
+    }
+
+    if let Some(weight_data) = weight_f32 {
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2_fma = std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma");
+
+        for t in 0..seq_len {
+            let h_start = t * embed_dim;
+            let h_vec = &normed[h_start..h_start + embed_dim];
+            let token_logits = &mut logits[t * vocab_size..(t + 1) * vocab_size];
+
+            if use_parallel {
+                token_logits
+                    .par_chunks_mut(VOCAB_CHUNK_SIZE)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        let v_start = chunk_idx * VOCAB_CHUNK_SIZE;
+                        for (i, logit) in chunk.iter_mut().enumerate() {
+                            let v = v_start + i;
+                            let e_start = v * embed_dim;
+                            let e_vec = &weight_data[e_start..e_start + embed_dim];
+                            #[cfg(target_arch = "x86_64")]
+                            if has_avx2_fma {
+                                // SAFETY: AVX2 + FMA checked above.
+                                *logit = unsafe { dot_product_f32_avx2(h_vec, e_vec) };
+                                continue;
+                            }
+                            *logit = dot_product_scalar(h_vec, e_vec);
+                        }
+                    });
+            } else {
+                for (v, logit) in token_logits.iter_mut().enumerate() {
+                    let e_start = v * embed_dim;
+                    let e_vec = &weight_data[e_start..e_start + embed_dim];
+                    *logit = dot_product_scalar(h_vec, e_vec);
+                }
+            }
         }
         return logits;
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = weight_f16;
-
-    #[cfg(target_arch = "x86_64")]
-    let has_avx2_fma =
-        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
-
-    for t in 0..seq_len {
-        let h_start = t * embed_dim;
-        let h_vec = &normed[h_start..h_start + embed_dim];
-        let token_logits = &mut logits[t * vocab_size..(t + 1) * vocab_size];
-
-        if vocab_size * embed_dim >= F16_OUTPUT_MIN_WEIGHTS {
-            token_logits
-                .par_chunks_mut(VOCAB_CHUNK_SIZE)
-                .enumerate()
-                .for_each(|(chunk_idx, chunk)| {
-                    let v_start = chunk_idx * VOCAB_CHUNK_SIZE;
-                    for (i, logit) in chunk.iter_mut().enumerate() {
-                        let v = v_start + i;
-                        let e_start = v * embed_dim;
-                        let e_vec = &weight_data[e_start..e_start + embed_dim];
-                        #[cfg(target_arch = "x86_64")]
-                        if has_avx2_fma {
-                            *logit = unsafe { dot_product_f32_avx2(h_vec, e_vec) };
-                            continue;
+    if let Some(w16) = weight_f16 {
+        for t in 0..seq_len {
+            let h_vec = &normed[t * embed_dim..(t + 1) * embed_dim];
+            let token_logits = &mut logits[t * vocab_size..(t + 1) * vocab_size];
+            if use_parallel {
+                token_logits
+                    .par_chunks_mut(VOCAB_CHUNK_SIZE)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        let v_start = chunk_idx * VOCAB_CHUNK_SIZE;
+                        for (i, logit) in chunk.iter_mut().enumerate() {
+                            let v = v_start + i;
+                            let e_start = v * embed_dim;
+                            *logit =
+                                dot_product_f16_scalar(h_vec, &w16[e_start..e_start + embed_dim]);
                         }
-                        *logit = dot_product_scalar(h_vec, e_vec);
-                    }
-                });
-        } else {
-            for (v, logit) in token_logits.iter_mut().enumerate() {
-                let e_start = v * embed_dim;
-                let e_vec = &weight_data[e_start..e_start + embed_dim];
-                *logit = dot_product_scalar(h_vec, e_vec);
+                    });
+            } else {
+                for (v, logit) in token_logits.iter_mut().enumerate() {
+                    let e_start = v * embed_dim;
+                    *logit = dot_product_f16_scalar(h_vec, &w16[e_start..e_start + embed_dim]);
+                }
             }
         }
+        return logits;
     }
-    logits
+
+    panic!("float_output_projection requires f32 or f16 weights");
 }
 
 /// A complete transformer language model.
 pub struct TransformerModel {
-    /// Token embedding table (vocab_size × embed_dim).
-    embedding: FloatTensor,
+    /// Token embedding table (`vocab_size × embed_dim`), preserving source `f16` or `f32`.
+    embedding: EmbeddingTable,
     /// Stacked transformer decoder blocks.
     blocks: Vec<TransformerBlock>,
     /// Final normalization before output projection.
     final_norm: RmsNorm,
     /// Output projection (embed_dim → vocab_size).
     output_proj: OutputProjection,
-    /// Optional packed `f16` copy of float/tied output projection weights for 2× CPU DRAM bandwidth.
+    /// Optional packed `f16` copy when output weights were supplied as `f32` (none needed when source is already `f16`).
     output_f16: Option<Vec<u16>>,
     /// Optional full GPU-resident pipeline when blocks are wired to `WgpuBackend`.
     #[cfg(feature = "gpu")]
@@ -363,12 +452,14 @@ pub enum OutputProjection {
     Linear(BitLinear),
     /// Separate learned float projection (embed_dim → vocab_size).
     Float(FloatTensor),
+    /// Separate learned precision-preserving float/f16 table (embed_dim → vocab_size).
+    FloatTable(EmbeddingTable),
     /// Tied to embedding weights — project by multiplying by E^T.
     TiedEmbedding,
 }
 
 impl TransformerModel {
-    /// Create a transformer model from its components.
+    /// Create a transformer model from an `f32` `FloatTensor` embedding and components.
     pub fn new(
         embedding: FloatTensor,
         blocks: Vec<TransformerBlock>,
@@ -376,8 +467,23 @@ impl TransformerModel {
         output_proj: OutputProjection,
     ) -> Self {
         assert_eq!(embedding.shape().len(), 2, "embedding must be 2D");
-        let vocab_size = embedding.shape()[0];
-        let embed_dim = embedding.shape()[1];
+        Self::with_embedding_table(
+            EmbeddingTable::from_float_tensor(embedding),
+            blocks,
+            final_norm,
+            output_proj,
+        )
+    }
+
+    /// Create a transformer model preserving source `f16` or `f32` embedding storage.
+    pub fn with_embedding_table(
+        embedding: EmbeddingTable,
+        blocks: Vec<TransformerBlock>,
+        final_norm: RmsNorm,
+        output_proj: OutputProjection,
+    ) -> Self {
+        let vocab_size = embedding.rows();
+        let embed_dim = embedding.cols();
         assert!(
             !blocks.is_empty(),
             "must have at least one transformer block"
@@ -388,64 +494,7 @@ impl TransformerModel {
             "block embed_dim must match embedding dim"
         );
 
-        #[cfg(feature = "gpu")]
-        let gpu_runner = crate::compute::gpu_model::GpuModelRunner::try_new(
-            embedding.data(),
-            &blocks,
-            &final_norm,
-            &output_proj,
-            vocab_size,
-            embed_dim,
-        );
-
-        let uses_gpu_runner = {
-            #[cfg(feature = "gpu")]
-            {
-                gpu_runner.is_some()
-            }
-            #[cfg(not(feature = "gpu"))]
-            {
-                false
-            }
-        };
-
-        let output_f16 = if uses_gpu_runner {
-            // GPU runner already holds its own VRAM f16/ternary output head; save 656 MB host RAM!
-            None
-        } else {
-            match &output_proj {
-                OutputProjection::Linear(ref proj) => {
-                    assert_eq!(
-                        proj.in_features(),
-                        embed_dim,
-                        "output proj input must be embed_dim"
-                    );
-                    assert_eq!(
-                        proj.out_features(),
-                        vocab_size,
-                        "output proj output must be vocab_size"
-                    );
-                    None
-                }
-                OutputProjection::Float(ref tensor) => {
-                    assert_eq!(tensor.shape().len(), 2, "float output proj must be 2D");
-                    assert_eq!(
-                        tensor.shape()[0],
-                        vocab_size,
-                        "float output proj rows must be vocab_size"
-                    );
-                    assert_eq!(
-                        tensor.shape()[1],
-                        embed_dim,
-                        "float output proj cols must be embed_dim"
-                    );
-                    try_pack_f16_table(tensor.data())
-                }
-                OutputProjection::TiedEmbedding => try_pack_f16_table(embedding.data()),
-            }
-        };
-
-        // Always validate output projection dimensions even when uses_gpu_runner is true
+        // Validate output projection dimensions up front before any GPU upload.
         match &output_proj {
             OutputProjection::Linear(ref proj) => {
                 assert_eq!(
@@ -472,8 +521,48 @@ impl TransformerModel {
                     "float output proj cols must be embed_dim"
                 );
             }
+            OutputProjection::FloatTable(ref table) => {
+                assert_eq!(
+                    table.rows(),
+                    vocab_size,
+                    "float output table rows must be vocab_size"
+                );
+                assert_eq!(
+                    table.cols(),
+                    embed_dim,
+                    "float output table cols must be embed_dim"
+                );
+            }
             OutputProjection::TiedEmbedding => {}
         }
+
+        #[cfg(feature = "gpu")]
+        let gpu_runner = crate::compute::gpu_model::GpuModelRunner::try_new(
+            &embedding,
+            &blocks,
+            &final_norm,
+            &output_proj,
+            vocab_size,
+            embed_dim,
+        );
+
+        let uses_gpu_runner = {
+            #[cfg(feature = "gpu")]
+            {
+                gpu_runner.is_some()
+            }
+            #[cfg(not(feature = "gpu"))]
+            {
+                false
+            }
+        };
+
+        let output_f16 = if uses_gpu_runner {
+            // GPU runner already holds its own VRAM f16/ternary output head.
+            None
+        } else {
+            Self::build_cpu_output_f16(&embedding, &output_proj)
+        };
 
         Self {
             embedding,
@@ -485,6 +574,32 @@ impl TransformerModel {
             gpu_runner,
             vocab_size,
             embed_dim,
+        }
+    }
+
+    /// Build an auxiliary packed `f16` table only when the CPU output head is backed by `f32`.
+    /// When the source table is already `f16`, returns `None` so zero duplicate memory is allocated.
+    fn build_cpu_output_f16(
+        embedding: &EmbeddingTable,
+        output_proj: &OutputProjection,
+    ) -> Option<Vec<u16>> {
+        match output_proj {
+            OutputProjection::Linear(_) => None,
+            OutputProjection::Float(ref tensor) => try_pack_f16_table(tensor.data()),
+            OutputProjection::FloatTable(ref table) => {
+                if table.is_f16() {
+                    None
+                } else {
+                    table.as_f32_slice().and_then(try_pack_f16_table)
+                }
+            }
+            OutputProjection::TiedEmbedding => {
+                if embedding.is_f16() {
+                    None
+                } else {
+                    embedding.as_f32_slice().and_then(try_pack_f16_table)
+                }
+            }
         }
     }
 
@@ -514,6 +629,9 @@ impl TransformerModel {
         if let OutputProjection::Linear(ref mut proj) = self.output_proj {
             proj.set_backend(backend);
         }
+        if self.output_f16.is_none() {
+            self.output_f16 = Self::build_cpu_output_f16(&self.embedding, &self.output_proj);
+        }
     }
 
     /// Number of transformer blocks (layers).
@@ -522,9 +640,27 @@ impl TransformerModel {
         self.blocks.len()
     }
 
-    /// Access the raw embedding table data (for diagnostics).
-    pub fn embedding_data(&self) -> &[f32] {
-        self.embedding.data()
+    /// Access the precision-preserving embedding table.
+    #[inline]
+    pub fn embedding_table(&self) -> &EmbeddingTable {
+        &self.embedding
+    }
+
+    /// Access raw `f32` embedding data when stored in `f32` precision (`None` if stored as `f16`).
+    #[inline]
+    pub fn embedding_data(&self) -> Option<&[f32]> {
+        self.embedding.as_f32_slice()
+    }
+
+    /// Look up a single token's `f32` embedding vector (converting on demand if stored as `f16`).
+    pub fn token_embedding(&self, token_id: u32) -> Vec<f32> {
+        let tok = token_id as usize;
+        assert!(
+            tok < self.vocab_size,
+            "token ID {token_id} out of range (vocab_size={})",
+            self.vocab_size
+        );
+        self.embedding.row_to_f32(tok)
     }
 
     /// Project normalized hidden state(s) `[n_tokens, embed_dim]` into logits `[n_tokens, vocab_size]`.
@@ -543,16 +679,24 @@ impl TransformerModel {
             }
             OutputProjection::Float(ref weight) => float_output_projection(
                 normed,
-                weight.data(),
+                Some(weight.data()),
                 self.output_f16.as_deref(),
+                n_tokens,
+                self.vocab_size,
+                self.embed_dim,
+            ),
+            OutputProjection::FloatTable(ref table) => float_output_projection(
+                normed,
+                table.as_f32_slice(),
+                table.as_f16_slice().or(self.output_f16.as_deref()),
                 n_tokens,
                 self.vocab_size,
                 self.embed_dim,
             ),
             OutputProjection::TiedEmbedding => float_output_projection(
                 normed,
-                self.embedding.data(),
-                self.output_f16.as_deref(),
+                self.embedding.as_f32_slice(),
+                self.embedding.as_f16_slice().or(self.output_f16.as_deref()),
                 n_tokens,
                 self.vocab_size,
                 self.embed_dim,
@@ -580,7 +724,7 @@ impl TransformerModel {
         #[cfg(feature = "gpu")]
         if start_pos == 0 {
             if let Some(ref runner) = self.gpu_runner {
-                return runner.forward_stateless(self.embedding.data(), tokens, 0, false);
+                return runner.forward_stateless(&self.embedding, tokens, 0, false);
             }
         }
 
@@ -607,7 +751,7 @@ impl TransformerModel {
         #[cfg(feature = "gpu")]
         if start_pos == 0 {
             if let Some(ref runner) = self.gpu_runner {
-                return runner.forward_stateless(self.embedding.data(), tokens, 0, true);
+                return runner.forward_stateless(&self.embedding, tokens, 0, true);
             }
         }
 
@@ -650,9 +794,8 @@ impl TransformerModel {
         let (layer_caches, ws) = cache.layers_and_workspace_mut();
         ws.ensure_capacity(self.embed_dim, q_dim, kv_dim, inter, max_seq_len);
 
-        let emb_start = tok * self.embed_dim;
-        ws.hidden[..self.embed_dim]
-            .copy_from_slice(&self.embedding.data()[emb_start..emb_start + self.embed_dim]);
+        self.embedding
+            .write_row_f32(tok, &mut ws.hidden[..self.embed_dim]);
 
         let hidden_slice = &mut ws.hidden[..self.embed_dim];
         let scratch = &mut ws.scratch;
@@ -673,7 +816,7 @@ impl TransformerModel {
 
         #[cfg(feature = "gpu")]
         if let Some(ref runner) = self.gpu_runner {
-            return runner.forward_cached(self.embedding.data(), tokens, cache, false);
+            return runner.forward_cached(&self.embedding, tokens, cache, false);
         }
 
         if seq_len == 1 {
@@ -705,7 +848,7 @@ impl TransformerModel {
 
         #[cfg(feature = "gpu")]
         if let Some(ref runner) = self.gpu_runner {
-            return runner.forward_cached(self.embedding.data(), tokens, cache, true);
+            return runner.forward_cached(&self.embedding, tokens, cache, true);
         }
 
         if seq_len == 1 {
@@ -726,16 +869,18 @@ impl TransformerModel {
     }
 
     fn lookup_embeddings(&self, tokens: &[u32]) -> Vec<f32> {
-        let mut hidden = Vec::with_capacity(tokens.len() * self.embed_dim);
-        let embed_data = self.embedding.data();
-        for &tok in tokens {
+        let mut hidden = vec![0.0f32; tokens.len() * self.embed_dim];
+        for (slot, &tok) in tokens.iter().enumerate() {
+            let t = tok as usize;
             assert!(
-                (tok as usize) < self.vocab_size,
+                t < self.vocab_size,
                 "token ID {tok} out of range (vocab_size={})",
                 self.vocab_size
             );
-            let start = tok as usize * self.embed_dim;
-            hidden.extend_from_slice(&embed_data[start..start + self.embed_dim]);
+            self.embedding.write_row_f32(
+                t,
+                &mut hidden[slot * self.embed_dim..(slot + 1) * self.embed_dim],
+            );
         }
         hidden
     }
@@ -799,7 +944,7 @@ impl std::fmt::Debug for TransformerModel {
             self.blocks.len(),
             match &self.output_proj {
                 OutputProjection::Linear(_) => "linear",
-                OutputProjection::Float(_) => "float",
+                OutputProjection::Float(_) | OutputProjection::FloatTable(_) => "float",
                 OutputProjection::TiedEmbedding => "tied",
             },
         )
@@ -1085,7 +1230,7 @@ mod tests {
         );
         gpu_model.set_backend(Arc::new(gpu));
         let gpu_runner = crate::compute::gpu_model::GpuModelRunner::try_new(
-            gpu_model.embedding.data(),
+            &gpu_model.embedding,
             &gpu_model.blocks,
             &gpu_model.final_norm,
             &gpu_model.output_proj,
@@ -1098,12 +1243,8 @@ mod tests {
         let mut cpu_all_cache = cpu_model.create_kv_cache(16);
         let mut gpu_all_cache = gpu_model.create_kv_cache(16);
         let expected_all = cpu_model.forward_cached(&prompt, &mut cpu_all_cache);
-        let actual_all = gpu_runner.forward_cached(
-            gpu_model.embedding.data(),
-            &prompt,
-            &mut gpu_all_cache,
-            false,
-        );
+        let actual_all =
+            gpu_runner.forward_cached(&gpu_model.embedding, &prompt, &mut gpu_all_cache, false);
         let max_diff = expected_all
             .iter()
             .zip(actual_all.iter())
@@ -1117,8 +1258,7 @@ mod tests {
         let mut cpu_cache = cpu_model.create_kv_cache(16);
         let mut gpu_cache = gpu_model.create_kv_cache(16);
         let expected = cpu_model.forward_cached_last(&prompt, &mut cpu_cache);
-        let actual =
-            gpu_runner.forward_cached(gpu_model.embedding.data(), &prompt, &mut gpu_cache, true);
+        let actual = gpu_runner.forward_cached(&gpu_model.embedding, &prompt, &mut gpu_cache, true);
         assert_eq!(gpu_cache.seq_len(), prompt.len());
         let max_diff = expected
             .iter()
@@ -1131,8 +1271,7 @@ mod tests {
         );
 
         let expected = cpu_model.forward_cached_last(&[93], &mut cpu_cache);
-        let actual =
-            gpu_runner.forward_cached(gpu_model.embedding.data(), &[93], &mut gpu_cache, true);
+        let actual = gpu_runner.forward_cached(&gpu_model.embedding, &[93], &mut gpu_cache, true);
         let max_diff = expected
             .iter()
             .zip(actual.iter())
@@ -1153,13 +1292,14 @@ mod tests {
         let packed_f16 = try_pack_f16_table(&weights);
         let logits_fast = float_output_projection(
             &normed,
-            &weights,
+            Some(&weights),
             packed_f16.as_deref(),
             1,
             vocab_size,
             embed_dim,
         );
-        let logits_ref = float_output_projection(&normed, &weights, None, 1, vocab_size, embed_dim);
+        let logits_ref =
+            float_output_projection(&normed, Some(&weights), None, 1, vocab_size, embed_dim);
 
         for (i, (a, b)) in logits_fast.iter().zip(logits_ref.iter()).enumerate() {
             assert!(
@@ -1349,5 +1489,301 @@ mod tests {
         for &tok in &output {
             assert!((tok as usize) < model.vocab_size());
         }
+    }
+
+    #[test]
+    fn source_f16_tied_and_untied_embeddings_match_expanded_f32_without_duplication() {
+        use crate::tensor::f32_to_f16;
+
+        // Odd vocab_size * 128 >= F16_OUTPUT_MIN_WEIGHTS exercises both Rayon chunks and odd-row tail.
+        let vocab_size = 261;
+        let embed_dim = 128;
+        let n_heads = 2;
+        let n_kv_heads = 2;
+        let intermediate = 128;
+
+        let raw_f16: Vec<u16> = (0..vocab_size * embed_dim)
+            .map(|i| f32_to_f16((((i * 23 + 7) % 251) as f32 - 125.0) * 0.002))
+            .collect();
+        let expanded_f32: Vec<f32> = raw_f16.iter().map(|&h| f16_to_f32(h)).collect();
+
+        // Directly verify dot_product_f16_scalar matches hardware/SIMD float_output_projection.
+        let probe: Vec<f32> = (0..embed_dim).map(|i| ((i as f32) * 0.11).cos()).collect();
+        let f16_only_logits =
+            float_output_projection(&probe, None, Some(&raw_f16), 1, vocab_size, embed_dim);
+        for (v, &got) in f16_only_logits.iter().enumerate() {
+            let expected =
+                dot_product_f16_scalar(&probe, &raw_f16[v * embed_dim..(v + 1) * embed_dim]);
+            assert!(
+                (got - expected).abs() < 1e-4,
+                "row {v} f16 dot mismatch: got={got}, expected={expected}"
+            );
+        }
+
+        let f16_table = EmbeddingTable::from_f16(raw_f16.clone(), vocab_size, embed_dim);
+        let f32_tensor = FloatTensor::new(expanded_f32.clone(), vec![vocab_size, embed_dim]);
+
+        let mut model_f16 = TransformerModel::with_embedding_table(
+            f16_table,
+            vec![make_test_block(
+                embed_dim,
+                n_heads,
+                n_kv_heads,
+                intermediate,
+            )],
+            RmsNorm::new(vec![1.0; embed_dim], 1e-5),
+            OutputProjection::TiedEmbedding,
+        );
+        let mut model_f32 = TransformerModel::new(
+            f32_tensor,
+            vec![make_test_block(
+                embed_dim,
+                n_heads,
+                n_kv_heads,
+                intermediate,
+            )],
+            RmsNorm::new(vec![1.0; embed_dim], 1e-5),
+            OutputProjection::TiedEmbedding,
+        );
+
+        #[cfg(feature = "gpu")]
+        {
+            let scalar = std::sync::Arc::new(crate::compute::scalar::ScalarBackend);
+            model_f16.set_backend(scalar.clone());
+            model_f32.set_backend(scalar);
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = (&mut model_f16, &mut model_f32);
+        }
+
+        assert!(model_f16.embedding_table().is_f16());
+        assert!(model_f16.embedding_data().is_none());
+        assert!(
+            model_f16.output_f16.is_none(),
+            "source-f16 tied embedding must not allocate a duplicate output_f16 buffer"
+        );
+        assert_eq!(
+            model_f16.embedding_table().byte_len(),
+            vocab_size * embed_dim * 2
+        );
+        assert_eq!(
+            model_f16.token_embedding(17),
+            &expanded_f32[17 * embed_dim..18 * embed_dim]
+        );
+
+        let prompt = [0u32, 17, 128, 260];
+        let stateless_f16 = model_f16.forward(&prompt, 0);
+        let stateless_f32 = model_f32.forward(&prompt, 0);
+        for (i, (a, b)) in stateless_f16.iter().zip(stateless_f32.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "stateless logit[{i}] mismatch: f16={a}, f32={b}"
+            );
+        }
+
+        let mut cache_f16 = model_f16.create_kv_cache(16);
+        let mut cache_f32 = model_f32.create_kv_cache(16);
+        let prefill_f16 = model_f16.forward_cached_last(&prompt, &mut cache_f16);
+        let prefill_f32 = model_f32.forward_cached_last(&prompt, &mut cache_f32);
+        for (i, (a, b)) in prefill_f16.iter().zip(prefill_f32.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "cached prefill logit[{i}] mismatch: f16={a}, f32={b}"
+            );
+        }
+
+        let decode_f16 = model_f16.forward_cached_last(&[42], &mut cache_f16);
+        let decode_f32 = model_f32.forward_cached_last(&[42], &mut cache_f32);
+        for (i, (a, b)) in decode_f16.iter().zip(decode_f32.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "cached decode logit[{i}] mismatch: f16={a}, f32={b}"
+            );
+        }
+
+        // Also verify untied OutputProjection::FloatTable with source-f16 storage.
+        let untied_out_f16: Vec<u16> = (0..vocab_size * embed_dim)
+            .map(|i| f32_to_f16((((i * 11 + 3) % 199) as f32 - 99.0) * 0.0025))
+            .collect();
+        let untied_out_f32: Vec<f32> = untied_out_f16.iter().map(|&h| f16_to_f32(h)).collect();
+
+        let mut untied_f16 = TransformerModel::with_embedding_table(
+            EmbeddingTable::from_f16(raw_f16, vocab_size, embed_dim),
+            vec![make_test_block(
+                embed_dim,
+                n_heads,
+                n_kv_heads,
+                intermediate,
+            )],
+            RmsNorm::new(vec![1.0; embed_dim], 1e-5),
+            OutputProjection::FloatTable(EmbeddingTable::from_f16(
+                untied_out_f16,
+                vocab_size,
+                embed_dim,
+            )),
+        );
+        let mut untied_f32 = TransformerModel::new(
+            FloatTensor::new(expanded_f32, vec![vocab_size, embed_dim]),
+            vec![make_test_block(
+                embed_dim,
+                n_heads,
+                n_kv_heads,
+                intermediate,
+            )],
+            RmsNorm::new(vec![1.0; embed_dim], 1e-5),
+            OutputProjection::Float(FloatTensor::new(
+                untied_out_f32,
+                vec![vocab_size, embed_dim],
+            )),
+        );
+        #[cfg(feature = "gpu")]
+        {
+            let scalar = std::sync::Arc::new(crate::compute::scalar::ScalarBackend);
+            untied_f16.set_backend(scalar.clone());
+            untied_f32.set_backend(scalar);
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = (&mut untied_f16, &mut untied_f32);
+        }
+        assert!(untied_f16.output_f16.is_none());
+        let u_a = untied_f16.forward_last(&prompt, 0);
+        let u_b = untied_f32.forward_last(&prompt, 0);
+        for (i, (a, b)) in u_a.iter().zip(u_b.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "untied FloatTable logit[{i}] mismatch: f16={a}, f32={b}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(all(feature = "gpu", target_arch = "x86_64"))]
+    fn gpu_resident_matches_avx2_with_source_f16_embeddings() {
+        use crate::compute::avx2::Avx2Backend;
+        use crate::compute::wgpu_backend::WgpuBackend;
+        use crate::tensor::f32_to_f16;
+        use std::sync::Arc;
+
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let Some(gpu) = WgpuBackend::try_new_discrete() else {
+            return;
+        };
+
+        let vocab_size = 131; // odd vocab size exercises non-even row counts on both CPU and GPU
+        let embed_dim = 256;
+        let n_heads = 2;
+        let n_kv_heads = 1;
+        let head_dim = embed_dim / n_heads;
+        let kv_dim = n_kv_heads * head_dim;
+        let intermediate = 256;
+
+        let raw_f16: Vec<u16> = (0..vocab_size * embed_dim)
+            .map(|i| f32_to_f16(((i % 37) as f32 - 18.0) * 0.0025))
+            .collect();
+        let embedding = EmbeddingTable::from_f16(raw_f16, vocab_size, embed_dim);
+
+        let build_proj =
+            |rows: usize,
+             cols: usize,
+             salt: usize,
+             backend: Arc<dyn crate::compute::ComputeBackend>| {
+                let values: Vec<Ternary> = (0..rows * cols)
+                    .map(|i| match (i * 17 + salt * 13) % 3 {
+                        0 => Ternary::Neg,
+                        1 => Ternary::Zero,
+                        _ => Ternary::Pos,
+                    })
+                    .collect();
+                BitLinear::with_backend(
+                    TernaryTensor::pack(&values, rows, cols),
+                    0.01 + salt as f32 * 0.003,
+                    backend,
+                )
+            };
+        let build_blocks = |backend: Arc<dyn crate::compute::ComputeBackend>| {
+            let mut blocks = Vec::new();
+            for layer in 0..2 {
+                let attention = MultiHeadAttention::with_rope_layout(
+                    build_proj(embed_dim, embed_dim, layer * 7 + 1, backend.clone()),
+                    build_proj(kv_dim, embed_dim, layer * 7 + 2, backend.clone()),
+                    build_proj(kv_dim, embed_dim, layer * 7 + 3, backend.clone()),
+                    build_proj(embed_dim, embed_dim, layer * 7 + 4, backend.clone()),
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    10_000.0,
+                    crate::layers::rope::RoPELayout::Halved,
+                );
+                let ffn = SwiGLU::with_sub_norm_and_activation(
+                    build_proj(intermediate, embed_dim, layer * 7 + 5, backend.clone()),
+                    build_proj(intermediate, embed_dim, layer * 7 + 6, backend.clone()),
+                    build_proj(embed_dim, intermediate, layer * 7 + 7, backend.clone()),
+                    RmsNorm::new(vec![1.0; intermediate], 1e-5),
+                    crate::layers::swiglu::GateActivation::ReLU2,
+                );
+                blocks.push(TransformerBlock::with_sub_norms(
+                    RmsNorm::new(vec![1.0; embed_dim], 1e-5),
+                    attention,
+                    Some(RmsNorm::new(vec![1.0; embed_dim], 1e-5)),
+                    RmsNorm::new(vec![1.0; embed_dim], 1e-5),
+                    ffn,
+                ));
+            }
+            blocks
+        };
+
+        let cpu_backend: Arc<dyn crate::compute::ComputeBackend> = Arc::new(Avx2Backend);
+        let gpu_backend: Arc<dyn crate::compute::ComputeBackend> = Arc::new(gpu);
+
+        let cpu_model = TransformerModel::with_embedding_table(
+            embedding.clone(),
+            build_blocks(cpu_backend),
+            RmsNorm::new(vec![1.0; embed_dim], 1e-5),
+            OutputProjection::TiedEmbedding,
+        );
+        let gpu_model = TransformerModel::with_embedding_table(
+            embedding,
+            build_blocks(gpu_backend),
+            RmsNorm::new(vec![1.0; embed_dim], 1e-5),
+            OutputProjection::TiedEmbedding,
+        );
+
+        assert!(cpu_model.embedding_table().is_f16());
+        assert!(cpu_model.output_f16.is_none());
+        assert!(gpu_model.embedding_table().is_f16());
+        assert!(gpu_model.output_f16.is_none());
+        assert!(gpu_model.is_gpu_resident());
+
+        let prompt = [1u32, 9, 44, 130];
+        let mut cpu_cache = cpu_model.create_kv_cache(16);
+        let mut gpu_cache = gpu_model.create_kv_cache(16);
+
+        let expected_prefill = cpu_model.forward_cached_last(&prompt, &mut cpu_cache);
+        let actual_prefill = gpu_model.forward_cached_last(&prompt, &mut gpu_cache);
+        let prefill_diff = expected_prefill
+            .iter()
+            .zip(actual_prefill.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            prefill_diff < 2e-3,
+            "source-f16 GPU/CPU prefill max diff: {prefill_diff}"
+        );
+
+        let expected_decode = cpu_model.forward_cached_last(&[77], &mut cpu_cache);
+        let actual_decode = gpu_model.forward_cached_last(&[77], &mut gpu_cache);
+        let decode_diff = expected_decode
+            .iter()
+            .zip(actual_decode.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            decode_diff < 2e-3,
+            "source-f16 GPU/CPU decode max diff: {decode_diff}"
+        );
     }
 }
