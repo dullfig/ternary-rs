@@ -1,9 +1,10 @@
 //! Benchmark: scalar vs AVX2 vs wgpu ternary matvec and full end-to-end 2B model tok/s.
 //!
 //! Usage:
-//!   cargo run --release --bin bitnet-bench                  # synthetic BitNet-b1.58-2B-4T (30 layers)
-//!   cargo run --release --bin bitnet-bench -- <model.gguf>  # real GGUF weights + full model
-//!   cargo run --release --bin bitnet-bench -- --layers 8    # faster synthetic layer-count override
+//!   cargo run --release --bin bitnet-bench                          # synthetic BitNet-b1.58-2B-4T (30 layers)
+//!   cargo run --release --bin bitnet-bench -- --trials 3            # sustained multi-trial benchmark
+//!   cargo run --release --bin bitnet-bench -- <model.gguf>          # real GGUF: GPU vs AVX2 equivalence, answers & sustained tok/s
+//!   cargo run --release --bin bitnet-bench -- --layers 8            # faster synthetic layer-count override
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -20,6 +21,7 @@ use ternary_rs::layers::swiglu::{GateActivation, SwiGLU};
 use ternary_rs::layers::transformer::TransformerBlock;
 use ternary_rs::ops::quantize::quantize_absmax;
 use ternary_rs::tensor::{f32_to_f16, EmbeddingTable, TernaryTensor};
+use ternary_rs::tokenizer::Tokenizer;
 
 /// Benchmark a single backend on a weight matrix.
 /// Returns average microseconds per call.
@@ -152,12 +154,18 @@ fn build_synthetic_model(
     )
 }
 
-fn bench_end_to_end(
-    label: &str,
+struct TrialMetrics {
+    prefill_ms: f64,
+    prefill_tps: f64,
+    decode_ms_per_tok: f64,
+    decode_tps: f64,
+}
+
+fn bench_single_trial(
     model: &TransformerModel,
     prefill_len: usize,
     decode_tokens: usize,
-) -> Vec<f32> {
+) -> (TrialMetrics, Vec<f32>) {
     let prompt: Vec<u32> = (0..prefill_len)
         .map(|i| ((i * 31 + 7) % model.vocab_size()) as u32)
         .collect();
@@ -182,18 +190,148 @@ fn bench_end_to_end(
     let decode_ms_per_tok = (decode_sec * 1000.0) / decode_tokens as f64;
     let decode_tps = decode_tokens as f64 / decode_sec;
 
-    println!(
-        "  {:12} | prefill ({:2} tok): {:7.1} ms ({:6.1} tok/s) | decode ({:2} tok): {:7.1} ms/tok ({:6.2} tok/s)",
-        label,
-        prefill_len,
-        prefill_sec * 1000.0,
-        prefill_tps,
-        decode_tokens,
-        decode_ms_per_tok,
-        decode_tps,
-    );
+    (
+        TrialMetrics {
+            prefill_ms: prefill_sec * 1000.0,
+            prefill_tps,
+            decode_ms_per_tok,
+            decode_tps,
+        },
+        last_logits,
+    )
+}
 
-    last_logits
+fn median_f64(mut vals: Vec<f64>) -> f64 {
+    vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let mid = vals.len() / 2;
+    if vals.len().is_multiple_of(2) {
+        0.5 * (vals[mid - 1] + vals[mid])
+    } else {
+        vals[mid]
+    }
+}
+
+fn bench_sustained(
+    label: &str,
+    model: &TransformerModel,
+    prefill_len: usize,
+    decode_tokens: usize,
+    trials: usize,
+) -> Vec<f32> {
+    let trials = trials.max(1);
+    let mut metrics = Vec::with_capacity(trials);
+    let mut final_logits = Vec::new();
+
+    for t in 0..trials {
+        let (m, logits) = bench_single_trial(model, prefill_len, decode_tokens);
+        let run_label = if trials == 1 {
+            label.to_string()
+        } else {
+            format!("{label}#{t}")
+        };
+        println!(
+            "  {:12} | prefill ({:2} tok): {:7.1} ms ({:6.1} tok/s) | decode ({:2} tok): {:7.1} ms/tok ({:6.2} tok/s)",
+            run_label,
+            prefill_len,
+            m.prefill_ms,
+            m.prefill_tps,
+            decode_tokens,
+            m.decode_ms_per_tok,
+            m.decode_tps,
+        );
+        metrics.push(m);
+        final_logits = logits;
+    }
+
+    if trials > 1 {
+        let med_prefill_tps = median_f64(metrics.iter().map(|m| m.prefill_tps).collect());
+        let best_prefill_tps = metrics.iter().map(|m| m.prefill_tps).fold(0.0f64, f64::max);
+        let med_decode_tps = median_f64(metrics.iter().map(|m| m.decode_tps).collect());
+        let best_decode_tps = metrics.iter().map(|m| m.decode_tps).fold(0.0f64, f64::max);
+        let mean_decode_tps =
+            metrics.iter().map(|m| m.decode_tps).sum::<f64>() / metrics.len() as f64;
+        println!(
+            "  [{label} sustained ({trials} trials): prefill median={med_prefill_tps:.1} / best={best_prefill_tps:.1} tok/s | decode median={med_decode_tps:.2} / mean={mean_decode_tps:.2} / best={best_decode_tps:.2} tok/s]"
+        );
+    }
+
+    final_logits
+}
+
+struct PromptTrace {
+    prompt: &'static str,
+    prefill_logits: Vec<f32>,
+    generated_ids: Vec<u32>,
+    generated_text: String,
+}
+
+fn argmax_token(logits: &[f32]) -> u32 {
+    logits
+        .iter()
+        .copied()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(idx, _)| idx as u32)
+        .unwrap_or(0)
+}
+
+fn top_k_ids(logits: &[f32], k: usize) -> Vec<u32> {
+    let mut indexed: Vec<(u32, f32)> = logits
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(i, v)| (i as u32, v))
+        .collect();
+    indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    indexed.into_iter().take(k).map(|(id, _)| id).collect()
+}
+
+fn run_prompt_suite(
+    model: &TransformerModel,
+    tokenizer: &Tokenizer,
+    gen_len: usize,
+) -> Vec<PromptTrace> {
+    const PROMPTS: [&str; 3] = [
+        "The capital of France is",
+        "In computer science, a binary search algorithm",
+        "The sum of 2 and 2 is",
+    ];
+
+    let mut traces = Vec::with_capacity(PROMPTS.len());
+    for prompt in PROMPTS {
+        let prompt_ids = tokenizer.encode(prompt, true);
+        let mut cache = model.create_kv_cache(prompt_ids.len() + gen_len + 8);
+        let prefill_logits = model.forward_cached_last(&prompt_ids, &mut cache);
+        assert!(
+            prefill_logits.iter().all(|v| v.is_finite()),
+            "non-finite prefill logits on prompt {prompt:?}"
+        );
+
+        let mut next = argmax_token(&prefill_logits);
+        let mut generated_ids = Vec::with_capacity(gen_len);
+        for step in 0..gen_len {
+            if tokenizer.is_eos_token(next) {
+                break;
+            }
+            generated_ids.push(next);
+            if step + 1 < gen_len {
+                let step_logits = model.forward_cached_last(&[next], &mut cache);
+                assert!(
+                    step_logits.iter().all(|v| v.is_finite()),
+                    "non-finite decode logits at step {step} on prompt {prompt:?}"
+                );
+                next = argmax_token(&step_logits);
+            }
+        }
+        let generated_text = tokenizer.decode(&generated_ids);
+        traces.push(PromptTrace {
+            prompt,
+            prefill_logits,
+            generated_ids,
+            generated_text,
+        });
+    }
+    traces
 }
 
 fn main() {
@@ -202,6 +340,7 @@ fn main() {
     let mut n_layers_override: Option<usize> = None;
     let mut prefill_len = 16usize;
     let mut decode_tokens = 8usize;
+    let mut trials_override: Option<usize> = None;
     let mut cpu_only = false;
 
     let mut i = 0;
@@ -217,6 +356,10 @@ fn main() {
             }
             "--decode" => {
                 decode_tokens = args[i + 1].parse().expect("invalid --decode");
+                i += 2;
+            }
+            "--trials" => {
+                trials_override = Some(args[i + 1].parse().expect("invalid --trials"));
                 i += 2;
             }
             "--cpu-only" => {
@@ -273,10 +416,19 @@ fn main() {
     );
 
     if let Some(ref path) = model_path {
-        run_gguf_bench(path, &backends, prefill_len, decode_tokens);
+        let trials = trials_override.unwrap_or(3);
+        run_gguf_bench(
+            path,
+            &backends,
+            prefill_len,
+            decode_tokens,
+            trials,
+            cpu_only,
+        );
     } else {
         let n_layers = n_layers_override.unwrap_or(30);
-        run_synthetic_2b_bench(&backends, n_layers, prefill_len, decode_tokens);
+        let trials = trials_override.unwrap_or(1);
+        run_synthetic_2b_bench(&backends, n_layers, prefill_len, decode_tokens, trials);
     }
 }
 
@@ -285,6 +437,7 @@ fn run_synthetic_2b_bench(
     n_layers: usize,
     prefill_len: usize,
     decode_tokens: usize,
+    trials: usize,
 ) {
     // Exact microsoft/BitNet-b1.58-2B-4T hyperparameters
     let embed_dim = 2560usize;
@@ -391,7 +544,7 @@ fn run_synthetic_2b_bench(
             embedding.clone(),
             backend.clone(),
         );
-        let logits = bench_end_to_end(backend.name(), &model, prefill_len, decode_tokens);
+        let logits = bench_sustained(backend.name(), &model, prefill_len, decode_tokens, trials);
         if let Some(ref expected) = ref_logits {
             let max_diff = expected
                 .iter()
@@ -410,6 +563,8 @@ fn run_gguf_bench(
     backends: &[Arc<dyn ComputeBackend>],
     prefill_len: usize,
     decode_tokens: usize,
+    trials: usize,
+    cpu_only: bool,
 ) {
     let gguf = GgufFile::open(model_path).expect("failed to open GGUF");
     let config = gguf.model_config().expect("failed to read config");
@@ -475,7 +630,96 @@ fn run_gguf_bench(
         );
     }
 
-    println!("\n--- End-to-End Loaded Model ---");
-    let loaded = ternary_rs::loader::load_model(model_path).expect("failed to load model");
-    let _ = bench_end_to_end("loaded", &loaded.model, prefill_len, decode_tokens);
+    println!("\n--- End-to-End Loaded Model (Sustained Throughput & Validation) ---");
+    let mut loaded = ternary_rs::loader::load_model(model_path).expect("failed to load model");
+    let cpu_backend = ternary_rs::compute::detect_cpu_only();
+
+    #[cfg(feature = "gpu")]
+    if !cpu_only && loaded.model.is_gpu_resident() {
+        let gpu_logits = bench_sustained("wgpu", &loaded.model, prefill_len, decode_tokens, trials);
+        let gpu_prompts = run_prompt_suite(&loaded.model, &loaded.tokenizer, 16);
+
+        loaded.model.set_backend(cpu_backend.clone());
+        let cpu_logits = bench_sustained(
+            cpu_backend.name(),
+            &loaded.model,
+            prefill_len,
+            decode_tokens,
+            trials,
+        );
+        let cpu_prompts = run_prompt_suite(&loaded.model, &loaded.tokenizer, 16);
+
+        let max_diff = cpu_logits
+            .iter()
+            .zip(gpu_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let mean_diff = cpu_logits
+            .iter()
+            .zip(gpu_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / cpu_logits.len().max(1) as f32;
+        println!(
+            "  [benchmark logit equivalence ({} vs wgpu): max_abs_diff = {max_diff:.6}, mean_abs_diff = {mean_diff:.6}]",
+            cpu_backend.name()
+        );
+
+        println!("\n--- Real-Prompt Greedy Generation & Backend Equivalence (16 tokens) ---");
+        for (cp, gp) in cpu_prompts.iter().zip(gpu_prompts.iter()) {
+            let p_max_diff = cp
+                .prefill_logits
+                .iter()
+                .zip(gp.prefill_logits.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let cpu_top5 = top_k_ids(&cp.prefill_logits, 5);
+            let gpu_top5 = top_k_ids(&gp.prefill_logits, 5);
+            let top1_match = cpu_top5.first() == gpu_top5.first();
+            let top5_overlap = cpu_top5.iter().filter(|id| gpu_top5.contains(id)).count();
+            let tok_matches = cp
+                .generated_ids
+                .iter()
+                .zip(gp.generated_ids.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let cmp_len = cp.generated_ids.len().max(gp.generated_ids.len());
+
+            println!("  Prompt: {:?}", cp.prompt);
+            println!(
+                "    prefill max_abs_diff={p_max_diff:.6}, top1_match={top1_match}, top5_overlap={top5_overlap}/5, greedy_prefix_match={tok_matches}/{cmp_len}"
+            );
+            println!(
+                "    {:6}: \"{}{}\"",
+                cpu_backend.name(),
+                cp.prompt,
+                cp.generated_text
+            );
+            println!("    wgpu  : \"{}{}\"", gp.prompt, gp.generated_text);
+        }
+        return;
+    }
+
+    #[cfg(not(feature = "gpu"))]
+    let _ = (&mut loaded, cpu_only);
+
+    let _ = bench_sustained(
+        cpu_backend.name(),
+        &loaded.model,
+        prefill_len,
+        decode_tokens,
+        trials,
+    );
+    let cpu_prompts = run_prompt_suite(&loaded.model, &loaded.tokenizer, 16);
+    println!("\n--- Real-Prompt Greedy Generation (16 tokens) ---");
+    for cp in &cpu_prompts {
+        let top5 = top_k_ids(&cp.prefill_logits, 5);
+        println!(
+            "  {:6} (top5={top5:?}, {} tok) | \"{}{}\"",
+            cpu_backend.name(),
+            cp.generated_ids.len(),
+            cp.prompt,
+            cp.generated_text
+        );
+    }
 }

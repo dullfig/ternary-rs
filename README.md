@@ -24,7 +24,7 @@ The result: 16x weight compression (2 bits vs 32), dramatically reduced memory b
 - **Multi-core AVX2** — interleaved 128-weight blocks, fused projections, and batched prefill
 - **VRAM-resident GPU inference** — WGSL transformer layers and KV cache, one submission per decode step
 - **KV cache and cached generation** — zero-allocation CPU decode workspace and source-`f16` embedding residency
-- **287 tests**, including direct GPU/CPU cached-forward equivalence
+- **289 tests**, including direct GPU/CPU cached-forward and `load_model` GGUF equivalence
 
 ## Quick start
 
@@ -55,7 +55,7 @@ cargo run --release --bin gguf-info -- path/to/model.gguf
 ### Run benchmarks
 
 ```bash
-cargo run --release --bin bitnet-bench -- --prefill 32 --decode 16
+cargo run --release --bin bitnet-bench -- --prefill 32 --decode 64 --trials 3
 cargo run --release --bin bitnet-bench -- path/to/model.gguf
 cargo run --release --bin bitnet-bench -- --cpu-only --prefill 32 --decode 16
 ```

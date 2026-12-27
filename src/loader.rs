@@ -291,3 +291,325 @@ pub fn load_model(path: &str) -> Result<LoadedModel, GgufError> {
         config,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::GgmlType;
+    use crate::tensor::f32_to_f16;
+    use crate::tokenizer::ChatTemplate;
+    use std::io::Write;
+
+    /// Build a minimal valid GGUF v3 binary matching Microsoft's BitNet-b1.58 GGUF conventions:
+    /// - `general.architecture = "bitnet"` (halved RoPE + ReLU² + sub-norms)
+    /// - `token_embd.weight` stored in IEEE 754 `F16` (tied output head)
+    /// - All 7 block projections stored in `I2_S` (`n/4` packed bytes + 32-byte tail with
+    ///   `fp32` scale in bytes `0..4` and 28 zero tail bytes; codes `0=-1, 1=0, 2=+1`)
+    /// - GPT-2 / LLaMA-3 BPE tokenizer with `<|begin_of_text|>`, `<|end_of_text|>`, `<|eot_id|>`
+    ///   control tokens and `User: ...<|eot_id|>Assistant: ` `tokenizer.chat_template`.
+    fn build_mini_bitnet_i2s_gguf_bytes() -> Vec<u8> {
+        let vocab_size = 128usize;
+        let embed_dim = 128usize;
+        let intermediate = 128usize;
+        let n_layers = 2usize;
+        let n_heads = 2usize;
+        let n_kv_heads = 1usize;
+        let kv_dim = n_kv_heads * (embed_dim / n_heads); // 64 — note: use 2 kv heads -> 128 for GPU 128-col alignment!
+        let _ = kv_dim;
+        let n_kv_heads = 2usize; // kv_dim = 128 (multiple of 128 so GpuModelRunner::try_new also engages!)
+        let kv_dim = n_kv_heads * (embed_dim / n_heads);
+        let alignment = 32usize;
+
+        let mut meta: Vec<(String, u32, Vec<u8>)> = Vec::new();
+        let push_str = |m: &mut Vec<(String, u32, Vec<u8>)>, k: &str, v: &str| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            b.extend_from_slice(v.as_bytes());
+            m.push((k.to_string(), 8, b));
+        };
+        let push_u32 = |m: &mut Vec<(String, u32, Vec<u8>)>, k: &str, v: u32| {
+            m.push((k.to_string(), 4, v.to_le_bytes().to_vec()));
+        };
+        let push_f32 = |m: &mut Vec<(String, u32, Vec<u8>)>, k: &str, v: f32| {
+            m.push((k.to_string(), 6, v.to_le_bytes().to_vec()));
+        };
+
+        push_str(&mut meta, "general.architecture", "bitnet");
+        push_str(&mut meta, "general.name", "mini-bitnet-b1.58");
+        push_u32(&mut meta, "bitnet.vocab_size", vocab_size as u32);
+        push_u32(&mut meta, "bitnet.embedding_length", embed_dim as u32);
+        push_u32(&mut meta, "bitnet.block_count", n_layers as u32);
+        push_u32(&mut meta, "bitnet.attention.head_count", n_heads as u32);
+        push_u32(
+            &mut meta,
+            "bitnet.attention.head_count_kv",
+            n_kv_heads as u32,
+        );
+        push_u32(&mut meta, "bitnet.context_length", 512);
+        push_u32(&mut meta, "bitnet.feed_forward_length", intermediate as u32);
+        push_f32(&mut meta, "bitnet.rope.freq_base", 500_000.0);
+        push_f32(&mut meta, "bitnet.attention.layer_norm_rms_epsilon", 1e-5);
+        push_str(&mut meta, "bitnet.hidden_act", "relu2");
+
+        // Tokenizer metadata: 125 single-char/word tokens + 3 special control tokens (125..128)
+        push_str(&mut meta, "tokenizer.ggml.model", "gpt2");
+        push_str(&mut meta, "tokenizer.ggml.pre", "llama-bpe");
+        push_u32(&mut meta, "tokenizer.ggml.bos_token_id", 125);
+        push_u32(&mut meta, "tokenizer.ggml.eos_token_id", 126);
+        push_str(
+            &mut meta,
+            "tokenizer.chat_template",
+            "{% set loop_messages = messages %}{% for message in loop_messages %}{{ message['role'] | capitalize + ': ' + message['content'] | trim + '<|eot_id|>' }}{% endfor %}{% if add_generation_prompt %}{{ 'Assistant: ' }}{% endif %}",
+        );
+
+        let mut tok_strings: Vec<String> = (0..125)
+            .map(|i| {
+                let ch = (33u8 + (i as u8 % 90)) as char;
+                if i < 90 {
+                    ch.to_string()
+                } else {
+                    format!("w{i}")
+                }
+            })
+            .collect();
+        // Ensure space (' ' -> 'Ġ' U+0120 in GPT-2 byte mapping) and ':' exist for encoding "User: Hi"
+        tok_strings[0] = "\u{0120}".to_string();
+        tok_strings.push("<|begin_of_text|>".to_string()); // 125
+        tok_strings.push("<|end_of_text|>".to_string()); // 126
+        tok_strings.push("<|eot_id|>".to_string()); // 127
+
+        let mut tok_arr = Vec::new();
+        tok_arr.extend_from_slice(&8u32.to_le_bytes()); // string array
+        tok_arr.extend_from_slice(&(tok_strings.len() as u64).to_le_bytes());
+        for s in &tok_strings {
+            tok_arr.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            tok_arr.extend_from_slice(s.as_bytes());
+        }
+        meta.push(("tokenizer.ggml.tokens".to_string(), 9, tok_arr));
+
+        let mut type_arr = Vec::new();
+        type_arr.extend_from_slice(&5u32.to_le_bytes()); // i32 array
+        type_arr.extend_from_slice(&(tok_strings.len() as u64).to_le_bytes());
+        for idx in 0..tok_strings.len() {
+            let t: i32 = if idx >= 125 { 3 } else { 1 }; // 3 = Control, 1 = Normal
+            type_arr.extend_from_slice(&t.to_le_bytes());
+        }
+        meta.push(("tokenizer.ggml.token_type".to_string(), 9, type_arr));
+
+        // Tensors: (name, outermost_shape, ggml_type, raw_bytes)
+        let mut tensors: Vec<(String, Vec<u64>, GgmlType, Vec<u8>)> = Vec::new();
+
+        // 1. Source-F16 token_embd.weight [vocab_size, embed_dim]
+        let mut emb_bytes = Vec::with_capacity(vocab_size * embed_dim * 2);
+        for i in 0..(vocab_size * embed_dim) {
+            let val = (((i * 19 + 7) % 127) as f32 - 63.0) * 0.004;
+            emb_bytes.extend_from_slice(&f32_to_f16(val).to_le_bytes());
+        }
+        tensors.push((
+            "token_embd.weight".to_string(),
+            vec![vocab_size as u64, embed_dim as u64],
+            GgmlType::F16,
+            emb_bytes,
+        ));
+
+        // Helper: pack I2_S tensor with BitNet.cpp's exact 32-byte tail (scale in bytes 0..4, 28 zero bytes)
+        let make_i2s = |rows: usize, cols: usize, salt: usize, scale: f32| -> Vec<u8> {
+            let n = rows * cols;
+            let packed_bytes = n / 4;
+            let mut buf = vec![0u8; packed_bytes + 32];
+            for b_idx in 0..(n / 128) {
+                for p in 0..32 {
+                    let c0 = ((b_idx * 128 + p + salt) % 3) as u8;
+                    let c1 = ((b_idx * 128 + p + 32 + salt * 3) % 3) as u8;
+                    let c2 = ((b_idx * 128 + p + 64 + salt * 5) % 3) as u8;
+                    let c3 = ((b_idx * 128 + p + 96 + salt * 7) % 3) as u8;
+                    buf[b_idx * 32 + p] = (c0 << 6) | (c1 << 4) | (c2 << 2) | c3;
+                }
+            }
+            buf[packed_bytes..packed_bytes + 4].copy_from_slice(&scale.to_le_bytes());
+            // Remaining 28 bytes of the 32-byte I2_S tail stay zeroed.
+            buf
+        };
+
+        let make_f32_ones = |len: usize| -> Vec<u8> {
+            std::iter::repeat_n(1.0f32, len)
+                .flat_map(|v| v.to_le_bytes())
+                .collect()
+        };
+
+        for l in 0..n_layers {
+            tensors.push((
+                format!("blk.{l}.attn_q.weight"),
+                vec![embed_dim as u64, embed_dim as u64],
+                GgmlType::I2S,
+                make_i2s(embed_dim, embed_dim, l * 11 + 1, 0.02),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_k.weight"),
+                vec![kv_dim as u64, embed_dim as u64],
+                GgmlType::I2S,
+                make_i2s(kv_dim, embed_dim, l * 11 + 2, 0.025),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_v.weight"),
+                vec![kv_dim as u64, embed_dim as u64],
+                GgmlType::I2S,
+                make_i2s(kv_dim, embed_dim, l * 11 + 3, 0.03),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_output.weight"),
+                vec![embed_dim as u64, embed_dim as u64],
+                GgmlType::I2S,
+                make_i2s(embed_dim, embed_dim, l * 11 + 4, 0.02),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_gate.weight"),
+                vec![intermediate as u64, embed_dim as u64],
+                GgmlType::I2S,
+                make_i2s(intermediate, embed_dim, l * 11 + 5, 0.015),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_up.weight"),
+                vec![intermediate as u64, embed_dim as u64],
+                GgmlType::I2S,
+                make_i2s(intermediate, embed_dim, l * 11 + 6, 0.018),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_down.weight"),
+                vec![embed_dim as u64, intermediate as u64],
+                GgmlType::I2S,
+                make_i2s(embed_dim, intermediate, l * 11 + 7, 0.02),
+            ));
+            for norm_name in [
+                format!("blk.{l}.attn_norm.weight"),
+                format!("blk.{l}.ffn_norm.weight"),
+                format!("blk.{l}.attn_sub_norm.weight"),
+                format!("blk.{l}.ffn_sub_norm.weight"),
+            ] {
+                tensors.push((
+                    norm_name,
+                    vec![embed_dim as u64],
+                    GgmlType::F32,
+                    make_f32_ones(embed_dim),
+                ));
+            }
+        }
+        tensors.push((
+            "output_norm.weight".to_string(),
+            vec![embed_dim as u64],
+            GgmlType::F32,
+            make_f32_ones(embed_dim),
+        ));
+
+        // Serialize GGUF v3 binary
+        let align_up = |off: usize| -> usize { off.div_ceil(alignment) * alignment };
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x46554747u32.to_le_bytes()); // "GGUF"
+        out.extend_from_slice(&3u32.to_le_bytes()); // v3
+        out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(meta.len() as u64).to_le_bytes());
+
+        for (k, ty, bytes) in &meta {
+            out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(&ty.to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+
+        let mut rel_offset = 0usize;
+        for (name, shape, ggml_type, data) in &tensors {
+            out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&(shape.len() as u32).to_le_bytes());
+            // GGUF stores innermost dimension first
+            for &dim in shape.iter().rev() {
+                out.extend_from_slice(&dim.to_le_bytes());
+            }
+            out.extend_from_slice(&(*ggml_type as u32).to_le_bytes());
+            out.extend_from_slice(&(rel_offset as u64).to_le_bytes());
+            rel_offset = align_up(rel_offset + data.len());
+        }
+
+        let data_start = align_up(out.len());
+        out.resize(data_start, 0);
+        for (_, _, _, data) in &tensors {
+            out.extend_from_slice(data);
+            let cur = out.len() - data_start;
+            out.resize(data_start + align_up(cur), 0);
+        }
+        out
+    }
+
+    #[test]
+    fn load_model_bitnet_i2s_32byte_tail_and_f16_emb_end_to_end() {
+        let gguf_bytes = build_mini_bitnet_i2s_gguf_bytes();
+        let mut tmp = tempfile::NamedTempFile::new().expect("temp gguf");
+        tmp.write_all(&gguf_bytes).expect("write temp gguf");
+        tmp.flush().expect("flush temp gguf");
+
+        let path_str = tmp.path().to_str().expect("utf-8 temp path");
+        let mut loaded =
+            load_model(path_str).expect("load_model should succeed on BitNet I2_S GGUF");
+
+        assert!(loaded.model.embedding_table().is_f16());
+        assert_eq!(
+            loaded
+                .tokenizer
+                .detect_chat_template(loaded.config.model_name.as_deref()),
+            ChatTemplate::BitNetRoleEot
+        );
+        assert!(loaded.tokenizer.is_eos_token(126));
+        assert!(loaded.tokenizer.is_eos_token(127));
+
+        let chat_prompt = loaded
+            .tokenizer
+            .format_chat_user_turn(ChatTemplate::BitNetRoleEot, "Hi!");
+        let prompt_ids = loaded.tokenizer.encode(&chat_prompt, true);
+        assert_eq!(prompt_ids[0], 125); // <|begin_of_text|>
+        assert!(prompt_ids.contains(&127)); // <|eot_id|> encoded as single control token
+
+        let mut first_cache = loaded.model.create_kv_cache(64);
+        let first_prefill = loaded
+            .model
+            .forward_cached_last(&prompt_ids, &mut first_cache);
+        assert_eq!(first_prefill.len(), 128);
+        assert!(first_prefill.iter().all(|v| v.is_finite()));
+        let first_decode = loaded.model.forward_cached_last(&[7], &mut first_cache);
+        assert!(first_decode.iter().all(|v| v.is_finite()));
+
+        #[cfg(feature = "gpu")]
+        if loaded.model.is_gpu_resident() {
+            let cpu_backend = crate::compute::detect_cpu_only();
+            loaded.model.set_backend(cpu_backend);
+            assert!(!loaded.model.is_gpu_resident());
+
+            let mut cpu_cache = loaded.model.create_kv_cache(64);
+            let cpu_prefill = loaded
+                .model
+                .forward_cached_last(&prompt_ids, &mut cpu_cache);
+            let prefill_diff = first_prefill
+                .iter()
+                .zip(cpu_prefill.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                prefill_diff < 2e-3,
+                "load_model I2_S+F16 GPU/CPU prefill max diff: {prefill_diff}"
+            );
+
+            let cpu_decode = loaded.model.forward_cached_last(&[7], &mut cpu_cache);
+            let decode_diff = first_decode
+                .iter()
+                .zip(cpu_decode.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                decode_diff < 2e-3,
+                "load_model I2_S+F16 GPU/CPU decode max diff: {decode_diff}"
+            );
+        }
+
+        #[cfg(not(feature = "gpu"))]
+        let _ = &mut loaded;
+    }
+}
