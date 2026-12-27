@@ -21,7 +21,7 @@ use crate::layers::transformer::TransformerBlock;
 use crate::tensor::{f32_to_f16, EmbeddingTable, INTERLEAVE_WIDTH};
 
 /// Maximum tokens processed per single GPU dispatch batch during prompt prefill.
-const MAX_GPU_BATCH: usize = 32;
+const MAX_GPU_BATCH: usize = 64;
 
 /// Initial GPU KV cache capacity (grows dynamically on demand).
 const INITIAL_GPU_MAX_SEQ: usize = 2048;
@@ -167,6 +167,115 @@ fn rmsnorm_quantize(
 }
 "#;
 
+const SHADER_TERNARY_MATVEC_DECODE: &str = r#"
+struct StepParams {
+    start_pos: u32,
+    batch_size: u32,
+    last_token_offset: u32,
+    active_out_tokens: u32,
+}
+
+struct MatmulParams {
+    rows: u32,
+    cols: u32,
+    accumulate_mode: u32,
+    residual_scale: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
+    _pad3: f32,
+}
+
+@group(0) @binding(0) var<storage, read> weights: array<u32>;
+@group(0) @binding(1) var<storage, read> activations: array<u32>;
+@group(0) @binding(2) var<storage, read> act_scales: array<f32>;
+@group(0) @binding(3) var<storage, read_write> output: array<f32>;
+@group(0) @binding(4) var<uniform> params: MatmulParams;
+@group(0) @binding(5) var<uniform> step: StepParams;
+@group(0) @binding(6) var<storage, read> row_weight_scales: array<f32>;
+
+var<workgroup> shared_dec: array<i32, 256>;
+
+fn dot16_decode(w_u32: u32, a0_u32: u32, a1_u32: u32, a2_u32: u32, a3_u32: u32) -> i32 {
+    let a0 = bitcast<i32>(a0_u32);
+    let a1 = bitcast<i32>(a1_u32);
+    let a2 = bitcast<i32>(a2_u32);
+    let a3 = bitcast<i32>(a3_u32);
+
+    var s: i32 = 0;
+    s += (i32((w_u32 >> 6u)  & 3u) - 1) * extractBits(a0, 0u, 8u);
+    s += (i32((w_u32 >> 4u)  & 3u) - 1) * extractBits(a1, 0u, 8u);
+    s += (i32((w_u32 >> 2u)  & 3u) - 1) * extractBits(a2, 0u, 8u);
+    s += (i32((w_u32 >> 0u)  & 3u) - 1) * extractBits(a3, 0u, 8u);
+
+    s += (i32((w_u32 >> 14u) & 3u) - 1) * extractBits(a0, 8u, 8u);
+    s += (i32((w_u32 >> 12u) & 3u) - 1) * extractBits(a1, 8u, 8u);
+    s += (i32((w_u32 >> 10u) & 3u) - 1) * extractBits(a2, 8u, 8u);
+    s += (i32((w_u32 >> 8u)  & 3u) - 1) * extractBits(a3, 8u, 8u);
+
+    s += (i32((w_u32 >> 22u) & 3u) - 1) * extractBits(a0, 16u, 8u);
+    s += (i32((w_u32 >> 20u) & 3u) - 1) * extractBits(a1, 16u, 8u);
+    s += (i32((w_u32 >> 18u) & 3u) - 1) * extractBits(a2, 16u, 8u);
+    s += (i32((w_u32 >> 16u) & 3u) - 1) * extractBits(a3, 16u, 8u);
+
+    s += (i32((w_u32 >> 30u) & 3u) - 1) * extractBits(a0, 24u, 8u);
+    s += (i32((w_u32 >> 28u) & 3u) - 1) * extractBits(a1, 24u, 8u);
+    s += (i32((w_u32 >> 26u) & 3u) - 1) * extractBits(a2, 24u, 8u);
+    s += (i32((w_u32 >> 24u) & 3u) - 1) * extractBits(a3, 24u, 8u);
+    return s;
+}
+
+@compute @workgroup_size(256)
+fn ternary_matvec_decode(
+    @builtin(local_invocation_index) lid: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let warp_id = lid >> 5u;
+    let lane_id = lid & 31u;
+    let row = wid.x * 8u + warp_id;
+    let valid_row = row < params.rows;
+    let row_u32s = params.cols >> 4u;
+    let _unused_batch = step.batch_size;
+
+    var acc: i32 = 0;
+    if (valid_row) {
+        let w_row_base = row * row_u32s;
+        var u_col = lane_id;
+        while (u_col < row_u32s) {
+            let w_u32 = weights[w_row_base + u_col];
+            let off = ((u_col >> 3u) << 5u) + (u_col & 7u);
+            acc += dot16_decode(
+                w_u32,
+                activations[off],
+                activations[off + 8u],
+                activations[off + 16u],
+                activations[off + 24u],
+            );
+            u_col += 32u;
+        }
+    }
+
+    shared_dec[lid] = acc;
+    workgroupBarrier();
+
+    if (lane_id < 16u) { shared_dec[lid] += shared_dec[lid + 16u]; }
+    workgroupBarrier();
+    if (lane_id < 8u)  { shared_dec[lid] += shared_dec[lid + 8u]; }
+    workgroupBarrier();
+    if (lane_id < 4u)  { shared_dec[lid] += shared_dec[lid + 4u]; }
+    workgroupBarrier();
+    if (lane_id < 2u)  { shared_dec[lid] += shared_dec[lid + 2u]; }
+    workgroupBarrier();
+    if (lane_id < 1u)  { shared_dec[lid] += shared_dec[lid + 1u]; }
+    workgroupBarrier();
+
+    if (lane_id == 0u && valid_row) {
+        let val = f32(shared_dec[lid]) * (act_scales[0u] * row_weight_scales[row >> 2u]);
+        output[row] = select(val, output[row] + params.residual_scale * val, params.accumulate_mode == 1u);
+    }
+}
+"#;
+
 const SHADER_TERNARY_MATMUL: &str = r#"
 struct StepParams {
     start_pos: u32,
@@ -199,10 +308,70 @@ struct MatmulParams {
 // or packed from sibling scales for fused QKV and Gate+Up projections.
 @group(0) @binding(6) var<storage, read> row_weight_scales: array<f32>;
 
-var<workgroup> shared_acc0: array<i32, 256>;
-var<workgroup> shared_acc1: array<i32, 256>;
-var<workgroup> shared_acc2: array<i32, 256>;
-var<workgroup> shared_acc3: array<i32, 256>;
+// 8 batch tokens × 128 threads = 1024 i32 slots (4 KB shared memory).
+var<workgroup> shared_acc: array<i32, 1024>;
+
+struct UnpackedW16 {
+    b0: vec4<i32>,
+    b1: vec4<i32>,
+    b2: vec4<i32>,
+    b3: vec4<i32>,
+}
+
+fn unpack_w16(w_u32: u32) -> UnpackedW16 {
+    return UnpackedW16(
+        vec4<i32>(
+            i32((w_u32 >> 6u) & 3u) - 1,
+            i32((w_u32 >> 4u) & 3u) - 1,
+            i32((w_u32 >> 2u) & 3u) - 1,
+            i32((w_u32 >> 0u) & 3u) - 1,
+        ),
+        vec4<i32>(
+            i32((w_u32 >> 14u) & 3u) - 1,
+            i32((w_u32 >> 12u) & 3u) - 1,
+            i32((w_u32 >> 10u) & 3u) - 1,
+            i32((w_u32 >>  8u) & 3u) - 1,
+        ),
+        vec4<i32>(
+            i32((w_u32 >> 22u) & 3u) - 1,
+            i32((w_u32 >> 20u) & 3u) - 1,
+            i32((w_u32 >> 18u) & 3u) - 1,
+            i32((w_u32 >> 16u) & 3u) - 1,
+        ),
+        vec4<i32>(
+            i32((w_u32 >> 30u) & 3u) - 1,
+            i32((w_u32 >> 28u) & 3u) - 1,
+            i32((w_u32 >> 26u) & 3u) - 1,
+            i32((w_u32 >> 24u) & 3u) - 1,
+        ),
+    );
+}
+
+fn dot16_with_unpacked(w: UnpackedW16, act_idx: u32) -> i32 {
+    let a0 = bitcast<i32>(activations[act_idx]);
+    let a1 = bitcast<i32>(activations[act_idx + 8u]);
+    let a2 = bitcast<i32>(activations[act_idx + 16u]);
+    let a3 = bitcast<i32>(activations[act_idx + 24u]);
+
+    var s: i32 = 0;
+    s += w.b0.x * extractBits(a0, 0u, 8u)
+       + w.b0.y * extractBits(a1, 0u, 8u)
+       + w.b0.z * extractBits(a2, 0u, 8u)
+       + w.b0.w * extractBits(a3, 0u, 8u);
+    s += w.b1.x * extractBits(a0, 8u, 8u)
+       + w.b1.y * extractBits(a1, 8u, 8u)
+       + w.b1.z * extractBits(a2, 8u, 8u)
+       + w.b1.w * extractBits(a3, 8u, 8u);
+    s += w.b2.x * extractBits(a0, 16u, 8u)
+       + w.b2.y * extractBits(a1, 16u, 8u)
+       + w.b2.z * extractBits(a2, 16u, 8u)
+       + w.b2.w * extractBits(a3, 16u, 8u);
+    s += w.b3.x * extractBits(a0, 24u, 8u)
+       + w.b3.y * extractBits(a1, 24u, 8u)
+       + w.b3.z * extractBits(a2, 24u, 8u)
+       + w.b3.w * extractBits(a3, 24u, 8u);
+    return s;
+}
 
 fn dot16_interleaved(w_u32: u32, a0_u32: u32, a1_u32: u32, a2_u32: u32, a3_u32: u32) -> i32 {
     let a0 = bitcast<i32>(a0_u32);
@@ -233,22 +402,19 @@ fn dot16_interleaved(w_u32: u32, a0_u32: u32, a1_u32: u32, a2_u32: u32, a3_u32: 
     return s;
 }
 
-@compute @workgroup_size(256)
+@compute @workgroup_size(128)
 fn ternary_matmul(
     @builtin(local_invocation_index) lid: u32,
     @builtin(workgroup_id) wid: vec3<u32>,
 ) {
     let warp_id = lid >> 5u;
     let lane_id = lid & 31u;
-    let row = wid.x * 8u + warp_id;
+    let row = wid.x * 4u + warp_id;
     let valid_row = row < params.rows;
 
     let active_batch = select(step.batch_size, step.active_out_tokens, params.accumulate_mode == 2u);
-    let t_base = wid.y * 4u;
-    let v0 = (t_base + 0u) < active_batch;
-    let v1 = (t_base + 1u) < active_batch;
-    let v2 = (t_base + 2u) < active_batch;
-    let v3 = (t_base + 3u) < active_batch;
+    let t_base = wid.y * 8u;
+    let nt = min(select(0u, active_batch - t_base, active_batch > t_base), 8u);
 
     let row_u32s = params.cols >> 4u;
     let act_stride = params.cols >> 2u;
@@ -257,10 +423,14 @@ fn ternary_matmul(
     var acc1: i32 = 0;
     var acc2: i32 = 0;
     var acc3: i32 = 0;
+    var acc4: i32 = 0;
+    var acc5: i32 = 0;
+    var acc6: i32 = 0;
+    var acc7: i32 = 0;
 
-    if (valid_row && v0) {
+    if (valid_row && nt > 0u) {
         let w_row_base = row * row_u32s;
-        if (!v1) {
+        if (nt == 1u) {
             let b0 = t_base * act_stride;
             var u_col = lane_id;
             while (u_col < row_u32s) {
@@ -275,64 +445,65 @@ fn ternary_matmul(
                 );
                 u_col += 32u;
             }
-        } else {
+        } else if (nt == 8u) {
+            // Branch-free full 8-token tile: unpack each 16-weight word once and reuse 8×.
             let b0 = t_base * act_stride;
-            let b1 = (t_base + 1u) * act_stride;
-            let b2 = (t_base + 2u) * act_stride;
-            let b3 = (t_base + 3u) * act_stride;
+            let b1 = b0 + act_stride;
+            let b2 = b1 + act_stride;
+            let b3 = b2 + act_stride;
+            let b4 = b3 + act_stride;
+            let b5 = b4 + act_stride;
+            let b6 = b5 + act_stride;
+            let b7 = b6 + act_stride;
             var u_col = lane_id;
             while (u_col < row_u32s) {
-                let w_u32 = weights[w_row_base + u_col];
+                let uw = unpack_w16(weights[w_row_base + u_col]);
                 let sub = ((u_col >> 3u) << 5u) + (u_col & 7u);
-                acc0 += dot16_interleaved(
-                    w_u32,
-                    activations[b0 + sub],
-                    activations[b0 + sub + 8u],
-                    activations[b0 + sub + 16u],
-                    activations[b0 + sub + 24u],
-                );
-                acc1 += dot16_interleaved(
-                    w_u32,
-                    activations[b1 + sub],
-                    activations[b1 + sub + 8u],
-                    activations[b1 + sub + 16u],
-                    activations[b1 + sub + 24u],
-                );
-                if (v2) {
-                    acc2 += dot16_interleaved(
-                        w_u32,
-                        activations[b2 + sub],
-                        activations[b2 + sub + 8u],
-                        activations[b2 + sub + 16u],
-                        activations[b2 + sub + 24u],
-                    );
-                }
-                if (v3) {
-                    acc3 += dot16_interleaved(
-                        w_u32,
-                        activations[b3 + sub],
-                        activations[b3 + sub + 8u],
-                        activations[b3 + sub + 16u],
-                        activations[b3 + sub + 24u],
-                    );
-                }
+                acc0 += dot16_with_unpacked(uw, b0 + sub);
+                acc1 += dot16_with_unpacked(uw, b1 + sub);
+                acc2 += dot16_with_unpacked(uw, b2 + sub);
+                acc3 += dot16_with_unpacked(uw, b3 + sub);
+                acc4 += dot16_with_unpacked(uw, b4 + sub);
+                acc5 += dot16_with_unpacked(uw, b5 + sub);
+                acc6 += dot16_with_unpacked(uw, b6 + sub);
+                acc7 += dot16_with_unpacked(uw, b7 + sub);
+                u_col += 32u;
+            }
+        } else {
+            let b0 = t_base * act_stride;
+            var u_col = lane_id;
+            while (u_col < row_u32s) {
+                let uw = unpack_w16(weights[w_row_base + u_col]);
+                let sub = ((u_col >> 3u) << 5u) + (u_col & 7u);
+                acc0 += dot16_with_unpacked(uw, b0 + sub);
+                acc1 += dot16_with_unpacked(uw, b0 + act_stride + sub);
+                if (nt > 2u) { acc2 += dot16_with_unpacked(uw, b0 + 2u * act_stride + sub); }
+                if (nt > 3u) { acc3 += dot16_with_unpacked(uw, b0 + 3u * act_stride + sub); }
+                if (nt > 4u) { acc4 += dot16_with_unpacked(uw, b0 + 4u * act_stride + sub); }
+                if (nt > 5u) { acc5 += dot16_with_unpacked(uw, b0 + 5u * act_stride + sub); }
+                if (nt > 6u) { acc6 += dot16_with_unpacked(uw, b0 + 6u * act_stride + sub); }
                 u_col += 32u;
             }
         }
     }
 
-    shared_acc0[lid] = acc0;
-    shared_acc1[lid] = acc1;
-    shared_acc2[lid] = acc2;
-    shared_acc3[lid] = acc3;
+    shared_acc[lid] = acc0;
+    if (nt > 1u) { shared_acc[128u + lid] = acc1; }
+    if (nt > 2u) { shared_acc[256u + lid] = acc2; }
+    if (nt > 3u) { shared_acc[384u + lid] = acc3; }
+    if (nt > 4u) { shared_acc[512u + lid] = acc4; }
+    if (nt > 5u) { shared_acc[640u + lid] = acc5; }
+    if (nt > 6u) { shared_acc[768u + lid] = acc6; }
+    if (nt > 7u) { shared_acc[896u + lid] = acc7; }
     workgroupBarrier();
 
     for (var s = 16u; s > 0u; s >>= 1u) {
         if (lane_id < s) {
-            shared_acc0[lid] += shared_acc0[lid + s];
-            if (v1) { shared_acc1[lid] += shared_acc1[lid + s]; }
-            if (v2) { shared_acc2[lid] += shared_acc2[lid + s]; }
-            if (v3) { shared_acc3[lid] += shared_acc3[lid + s]; }
+            shared_acc[lid] += shared_acc[lid + s];
+            for (var k = 1u; k < nt; k += 1u) {
+                let slot = k * 128u + lid;
+                shared_acc[slot] += shared_acc[slot + s];
+            }
         }
         workgroupBarrier();
     }
@@ -342,24 +513,10 @@ fn ternary_matmul(
         let ws = row_weight_scales[row >> 2u];
         let rs = params.residual_scale;
 
-        if (v0) {
-            let idx = (t_base + 0u) * params.rows + row;
-            let val = f32(shared_acc0[lid]) * (act_scales[t_base + 0u] * ws);
-            output[idx] = select(val, output[idx] + rs * val, is_res);
-        }
-        if (v1) {
-            let idx = (t_base + 1u) * params.rows + row;
-            let val = f32(shared_acc1[lid]) * (act_scales[t_base + 1u] * ws);
-            output[idx] = select(val, output[idx] + rs * val, is_res);
-        }
-        if (v2) {
-            let idx = (t_base + 2u) * params.rows + row;
-            let val = f32(shared_acc2[lid]) * (act_scales[t_base + 2u] * ws);
-            output[idx] = select(val, output[idx] + rs * val, is_res);
-        }
-        if (v3) {
-            let idx = (t_base + 3u) * params.rows + row;
-            let val = f32(shared_acc3[lid]) * (act_scales[t_base + 3u] * ws);
+        for (var k = 0u; k < nt; k += 1u) {
+            let tok = t_base + k;
+            let idx = tok * params.rows + row;
+            let val = f32(shared_acc[k * 128u + lid]) * (act_scales[tok] * ws);
             output[idx] = select(val, output[idx] + rs * val, is_res);
         }
     }
@@ -469,6 +626,7 @@ struct AttnParams {
 
 var<workgroup> shared_q: array<f32, 256>;
 var<workgroup> shared_red: array<f32, 128>;
+var<workgroup> shared_scores: array<f32, 256>;
 
 @compute @workgroup_size(128)
 fn gqa_attention(
@@ -494,7 +652,90 @@ fn gqa_attention(
     }
     workgroupBarrier();
 
-    // Pass 1: Q·K dot products + max reduction
+    if (attend_len <= 256u) {
+        // Coalesced short/medium-context fast path: 8 teams of 16 contiguous threads
+        // compute 8 Q·K dot products per step and keep scores entirely in shared SRAM.
+        let team = lid >> 4u;
+        let sub = lid & 15u;
+        var s_base: u32 = 0u;
+        while (s_base < attend_len) {
+            let s = s_base + team;
+            var part: f32 = 0.0;
+            if (s < attend_len) {
+                let k_off = s * kv_dim + kv_h * head_dim;
+                var k = sub;
+                while (k < head_dim) {
+                    part += shared_q[k] * k_cache[k_off + k];
+                    k += 16u;
+                }
+            }
+            shared_red[lid] = part;
+            workgroupBarrier();
+
+            if (sub < 8u) { shared_red[lid] += shared_red[lid + 8u]; }
+            workgroupBarrier();
+            if (sub < 4u) { shared_red[lid] += shared_red[lid + 4u]; }
+            workgroupBarrier();
+            if (sub < 2u) { shared_red[lid] += shared_red[lid + 2u]; }
+            workgroupBarrier();
+            if (sub == 0u && s < attend_len) {
+                shared_scores[s] = (shared_red[lid] + shared_red[lid + 1u]) * params.scale;
+            }
+            workgroupBarrier();
+            s_base += 8u;
+        }
+
+        var local_max: f32 = -3.402823e38;
+        var s = lid;
+        while (s < attend_len) {
+            local_max = max(local_max, shared_scores[s]);
+            s += 128u;
+        }
+        shared_red[lid] = local_max;
+        workgroupBarrier();
+
+        for (var stride = 64u; stride > 0u; stride >>= 1u) {
+            if (lid < stride) {
+                shared_red[lid] = max(shared_red[lid], shared_red[lid + stride]);
+            }
+            workgroupBarrier();
+        }
+        let max_score = shared_red[0];
+
+        var local_sum: f32 = 0.0;
+        s = lid;
+        while (s < attend_len) {
+            let e = exp(shared_scores[s] - max_score);
+            shared_scores[s] = e;
+            local_sum += e;
+            s += 128u;
+        }
+        shared_red[lid] = local_sum;
+        workgroupBarrier();
+
+        for (var stride = 64u; stride > 0u; stride >>= 1u) {
+            if (lid < stride) {
+                shared_red[lid] += shared_red[lid + stride];
+            }
+            workgroupBarrier();
+        }
+        let inv_sum = 1.0 / shared_red[0];
+
+        let out_off = t * q_dim + qh * head_dim;
+        d = lid;
+        while (d < head_dim) {
+            var acc: f32 = 0.0;
+            let kv_head_off = kv_h * head_dim + d;
+            for (var pos = 0u; pos < attend_len; pos += 1u) {
+                acc += shared_scores[pos] * v_cache[pos * kv_dim + kv_head_off];
+            }
+            attn_out[out_off + d] = acc * inv_sum;
+            d += 128u;
+        }
+        return;
+    }
+
+    // Long-context path (> 256 tokens): spill scores to global VRAM scores_buf
     let score_base = (t * params.n_heads + qh) * params.max_seq_len;
     var local_max: f32 = -3.402823e38;
     var s = lid;
@@ -855,6 +1096,7 @@ pub struct GpuModelRunner {
 
     // Pipelines
     pipe_norm_quant: wgpu::ComputePipeline,
+    pipe_matvec: wgpu::ComputePipeline,
     pipe_matmul: wgpu::ComputePipeline,
     pipe_rope_kv: wgpu::ComputePipeline,
     pipe_gqa_attn: wgpu::ComputePipeline,
@@ -972,6 +1214,26 @@ impl GpuModelRunner {
                 storage_entry(6, true),
             ],
         );
+
+        let pipe_matvec = {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ternary_matvec_decode"),
+                source: wgpu::ShaderSource::Wgsl(SHADER_TERNARY_MATVEC_DECODE.into()),
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ternary_matvec_decode"),
+                bind_group_layouts: &[&bgl_matmul],
+                push_constant_ranges: &[],
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("ternary_matvec_decode"),
+                layout: Some(&layout),
+                module: &shader,
+                entry_point: Some("ternary_matvec_decode"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
 
         let (pipe_rope_kv, bgl_rope_kv) = Self::build_pipeline(
             device,
@@ -1187,9 +1449,10 @@ impl GpuModelRunner {
             })
         };
 
-        // Upload all decoder blocks
+        // Upload all decoder blocks, flushing staged PCIe transfers periodically so wgpu's
+        // internal staging belt does not accumulate hundreds of MBs at once.
         let mut layers_static = Vec::with_capacity(blocks.len());
-        for block in blocks {
+        for (layer_idx, block) in blocks.iter().enumerate() {
             let (attn_norm, attn, ffn_norm, ffn, attn_res_scale, ffn_res_scale) =
                 block.components();
             let (q_proj, k_proj, v_proj, o_proj) = attn.projections();
@@ -1308,6 +1571,10 @@ impl GpuModelRunner {
                 n_kv_heads: n_kv_heads as u32,
                 head_dim: head_dim as u32,
             });
+
+            if (layer_idx + 1).is_multiple_of(8) {
+                queue.submit(std::iter::empty());
+            }
         }
 
         // Upload output projection head (ternary or chunked packed IEEE f16)
@@ -1441,6 +1708,12 @@ impl GpuModelRunner {
             INITIAL_GPU_MAX_SEQ,
         );
 
+        // Ensure all staged model weights and uniform buffers finish transferring to VRAM
+        // during model initialization (reclaiming host staging memory immediately) rather
+        // than deferring ~1.18 GB of PCIe uploads onto the first prompt prefill submission.
+        queue.submit(std::iter::empty());
+        device.poll(wgpu::Maintain::Wait);
+
         Some(Self {
             ctx,
             embed_dim,
@@ -1452,6 +1725,7 @@ impl GpuModelRunner {
             n_kv_heads,
             head_dim,
             pipe_norm_quant,
+            pipe_matvec,
             pipe_matmul,
             pipe_rope_kv,
             pipe_gqa_attn,
@@ -1648,6 +1922,7 @@ impl GpuModelRunner {
                 ],
             });
             chunks.push((chunk_rows as u32, bg));
+            queue.submit(std::iter::empty());
             row_offset += chunk_rows;
         }
 
@@ -2040,10 +2315,21 @@ impl GpuModelRunner {
         queue.write_buffer(&self.step_buf, 0, as_bytes(&step));
 
         let b_u32 = batch_size as u32;
-        let batch_tiles_4 = batch_size.div_ceil(4) as u32;
-        let qkv_wg = (self.q_dim + 2 * self.kv_dim).div_ceil(8) as u32;
-        let embed_wg = self.embed_dim.div_ceil(8) as u32;
-        let gate_up_wg = (2 * self.intermediate).div_ceil(8) as u32;
+        let is_decode = batch_size == 1;
+        let matmul_pipe = if is_decode {
+            &self.pipe_matvec
+        } else {
+            &self.pipe_matmul
+        };
+        let batch_tiles = if is_decode {
+            1u32
+        } else {
+            batch_size.div_ceil(8) as u32
+        };
+        let rows_per_wg = if is_decode { 8usize } else { 4usize };
+        let qkv_wg = (self.q_dim + 2 * self.kv_dim).div_ceil(rows_per_wg) as u32;
+        let embed_wg = self.embed_dim.div_ceil(rows_per_wg) as u32;
+        let gate_up_wg = (2 * self.intermediate).div_ceil(rows_per_wg) as u32;
         let rope_pairs = batch_size * self.n_heads * (self.head_dim / 2);
         let rope_wg = rope_pairs.div_ceil(64) as u32;
         let act_wg = (batch_size * self.intermediate).div_ceil(256) as u32;
@@ -2065,9 +2351,9 @@ impl GpuModelRunner {
                 pass.dispatch_workgroups(b_u32, 1, 1);
 
                 // 2. Fused Q+K+V ternary projections, sharing activation reads
-                pass.set_pipeline(&self.pipe_matmul);
+                pass.set_pipeline(matmul_pipe);
                 pass.set_bind_group(0, &ls.qkv_bg, &[]);
-                pass.dispatch_workgroups(qkv_wg, batch_tiles_4, 1);
+                pass.dispatch_workgroups(qkv_wg, batch_tiles, 1);
 
                 // 3. RoPE on Q & K + append K/V directly to VRAM KV cache
                 pass.set_pipeline(&self.pipe_rope_kv);
@@ -2084,9 +2370,9 @@ impl GpuModelRunner {
                 pass.set_bind_group(0, &ls.o_prep_bg, &[]);
                 pass.dispatch_workgroups(b_u32, 1, 1);
 
-                pass.set_pipeline(&self.pipe_matmul);
+                pass.set_pipeline(matmul_pipe);
                 pass.set_bind_group(0, &ls.o_bg, &[]);
-                pass.dispatch_workgroups(embed_wg, batch_tiles_4, 1);
+                pass.dispatch_workgroups(embed_wg, batch_tiles, 1);
 
                 // 6. Pre-FFN RMSNorm + i8 Quantize
                 pass.set_pipeline(&self.pipe_norm_quant);
@@ -2094,9 +2380,9 @@ impl GpuModelRunner {
                 pass.dispatch_workgroups(b_u32, 1, 1);
 
                 // 7. Fused Gate+Up projections + gated activation (ReLU² / SiLU)
-                pass.set_pipeline(&self.pipe_matmul);
+                pass.set_pipeline(matmul_pipe);
                 pass.set_bind_group(0, &ls.gate_up_bg, &[]);
-                pass.dispatch_workgroups(gate_up_wg, batch_tiles_4, 1);
+                pass.dispatch_workgroups(gate_up_wg, batch_tiles, 1);
 
                 pass.set_pipeline(&self.pipe_gated_act);
                 pass.set_bind_group(0, &ls.act_bg, &[]);
@@ -2107,9 +2393,9 @@ impl GpuModelRunner {
                 pass.set_bind_group(0, &ls.down_prep_bg, &[]);
                 pass.dispatch_workgroups(b_u32, 1, 1);
 
-                pass.set_pipeline(&self.pipe_matmul);
+                pass.set_pipeline(matmul_pipe);
                 pass.set_bind_group(0, &ls.down_bg, &[]);
-                pass.dispatch_workgroups(embed_wg, batch_tiles_4, 1);
+                pass.dispatch_workgroups(embed_wg, batch_tiles, 1);
             }
 
             // 9. Final RMSNorm + Output Vocabulary Projection (only when emitting logits)
@@ -2152,14 +2438,19 @@ impl GpuModelRunner {
                             pass.dispatch_workgroups(b_u32, 1, 1);
                         }
 
-                        pass.set_pipeline(&self.pipe_matmul);
-                        let vocab_wg = vocab_rows.div_ceil(8);
-                        if last_only {
-                            pass.set_bind_group(0, proj_last_bg, &[]);
-                            pass.dispatch_workgroups(vocab_wg, 1, 1);
+                        if last_only || out_tok_u32 == 1 {
+                            pass.set_pipeline(&self.pipe_matvec);
+                            let blk_bg = if last_only { proj_last_bg } else { proj_all_bg };
+                            pass.set_bind_group(0, blk_bg, &[]);
+                            pass.dispatch_workgroups(vocab_rows.div_ceil(8), 1, 1);
                         } else {
+                            pass.set_pipeline(&self.pipe_matmul);
                             pass.set_bind_group(0, proj_all_bg, &[]);
-                            pass.dispatch_workgroups(vocab_wg, out_tok_u32.div_ceil(4), 1);
+                            pass.dispatch_workgroups(
+                                vocab_rows.div_ceil(4),
+                                out_tok_u32.div_ceil(8),
+                                1,
+                            );
                         }
                     }
                 }

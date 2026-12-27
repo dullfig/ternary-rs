@@ -61,10 +61,11 @@ cargo run --release --bin bitnet-bench -- --cpu-only --prefill 32 --decode 16
 ```
 
 Set `TERNARY_BACKEND=avx2`, `wgpu`, or `scalar` to explicitly select a
-backend. After QKV/Gate+Up fusion, resident Vulkan reaches about 130–138 tok/s
-decode on the synthetic 2B benchmark (i7-9700K + RTX 2080 SUPER), versus about
-20–24 tok/s with AVX2. Real-model validation remains pending; see
-[STATUS.md](STATUS.md) for prefill results and limitations.
+backend. On the synthetic 2B benchmark (i7-9700K + RTX 2080 SUPER), resident
+Vulkan reaches about **350–480 tok/s prefill** and **140–148 tok/s decode**,
+versus about **89–156 tok/s prefill** and **23–25 tok/s decode** with AVX2.
+Real-model validation remains pending; see [STATUS.md](STATUS.md) for full
+breakdown and limitations.
 
 ## Architecture
 
