@@ -23,8 +23,14 @@ Last verified: 2026-12-26, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
 - VRAM-resident WGSL transformer: packed weights, RMSNorm/quantization, RoPE,
   causal GQA, KV cache, gated FFN, and vocabulary projection. Fused QKV and
   Gate|Up matrices preserve per-sibling scales while sharing activation reads.
-  One compute pass and submission per batch chunk (single token for decode),
-  with only final logits read back.
+  Dedicated single-token decode matvec (`@workgroup_size(256)`, low register
+  pressure) paired with 8-token batch-tiled prefill matmul (`@workgroup_size(128)`,
+  4 rows/WG, single weight-unpack reused across 8 tokens, `MAX_GPU_BATCH = 64`)
+  and coalesced shared-SRAM GQA attention (`<= 256` context). Staged weight
+  uploads flush and synchronize during `GpuModelRunner::try_new` so model load
+  reclaims staging RAM immediately instead of deferring PCIe transfers onto the
+  first prompt. One compute pass and submission per batch chunk (single token
+  for decode), with only final logits read back.
 - GPU adapter probing restricted to primary backends (no Windows OpenGL
   probing). `TERNARY_BACKEND=avx2|wgpu|scalar` explicitly selects a backend.
 
@@ -44,22 +50,27 @@ Last verified: 2026-12-26, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
 ## Measured performance
 
 Synthetic BitNet-b1.58-2B-4T shape: 30 layers, 2560 embedding, 6912
-intermediate, 20 query / 5 KV heads, 128256 tied vocabulary. Release build,
-32-token prefill/decode on the final fused code:
+intermediate, 20 query / 5 KV heads, 128256 source-`f16` tied vocabulary
+(626.2 MiB). Release build on i7-9700K + RTX 2080 SUPER:
 
-| Backend | Prefill | Decode |
-|---|---:|---:|
-| Multi-core AVX2 | 284.4 ms / 112.5 tok/s | 42.1 ms/token / 23.73 tok/s |
-| Fused resident wgpu/Vulkan | 554.5 ms / 57.7 tok/s | 7.3 ms/token / **137.65 tok/s** |
+| Workload | Multi-core AVX2 | Resident wgpu/Vulkan | Max abs logit diff |
+|---|---:|---:|---:|
+| 8-tok prefill / 16-tok decode | 90.3 ms (88.6 tok/s) / 39.3 ms (25.47 tok/s) | **22.8 ms (350.9 tok/s)** / **7.1 ms (141.39 tok/s)** | 0.034948 |
+| 32-tok prefill / 32-tok decode | 240.9 ms (132.9 tok/s) / 40.4 ms (24.75 tok/s) | **72.7 ms (440.1 tok/s)** / **6.8 ms (147.80 tok/s)** | 0.010931 |
+| 128-tok prefill / 32-tok decode | 818.3 ms (156.4 tok/s) / 43.5 ms (23.01 tok/s) | **267.7 ms (478.1 tok/s)** / **7.1 ms (139.90 tok/s)** | 0.012006 |
 
-A 128-token prefill / 32-token decode run measured AVX2 at 146.1 prefill /
-22.90 decode tok/s and GPU at **163.9 prefill / 129.60 decode tok/s**. Before
-projection fusion, resident GPU was 8.9 prefill / 15.03 decode tok/s on the
-32/16 baseline. Short prefill remains variable; compare full runs rather than
-taking a single number as a device ceiling.
+Attribution of the GPU prefill gains over the post-fusion baseline (554.5 ms /
+57.7 tok/s at 32 tokens; 651.0 ms / 196.6 tok/s at 128 tokens):
+1. Flushing and synchronizing ~1.18 GB of staged `wgpu` weight uploads inside
+   `GpuModelRunner::try_new` (rather than deferring PCIe staging onto the first
+   prompt submission) moved ~480–500 ms of one-time model-load transfer out of
+   first-prefill latency (bringing 32-tok prefill to 76.0 ms / 420.9 tok/s and
+   128-tok prefill to 372.5 ms / 343.7 tok/s).
+2. 8-token batch-tiled `ternary_matmul` (single weight-unpack reused 8×, 4-row
+   workgroups, `MAX_GPU_BATCH = 64`) plus coalesced shared-SRAM `gqa_attention`
+   cut 128-tok prefill further from 372.5 ms to **267.7 ms (478.1 tok/s)** while
+   the dedicated `ternary_matvec_decode` pipeline kept decode at **140–148 tok/s**.
 
-CPU/GPU logit max absolute difference was 0.008183 on the 32/32 comparison and
-0.019163 on the 128/32 comparison.
 Use trends, not cross-run microsecond differences, to judge kernel changes.
 These numbers do not establish real-model throughput or output quality.
 
@@ -69,14 +80,12 @@ not used as a proxy for model-level backend selection.
 
 ## Next, in measured-impact order
 
-1. GPU sibling-projection fusion is implemented and measured; continue tuning
-   short-prefill occupancy and the remaining O/down/output dispatches.
+1. Benchmark real GGUF weights and verify generated answers against a trusted
+   reference before calling the engine model-compatible or production-ready.
 2. Integrate `device-probe` for measured GPU capabilities/device selection and
    `vram-heap` for budgeted static weights, KV storage, and reusable workspaces.
    Their wgpu version must match ours; adoption alone is not a speedup claim.
-3. Benchmark real GGUF weights and verify generated answers against a trusted
-   reference before calling the engine model-compatible or production-ready.
-4. Add ARM NEON and AVX-512 kernels, retaining scalar and AVX2 fallbacks.
+3. Add ARM NEON and AVX-512 kernels, retaining scalar and AVX2 fallbacks.
 
 ## Guardrails
 

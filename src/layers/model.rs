@@ -1785,5 +1785,37 @@ mod tests {
             decode_diff < 2e-3,
             "source-f16 GPU/CPU decode max diff: {decode_diff}"
         );
+
+        // Also exercise multi-chunk GPU prefill (> MAX_GPU_BATCH = 64) with both full 8-token
+        // tiles and a non-divisible 11-token tail (8 + 3), followed by cached decode.
+        let long_prompt: Vec<u32> = (0..75)
+            .map(|i| ((i * 19 + 5) % vocab_size) as u32)
+            .collect();
+        let mut cpu_long_cache = cpu_model.create_kv_cache(96);
+        let mut gpu_long_cache = gpu_model.create_kv_cache(96);
+
+        let exp_long = cpu_model.forward_cached_last(&long_prompt, &mut cpu_long_cache);
+        let act_long = gpu_model.forward_cached_last(&long_prompt, &mut gpu_long_cache);
+        let long_diff = exp_long
+            .iter()
+            .zip(act_long.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            long_diff < 2e-3,
+            "multi-chunk 75-token GPU/CPU prefill max diff: {long_diff}"
+        );
+
+        let exp_long_dec = cpu_model.forward_cached_last(&[12], &mut cpu_long_cache);
+        let act_long_dec = gpu_model.forward_cached_last(&[12], &mut gpu_long_cache);
+        let long_dec_diff = exp_long_dec
+            .iter()
+            .zip(act_long_dec.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            long_dec_diff < 2e-3,
+            "post-75-token GPU/CPU decode max diff: {long_dec_diff}"
+        );
     }
 }
