@@ -1,14 +1,17 @@
 //! Compute backend abstraction for ternary inference.
 //!
 //! Provides a `ComputeBackend` trait that abstracts over hardware-specific
-//! implementations (scalar, multi-core AVX2, wgpu). The `detect()` function
+//! implementations (scalar, multi-core AVX-512, AVX2, ARM64 NEON, wgpu). The `detect()` function
 //! auto-selects the fastest backend for the current hardware.
 
 #[cfg(target_arch = "x86_64")]
 pub mod avx2;
+#[cfg(target_arch = "x86_64")]
+pub mod avx512;
 pub mod device;
 #[cfg(feature = "gpu")]
 pub mod gpu_model;
+pub mod neon;
 pub mod scalar;
 #[cfg(feature = "gpu")]
 pub mod wgpu_backend;
@@ -129,12 +132,19 @@ pub trait ComputeBackend: Send + Sync + std::fmt::Debug {
 pub struct CpuFeatures {
     pub avx2: bool,
     pub avx512f: bool,
+    pub avx512bw: bool,
     pub fma: bool,
     pub f16c: bool,
     pub neon: bool,
 }
 
 impl CpuFeatures {
+    /// Whether both `avx512f` and `avx512bw` (required for 512-bit byte/word ternary kernels) are available.
+    #[inline]
+    pub fn has_avx512(&self) -> bool {
+        self.avx512f && self.avx512bw
+    }
+
     /// Detect CPU features using `std::arch::is_x86_feature_detected` (x86)
     /// or compile-time target detection (ARM).
     pub fn detect() -> Self {
@@ -143,6 +153,7 @@ impl CpuFeatures {
             Self {
                 avx2: std::arch::is_x86_feature_detected!("avx2"),
                 avx512f: std::arch::is_x86_feature_detected!("avx512f"),
+                avx512bw: std::arch::is_x86_feature_detected!("avx512bw"),
                 fma: std::arch::is_x86_feature_detected!("fma"),
                 f16c: std::arch::is_x86_feature_detected!("f16c"),
                 neon: false,
@@ -153,6 +164,7 @@ impl CpuFeatures {
             Self {
                 avx2: false,
                 avx512f: false,
+                avx512bw: false,
                 fma: false,
                 f16c: false,
                 neon: true,
@@ -163,6 +175,7 @@ impl CpuFeatures {
             Self {
                 avx2: false,
                 avx512f: false,
+                avx512bw: false,
                 fma: false,
                 f16c: false,
                 neon: false,
@@ -174,7 +187,7 @@ impl CpuFeatures {
 /// Environment variable for explicitly selecting a compute backend.
 pub const BACKEND_ENV: &str = "TERNARY_BACKEND";
 
-/// Construct a backend by name (`scalar`, `avx2`, or `wgpu`/`gpu`).
+/// Construct a backend by name (`scalar`, `avx2`, `avx512`, `neon`, or `wgpu`/`gpu`).
 ///
 /// Returns `None` when the name is unknown or the required hardware/feature
 /// is unavailable. Backend choice is independent of model-level GPU residency.
@@ -185,6 +198,12 @@ pub fn backend_by_name(name: &str) -> Option<std::sync::Arc<dyn ComputeBackend>>
         "avx2" if std::arch::is_x86_feature_detected!("avx2") => {
             Some(std::sync::Arc::new(avx2::Avx2Backend))
         }
+        #[cfg(target_arch = "x86_64")]
+        "avx512" | "avx-512" if avx512::Avx512Backend::is_supported() => {
+            Some(std::sync::Arc::new(avx512::Avx512Backend))
+        }
+        #[cfg(target_arch = "aarch64")]
+        "neon" => Some(std::sync::Arc::new(neon::NeonBackend)),
         #[cfg(feature = "gpu")]
         "wgpu" | "gpu" => wgpu_backend::WgpuBackend::try_new()
             .map(|gpu| std::sync::Arc::new(gpu) as std::sync::Arc<dyn ComputeBackend>),
@@ -196,8 +215,8 @@ pub fn backend_by_name(name: &str) -> Option<std::sync::Arc<dyn ComputeBackend>>
 ///
 /// Priority:
 /// 1. Discrete GPU (`WgpuBackend` + full VRAM-resident `GpuModelRunner`) when available.
-/// 2. Multi-core CPU SIMD (`Avx2Backend`) — preferred over integrated GPUs that share
-///    system RAM bandwidth with the CPU.
+/// 2. Multi-core CPU SIMD (`Avx512Backend` / `Avx2Backend` / `NeonBackend`) — preferred over
+///    integrated GPUs that share system RAM bandwidth with the CPU.
 /// 3. Integrated GPU (`WgpuBackend`) when no fast CPU SIMD is available.
 /// 4. Portable scalar CPU fallback.
 pub fn detect() -> std::sync::Arc<dyn ComputeBackend> {
@@ -224,9 +243,21 @@ pub fn detect() -> std::sync::Arc<dyn ComputeBackend> {
     }
 
     #[cfg(target_arch = "x86_64")]
+    if features.has_avx512() {
+        tracing::info!("using multi-core AVX-512 compute backend");
+        return std::sync::Arc::new(avx512::Avx512Backend);
+    }
+
+    #[cfg(target_arch = "x86_64")]
     if features.avx2 {
         tracing::info!("using multi-core AVX2 compute backend");
         return std::sync::Arc::new(avx2::Avx2Backend);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    if features.neon {
+        tracing::info!("using multi-core ARM64 NEON compute backend");
+        return std::sync::Arc::new(neon::NeonBackend);
     }
 
     #[cfg(feature = "gpu")]
@@ -244,8 +275,18 @@ pub fn detect_cpu_only() -> std::sync::Arc<dyn ComputeBackend> {
     let features = CpuFeatures::detect();
 
     #[cfg(target_arch = "x86_64")]
+    if features.has_avx512() {
+        return std::sync::Arc::new(avx512::Avx512Backend);
+    }
+
+    #[cfg(target_arch = "x86_64")]
     if features.avx2 {
         return std::sync::Arc::new(avx2::Avx2Backend);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    if features.neon {
+        return std::sync::Arc::new(neon::NeonBackend);
     }
 
     std::sync::Arc::new(scalar::ScalarBackend)
@@ -267,6 +308,10 @@ mod tests {
     fn backend_by_name_validates_and_ignores_case() {
         assert_eq!(backend_by_name(" ScAlAr ").unwrap().name(), "scalar");
         assert!(backend_by_name("not-a-backend").is_none());
+        let f = CpuFeatures::detect();
+        assert_eq!(backend_by_name("avx512").is_some(), f.has_avx512());
+        assert_eq!(backend_by_name("avx-512").is_some(), f.has_avx512());
+        assert_eq!(backend_by_name("neon").is_some(), f.neon);
     }
 
     #[test]

@@ -21,9 +21,11 @@ Pure-Rust 1.58-bit inference engine. Ternary weights {-1, 0, +1}, zero multiplic
 
 ### Accelerated execution
 - **Tensor layout** (`tensor.rs`) — 128-weight interleaved blocks, matching GGUF I2S directly.
+- **AVX-512 backend** (`compute/avx512.rs`) — multi-core 4-row 512-bit ZMM (`_mm512_maddubs_epi16`) 256-weight block-pair kernel (`avx512f` + `avx512bw`), fused sibling projections, batched prefill.
 - **AVX2 backend** (`compute/avx2.rs`) — multi-core 4-row `vpmaddubsw` kernel, fused sibling projections, batched prefill.
+- **ARM64 NEON backend** (`compute/neon.rs`) — multi-core 4-row baseline ARMv8-A 128-bit NEON (`vmull_s8`/`vmlal_s8`) kernel, fused sibling projections, batched prefill.
 - **GPU runner** (`compute/gpu_model.rs`) — VRAM-resident weights/KV cache and full WGSL transformer, one submission per decode step.
-- **Backend selection** (`compute/mod.rs`) — `TERNARY_BACKEND=avx2|wgpu|scalar` override; benchmark complete model paths rather than assuming GPU wins.
+- **Backend selection** (`compute/mod.rs`) — `TERNARY_BACKEND=avx512|avx2|neon|wgpu|scalar` override; benchmark complete model paths rather than assuming GPU wins.
 
 ### Loader
 - **GGUF Parser** (`gguf.rs`) — GGUF v3 format parser. Loads TQ1_0 (base-3 packed), TQ2_0 (2-bit packed), F32, F16, BF16 tensors. Generic reader enables in-memory testing. `GgufFile::open()` parses header cheaply; tensor data loaded on demand via `load_ternary()` / `load_float()`. Extracts LLaMA `ModelConfig` from metadata.
@@ -66,7 +68,7 @@ Pure-Rust 1.58-bit inference engine. Ternary weights {-1, 0, +1}, zero multiplic
 
 ## Testing
 
-289 tests covering: bit packing roundtrips, I2S correctness, LUT-vs-I2S equivalence (exhaustive 9-combo), sub-byte alignment, quantization fidelity, layer forward passes, compression ratio, f16/bf16 conversion (exhaustive 65,536-pattern F16C/scalar equivalence, normals/subnormals/inf/NaN), GGUF header/metadata/tensor parsing, source-f16 embedding preservation, end-to-end BitNet `I2_S` + `F16` `load_model` GPU/CPU equivalence, control-token/chat-template BPE encoding, TQ1_0 base-3 decode, TQ2_0 remap, RoPE properties (identity at pos 0, magnitude preservation, relative position, frequency hierarchy), softmax stability, GQA head grouping, causal masking, SiLU activation, SwiGLU gating, residual connections, full model forward pass with tied/untied embeddings, and GPU/CPU cached equivalence.
+291 tests covering: bit packing roundtrips, I2S correctness, LUT-vs-I2S equivalence (exhaustive 9-combo), sub-byte alignment, quantization fidelity, layer forward passes, compression ratio, f16/bf16 conversion (exhaustive 65,536-pattern F16C/scalar equivalence, normals/subnormals/inf/NaN), GGUF header/metadata/tensor parsing, source-f16 embedding preservation, end-to-end BitNet `I2_S` + `F16` `load_model` GPU/CPU equivalence, control-token/chat-template BPE encoding, TQ1_0 base-3 decode, TQ2_0 remap, RoPE properties (identity at pos 0, magnitude preservation, relative position, frequency hierarchy), softmax stability, GQA head grouping, causal masking, SiLU activation, SwiGLU gating, residual connections, full model forward pass with tied/untied embeddings, AVX-512 and ARM64 NEON lane/overflow simulators, and GPU/CPU cached equivalence.
 
 ## Roadmap
 
@@ -83,7 +85,7 @@ Pure-Rust 1.58-bit inference engine. Ternary weights {-1, 0, +1}, zero multiplic
 - [x] GPU projection fusion and initial prefill optimization (synthetic benchmark)
 - [x] Source-f16 embedding and float output storage preservation
 - [x] Real-GGUF numerical/quality validation and sustained backend benchmarking (`microsoft/BitNet-b1.58-2B-4T-gguf`)
-- [ ] AVX-512 and ARM NEON kernels via std::arch
+- [x] AVX-512 (`avx512f` + `avx512bw`) and ARM64 NEON kernels via `std::arch` (compile + lane-simulator verified; native silicon benchmarks open)
 - [ ] Engine trait matching SharedEngine interface
 
 ## Design Principles

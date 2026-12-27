@@ -394,6 +394,16 @@ fn main() {
         backends.push(Arc::new(ternary_rs::compute::avx2::Avx2Backend));
     }
 
+    #[cfg(target_arch = "x86_64")]
+    if ternary_rs::compute::avx512::Avx512Backend::is_supported() {
+        backends.push(Arc::new(ternary_rs::compute::avx512::Avx512Backend));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        backends.push(Arc::new(ternary_rs::compute::neon::NeonBackend));
+    }
+
     #[cfg(feature = "gpu")]
     if !cpu_only {
         if let Some(gpu) = ternary_rs::compute::wgpu_backend::WgpuBackend::try_new() {
