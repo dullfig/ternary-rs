@@ -291,10 +291,11 @@ fn run_prompt_suite(
     tokenizer: &Tokenizer,
     gen_len: usize,
 ) -> Vec<PromptTrace> {
-    const PROMPTS: [&str; 3] = [
+    const PROMPTS: [&str; 4] = [
         "The capital of France is",
         "In computer science, a binary search algorithm",
         "The sum of 2 and 2 is",
+        "User: What is the capital of France?<|eot_id|>Assistant: ",
     ];
 
     let mut traces = Vec::with_capacity(PROMPTS.len());

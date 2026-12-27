@@ -61,11 +61,12 @@ cargo run --release --bin bitnet-bench -- --cpu-only --prefill 32 --decode 16
 ```
 
 Set `TERNARY_BACKEND=avx2`, `wgpu`, or `scalar` to explicitly select a
-backend. On the synthetic 2B benchmark (i7-9700K + RTX 2080 SUPER), resident
-Vulkan reaches about **350–480 tok/s prefill** and **140–148 tok/s decode**,
-versus about **89–156 tok/s prefill** and **23–25 tok/s decode** with AVX2.
-Real-model validation remains pending; see [STATUS.md](STATUS.md) for full
-breakdown and limitations.
+backend. Verified on real `microsoft/BitNet-b1.58-2B-4T-gguf` (`ggml-model-i2_s.gguf`,
+i7-9700K + RTX 2080 SUPER): resident Vulkan sustains **531–550 tok/s prefill**
+and **137–149 tok/s decode** (best `153.7` tok/s), versus **146–163 tok/s
+prefill** and **22.5–23.0 tok/s decode** on multi-core AVX2, with 100% top-1 and
+5/5 top-5 prompt agreement across backends; see [STATUS.md](STATUS.md) for full
+breakdown.
 
 ## Architecture
 
@@ -155,7 +156,7 @@ let logits = loaded.model.forward(&tokens, 0);
 - [x] Multi-core AVX2 ternary kernel
 - [x] VRAM-resident wgpu compute shaders for full-model GPU inference
 - [x] GPU projection fusion and initial prefill optimization
-- [ ] Real-GGUF validation and continued backend tuning
+- [x] Real-GGUF validation and sustained dual-backend benchmarking (`BitNet-b1.58-2B-4T`)
 - [ ] AVX-512 and ARM NEON kernels
 - [ ] Float matmul path (standard GGUF models alongside ternary)
 - [ ] Heuristic stop conditions for base models

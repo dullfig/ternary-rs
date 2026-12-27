@@ -406,7 +406,9 @@ impl Tokenizer {
             if tpl.contains("<|start_header_id|>") {
                 return ChatTemplate::Llama3Header;
             }
-            if tpl.contains("Assistant:") && tpl.contains("<|eot_id|>") {
+            if (tpl.contains("Assistant:") && tpl.contains("<|eot_id|>"))
+                || (tpl.contains("BITNETAssistant:") && self.token_to_id.contains_key("<|eot_id|>"))
+            {
                 return ChatTemplate::BitNetRoleEot;
             }
             if tpl.contains("<|im_start|>") {
@@ -950,6 +952,10 @@ fn is_other(ch: char) -> bool {
     !ch.is_whitespace() && !ch.is_alphabetic() && !ch.is_ascii_digit()
 }
 
+fn is_other_llama3(ch: char) -> bool {
+    !ch.is_whitespace() && !ch.is_alphabetic() && !ch.is_numeric()
+}
+
 // ---------------------------------------------------------------------------
 // LLaMA3 / Falcon3 pre-tokenization
 // ---------------------------------------------------------------------------
@@ -979,7 +985,8 @@ fn llama3_pre_tokenize(text: &str) -> Vec<String> {
             }
         }
 
-        // 2. [^\r\n\p{L}\p{N}]?\p{L}+ — optional non-letter-digit-newline char + letters
+        // 2. [^\r\n\p{L}\p{N}]?\p{L}+ — optional single non-newline, non-alphanumeric prefix
+        //    (including ASCII space `' '` or punctuation) attached to letters.
         if chars[i].is_alphabetic() {
             let start = i;
             while i < n && chars[i].is_alphabetic() {
@@ -989,15 +996,15 @@ fn llama3_pre_tokenize(text: &str) -> Vec<String> {
             result.push(word);
             continue;
         }
-        if !chars[i].is_alphanumeric()
+        if !chars[i].is_alphabetic()
+            && !chars[i].is_numeric()
             && chars[i] != '\r'
             && chars[i] != '\n'
-            && !chars[i].is_whitespace()
             && i + 1 < n
             && chars[i + 1].is_alphabetic()
         {
             let start = i;
-            i += 1; // skip the non-letter-digit prefix char
+            i += 1; // consume the single prefix char (e.g. leading space `' '`)
             while i < n && chars[i].is_alphabetic() {
                 i += 1;
             }
@@ -1006,7 +1013,7 @@ fn llama3_pre_tokenize(text: &str) -> Vec<String> {
             continue;
         }
 
-        // 3. \p{N}{1,3} — digits in groups of 1-3
+        // 3. \p{N}{1,3} — digits in groups of 1-3 (no leading space attached in LLaMA3)
         if chars[i].is_numeric() {
             let start = i;
             let mut count = 0;
@@ -1019,7 +1026,26 @@ fn llama3_pre_tokenize(text: &str) -> Vec<String> {
             continue;
         }
 
-        // 4. \s*[\r\n]+ — whitespace followed by newlines
+        // 4. " ?[^\s\p{L}\p{N}]+[\r\n]*" — optional single space + punctuation/symbols + trailing \r\n
+        if is_other_llama3(chars[i])
+            || (chars[i] == ' ' && i + 1 < n && is_other_llama3(chars[i + 1]))
+        {
+            let start = i;
+            if chars[i] == ' ' {
+                i += 1;
+            }
+            while i < n && is_other_llama3(chars[i]) {
+                i += 1;
+            }
+            while i < n && (chars[i] == '\r' || chars[i] == '\n') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            result.push(word);
+            continue;
+        }
+
+        // 5. \s*[\r\n]+ — optional whitespace followed by one or more newlines
         if chars[i] == '\r' || chars[i] == '\n' {
             let start = i;
             while i < n && (chars[i] == '\r' || chars[i] == '\n') {
@@ -1030,14 +1056,12 @@ fn llama3_pre_tokenize(text: &str) -> Vec<String> {
             continue;
         }
         if chars[i].is_whitespace() {
-            // Look ahead: is there a \r\n coming?
             let start = i;
             let mut j = i;
             while j < n && chars[j].is_whitespace() && chars[j] != '\r' && chars[j] != '\n' {
                 j += 1;
             }
             if j < n && (chars[j] == '\r' || chars[j] == '\n') {
-                // \s*[\r\n]+
                 i = j;
                 while i < n && (chars[i] == '\r' || chars[i] == '\n') {
                     i += 1;
@@ -1047,25 +1071,13 @@ fn llama3_pre_tokenize(text: &str) -> Vec<String> {
                 continue;
             }
 
-            // 6. \s+(?!\S)|\s+ — trailing whitespace or whitespace before more content
-            while i < n && chars[i].is_whitespace() && chars[i] != '\r' && chars[i] != '\n' {
-                i += 1;
-            }
-            // If followed by non-whitespace, this is the \s+ branch
-            let word: String = chars[start..i].iter().collect();
-            result.push(word);
-            continue;
-        }
-
-        // 5. " ?[^\s\p{L}\p{N}]+[\r\n]*" — optional space + non-alphanum-non-whitespace + optional newlines
-        if is_other(chars[i]) {
-            let start = i;
-            while i < n && is_other(chars[i]) {
-                i += 1;
-            }
-            // Consume trailing \r\n
-            while i < n && (chars[i] == '\r' || chars[i] == '\n') {
-                i += 1;
+            // 6. \s+(?!\S) | 7. \s+
+            // When multiple spaces precede non-whitespace (e.g. "    def"), `\s+(?!\S)` emits
+            // all but the last space ("   ") so the final space attaches to " def" on the next step.
+            if j < n && j - start > 1 {
+                i = j - 1;
+            } else {
+                i = j;
             }
             let word: String = chars[start..i].iter().collect();
             result.push(word);
@@ -1508,47 +1520,44 @@ mod tests {
 
     #[test]
     fn llama3_pretokenize_simple() {
+        // LLaMA3 `[^\r\n\p{L}\p{N}]?\p{L}+` attaches a single leading space to words (`" world"` -> `"Ġworld"`).
         let words = llama3_pre_tokenize("hello world");
-        assert_eq!(words, vec!["hello", " ", "world"]);
+        assert_eq!(words, vec!["hello", " world"]);
     }
 
     #[test]
     fn llama3_pretokenize_contractions_case_insensitive() {
         let words = llama3_pre_tokenize("I'M DON'T");
-        // Should split: "I" "'M" " " "DON" "'T"
-        assert!(words.contains(&"'M".to_string()), "got: {:?}", words);
-        assert!(words.contains(&"'T".to_string()), "got: {:?}", words);
+        assert_eq!(words, vec!["I", "'M", " DON", "'T"]);
     }
 
     #[test]
     fn llama3_pretokenize_numbers_grouped() {
+        // Unlike words, `\p{N}{1,3}` does NOT consume a leading space, and groups digits by 1..=3.
         let words = llama3_pre_tokenize("test 123456 abc");
-        // Numbers split into groups of 1-3: "123", "456"
-        assert!(words.contains(&"123".to_string()), "got: {:?}", words);
-        assert!(words.contains(&"456".to_string()), "got: {:?}", words);
+        assert_eq!(words, vec!["test", " ", "123", "456", " abc"]);
     }
 
     #[test]
     fn llama3_pretokenize_punctuation() {
-        let words = llama3_pre_tokenize("hello, world!");
-        assert!(words.contains(&",".to_string()), "got: {:?}", words);
-        assert!(words.contains(&"!".to_string()), "got: {:?}", words);
+        let words = llama3_pre_tokenize("hello, world! 2 + 2 = 4");
+        assert_eq!(
+            words,
+            vec!["hello", ",", " world", "!", " ", "2", " +", " ", "2", " =", " ", "4"]
+        );
     }
 
     #[test]
     fn llama3_pretokenize_newlines() {
         let words = llama3_pre_tokenize("hello\nworld");
-        // Newline should be its own token
-        assert!(words.contains(&"\n".to_string()), "got: {:?}", words);
+        assert_eq!(words, vec!["hello", "\n", "world"]);
     }
 
     #[test]
-    fn llama3_pretokenize_whitespace_separate() {
-        // Unlike GPT-2, LLaMA3 does NOT attach leading space to words
-        let words = llama3_pre_tokenize("hello world");
-        assert_eq!(words[0], "hello");
-        // Space should be separate from "world"
-        assert!(words.iter().any(|w| w == "world"), "got: {:?}", words);
+    fn llama3_pretokenize_indentation_lookahead() {
+        // `\s+(?!\S)` splits 4 leading spaces before `def` into `"   "` + `" def"`.
+        let words = llama3_pre_tokenize("    def foo():");
+        assert_eq!(words, vec!["   ", " def", " foo", "():"]);
     }
 
     #[test]
@@ -1585,5 +1594,15 @@ mod tests {
         let with_explicit_bos = format!("<|begin_of_text|>{formatted}");
         let ids2 = tok.encode(&with_explicit_bos, true);
         assert_eq!(ids, ids2);
+
+        // Also verify GGUF `BITNETAssistant:` converter placeholder maps to BitNetRoleEot when `<|eot_id|>` is in vocab.
+        let mut tok_with_tpl = tok;
+        tok_with_tpl.chat_template_raw = Some(
+            "{% for message in messages %}{{ 'Human: ' + message['content'] + '\\n\\nBITNETAssistant: ' + eos_token }}{% endfor %}".to_string(),
+        );
+        assert_eq!(
+            tok_with_tpl.detect_chat_template(Some("bitnet2b")),
+            ChatTemplate::BitNetRoleEot
+        );
     }
 }

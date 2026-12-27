@@ -82,7 +82,7 @@ Pure-Rust 1.58-bit inference engine. Ternary weights {-1, 0, +1}, zero multiplic
 - [x] Wire GGUF loader → TransformerModel construction (load_model helper)
 - [x] GPU projection fusion and initial prefill optimization (synthetic benchmark)
 - [x] Source-f16 embedding and float output storage preservation
-- [ ] Real-GGUF numerical/quality validation and broader backend benchmarking
+- [x] Real-GGUF numerical/quality validation and sustained backend benchmarking (`microsoft/BitNet-b1.58-2B-4T-gguf`)
 - [ ] AVX-512 and ARM NEON kernels via std::arch
 - [ ] Engine trait matching SharedEngine interface
 

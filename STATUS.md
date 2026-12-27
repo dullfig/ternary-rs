@@ -1,6 +1,6 @@
 # ternary-rs — implementation status
 
-Last verified: 2026-12-26, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (Vulkan).
+Last verified: 2026-12-27, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (Vulkan) with real `microsoft/BitNet-b1.58-2B-4T-gguf` (`ggml-model-i2_s.gguf`).
 
 ## Built
 
@@ -50,36 +50,40 @@ Last verified: 2026-12-26, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
   scales, sub-norms, RoPE, ReLU², residuals, all-token prefill logits, and
   tied/untied float output heads. Fused packing and sibling-scale preservation
   also have a deterministic regression.
-- Synthetic 2B end-to-end comparison reports CPU/GPU logit max absolute
-  difference; it is not a real-model quality or correctness evaluation.
+- Real `microsoft/BitNet-b1.58-2B-4T-gguf` (`ggml-model-i2_s.gguf`,
+  `1,187,801,280` bytes, SHA256 `4221b252fdd5...2162`) verified end-to-end across
+  both resident Vulkan and multi-core AVX2: bit-exact `I2_S` matvec against
+  scalar, 100% top-1 and 5/5 top-5 prompt agreement, and coherent factual greedy
+  completions (including `"User: What is the capital of France?<|eot_id|>Assistant: "`
+  → `"The capital of France is Paris."` + `<|eot_id|>` stop, 7/7 exact token match).
 
 ## Measured performance
 
-Synthetic BitNet-b1.58-2B-4T shape: 30 layers, 2560 embedding, 6912
-intermediate, 20 query / 5 KV heads, 128256 source-`f16` tied vocabulary
-(626.2 MiB). Release build on i7-9700K + RTX 2080 SUPER:
+### Real `microsoft/BitNet-b1.58-2B-4T-gguf` (`ggml-model-i2_s.gguf`, 954 MB resident weights)
 
-| Workload | Multi-core AVX2 | Resident wgpu/Vulkan | Max abs logit diff |
-|---|---:|---:|---:|
-| 8-tok prefill / 16-tok decode | 90.3 ms (88.6 tok/s) / 39.3 ms (25.47 tok/s) | **22.8 ms (350.9 tok/s)** / **7.1 ms (141.39 tok/s)** | 0.034948 |
-| 32-tok prefill / 32-tok decode | 240.9 ms (132.9 tok/s) / 40.4 ms (24.75 tok/s) | **72.7 ms (440.1 tok/s)** / **6.8 ms (147.80 tok/s)** | 0.010931 |
-| 128-tok prefill / 32-tok decode | 818.3 ms (156.4 tok/s) / 43.5 ms (23.01 tok/s) | **267.7 ms (478.1 tok/s)** / **7.1 ms (139.90 tok/s)** | 0.012006 |
-| Sustained 3-trial (32 prefill / 64 decode, median) | 256.0 ms (125.0 tok/s) / 45.2 ms (22.10 tok/s) | **62.6 ms (511.3 tok/s)** / **6.9 ms (144.65 tok/s)** | 0.018651 |
+30 layers, 2560 embedding, 6912 intermediate, 20 query / 5 KV heads, 128256
+source-`f16` tied vocabulary. Release build, 3-trial sustained medians on
+i7-9700K + RTX 2080 SUPER:
 
-Attribution of the GPU prefill gains over the post-fusion baseline (554.5 ms /
-57.7 tok/s at 32 tokens; 651.0 ms / 196.6 tok/s at 128 tokens):
-1. Flushing and synchronizing ~1.18 GB of staged `wgpu` weight uploads inside
-   `GpuModelRunner::try_new` (rather than deferring PCIe staging onto the first
-   prompt submission) moved ~480–500 ms of one-time model-load transfer out of
-   first-prefill latency (bringing 32-tok prefill to 76.0 ms / 420.9 tok/s and
-   128-tok prefill to 372.5 ms / 343.7 tok/s).
-2. 8-token batch-tiled `ternary_matmul` (single weight-unpack reused 8×, 4-row
-   workgroups, `MAX_GPU_BATCH = 64`) plus coalesced shared-SRAM `gqa_attention`
-   cut 128-tok prefill further from 372.5 ms to **267.7 ms (478.1 tok/s)** while
-   the dedicated `ternary_matvec_decode` pipeline kept decode at **140–148 tok/s**.
+| Real-GGUF workload (3 trials, median) | Multi-core AVX2 | Resident wgpu/Vulkan |
+|---|---:|---:|
+| **32-tok prefill / 64-tok decode** | 218.6 ms (`146.4` tok/s) / 43.4 ms (`23.04` tok/s) | **60.3 ms (`530.8` tok/s)** / **6.7 ms (`149.24` tok/s, best `153.73`)** |
+| **128-tok prefill / 64-tok decode** | 784.4 ms (`163.2` tok/s) / 44.5 ms (`22.47` tok/s) | **232.8 ms (`549.9` tok/s)** / **7.3 ms (`136.82` tok/s, best `138.26`)** |
+
+Real-prompt greedy verification (16-token cap, AVX2 vs. Vulkan):
+- `"The capital of France is"` → top-1 `" Paris"` (`score = 18.5920`, +5.01 logit margin), `5/5` top-5 overlap, coherent factual continuations on both backends.
+- `"In computer science, a binary search algorithm"` → `top1_match = true`, `5/5` top-5 overlap (`"...is used to find an element / the position of a target value within a sorted array..."`).
+- `"The sum of 2 and 2 is"` → `top1_match = true`, `5/5` top-5 overlap (`"... 4."`).
+- `"User: What is the capital of France?<|eot_id|>Assistant: "` → `top1_match = true`, `5/5` top-5 overlap, `7/7` identical greedy tokens (`"The capital of France is Paris."` followed immediately by `<|eot_id|>` `128009`).
+
+### Synthetic 2B attribution history
+
+On the synthetic 2B benchmark (same 30-layer shape):
+- 8-tok prefill / 16-tok decode: AVX2 `88.6` / `25.47` tok/s; GPU **`350.9` / `141.39` tok/s**.
+- 32-tok prefill / 32-tok decode: AVX2 `132.9` / `24.75` tok/s; GPU **`440.1` / `147.80` tok/s**.
+- 128-tok prefill / 32-tok decode: AVX2 `156.4` / `23.01` tok/s; GPU **`478.1` / `139.90` tok/s**.
 
 Use trends, not cross-run microsecond differences, to judge kernel changes.
-These numbers do not establish real-model throughput or output quality.
 
 The old isolated per-projection GPU path is not representative of resident
 full-model inference: it synchronizes/readbacks per call and is intentionally
@@ -87,12 +91,10 @@ not used as a proxy for model-level backend selection.
 
 ## Next, in measured-impact order
 
-1. Benchmark real GGUF weights and verify generated answers against a trusted
-   reference before calling the engine model-compatible or production-ready.
-2. Integrate `device-probe` for measured GPU capabilities/device selection and
+1. Integrate `device-probe` for measured GPU capabilities/device selection and
    `vram-heap` for budgeted static weights, KV storage, and reusable workspaces.
    Their wgpu version must match ours; adoption alone is not a speedup claim.
-3. Add ARM NEON and AVX-512 kernels, retaining scalar and AVX2 fallbacks.
+2. Add ARM NEON and AVX-512 kernels, retaining scalar and AVX2 fallbacks.
 
 ## Guardrails
 
