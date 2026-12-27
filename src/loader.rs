@@ -135,10 +135,10 @@ pub fn load_model(path: &str) -> Result<LoadedModel, GgufError> {
         }
     };
 
-    // Auto-detect compute backend (scalar / AVX2 / wgpu)
+    // Auto-detect compute backend (scalar / AVX2 / AVX-512 / NEON / wgpu)
     let backend = compute::detect();
     eprintln!(
-        "  [boot] Compute: {} ternary kernel (override: {}=avx2|wgpu|scalar)",
+        "  [boot] Compute: {} ternary kernel (override: {}=avx512|avx2|neon|wgpu|scalar)",
         backend.name(),
         compute::BACKEND_ENV
     );

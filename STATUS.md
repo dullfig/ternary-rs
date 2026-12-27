@@ -23,6 +23,13 @@ Last verified: 2026-12-27, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
 - Multi-core AVX2 `vpmaddubsw` matvec with four-row tiling and bounded i16
   accumulation; fused QKV and Gate+Up, zero-allocation decode workspaces,
   batched prefill, and F16C/FMA vocabulary projection.
+- Multi-core AVX-512 (`avx512f` + `avx512bw`) 256-weight ZMM block-pair matvec
+  (15-pair `i16` flush + odd-block YMM tail) and baseline ARMv8-A 128-bit NEON
+  (`aarch64`) 4-row-tiled matvec (7-block `i16` flush), including fused sibling
+  projections and batched prefill, retaining automatic runtime fallback to AVX2
+  or scalar. (Compile-checked and lane/overflow-simulator-verified on this
+  AVX2-only i7-9700K host; native hardware timing awaits AVX-512 and ARM64
+  silicon.)
 - VRAM-resident WGSL transformer: packed weights, RMSNorm/quantization, RoPE,
   causal GQA, KV cache, gated FFN, and vocabulary projection. Fused QKV and
   Gate|Up matrices preserve per-sibling scales while sharing activation reads.
@@ -35,12 +42,13 @@ Last verified: 2026-12-27, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
   first prompt. One compute pass and submission per batch chunk (single token
   for decode), with only final logits read back.
 - GPU adapter probing restricted to primary backends (no Windows OpenGL
-  probing). `TERNARY_BACKEND=avx2|wgpu|scalar` explicitly selects a backend.
+  probing). `TERNARY_BACKEND=avx512|avx2|neon|wgpu|scalar` explicitly selects a
+  backend.
 
 ## Verification
 
-- `cargo test --release -- --test-threads=1`: **289 passed**.
-- `cargo test --no-default-features --release --lib`: **277 passed**.
+- `cargo test --release -- --test-threads=1`: **291 passed**.
+- `cargo test --no-default-features --release --lib`: **279 passed**.
 - `cargo clippy --lib --bins -- -D warnings`: clean, with and without GPU.
 - End-to-end `load_model()` integration test builds a BitNet-b1.58 GGUF v3 file
   (`I2_S` 32-byte scale tail, `F16` `token_embd.weight`, sub-norms, `<|eot_id|>`
@@ -94,7 +102,8 @@ not used as a proxy for model-level backend selection.
 1. Integrate `device-probe` for measured GPU capabilities/device selection and
    `vram-heap` for budgeted static weights, KV storage, and reusable workspaces.
    Their wgpu version must match ours; adoption alone is not a speedup claim.
-2. Add ARM NEON and AVX-512 kernels, retaining scalar and AVX2 fallbacks.
+2. Benchmark `Avx512Backend` and `NeonBackend` directly on AVX-512 (`avx512f` +
+   `avx512bw`) and ARM64 (`aarch64`) hardware when available.
 
 ## Guardrails
 

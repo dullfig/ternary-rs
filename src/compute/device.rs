@@ -67,7 +67,7 @@ impl HardwareInfo {
 
     /// The best CPU SIMD instruction set available.
     pub fn cpu_compute_name(&self) -> &str {
-        if self.cpu_features.avx512f {
+        if self.cpu_features.has_avx512() {
             "AVX-512"
         } else if self.cpu_features.avx2 {
             "AVX2"

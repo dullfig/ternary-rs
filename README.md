@@ -21,10 +21,10 @@ The result: 16x weight compression (2 bits vs 32), dramatically reduced memory b
 - **Full transformer stack** — embedding, RoPE, GQA attention, SwiGLU FFN, RMSNorm
 - **Tokenizer** — BPE tokenizer from GGUF metadata (no sentencepiece dependency)
 - **Sampler** — temperature, top-k, top-p, repetition penalty
-- **Multi-core AVX2** — interleaved 128-weight blocks, fused projections, and batched prefill
+- **Multi-core SIMD CPU kernels** — AVX-512 (`avx512f` + `avx512bw`), AVX2, and ARM64 NEON kernels over interleaved 128-weight blocks with fused projections and batched prefill
 - **VRAM-resident GPU inference** — WGSL transformer layers and KV cache, one submission per decode step
 - **KV cache and cached generation** — zero-allocation CPU decode workspace and source-`f16` embedding residency
-- **289 tests**, including direct GPU/CPU cached-forward and `load_model` GGUF equivalence
+- **291 tests**, including direct GPU/CPU cached-forward, `load_model` GGUF equivalence, and AVX-512/NEON lane simulators
 
 ## Quick start
 
@@ -60,7 +60,7 @@ cargo run --release --bin bitnet-bench -- path/to/model.gguf
 cargo run --release --bin bitnet-bench -- --cpu-only --prefill 32 --decode 16
 ```
 
-Set `TERNARY_BACKEND=avx2`, `wgpu`, or `scalar` to explicitly select a
+Set `TERNARY_BACKEND=avx512`, `avx2`, `neon`, `wgpu`, or `scalar` to explicitly select a
 backend. Verified on real `microsoft/BitNet-b1.58-2B-4T-gguf` (`ggml-model-i2_s.gguf`,
 i7-9700K + RTX 2080 SUPER): resident Vulkan sustains **531–550 tok/s prefill**
 and **137–149 tok/s decode** (best `153.7` tok/s), versus **146–163 tok/s
@@ -157,7 +157,7 @@ let logits = loaded.model.forward(&tokens, 0);
 - [x] VRAM-resident wgpu compute shaders for full-model GPU inference
 - [x] GPU projection fusion and initial prefill optimization
 - [x] Real-GGUF validation and sustained dual-backend benchmarking (`BitNet-b1.58-2B-4T`)
-- [ ] AVX-512 and ARM NEON kernels
+- [x] AVX-512 and ARM64 NEON kernels (lane-simulator verified; native silicon timing pending)
 - [ ] Float matmul path (standard GGUF models alongside ternary)
 - [ ] Heuristic stop conditions for base models
 - [ ] Block Attention Residuals ([MoonshotAI/Attention-Residuals](https://github.com/MoonshotAI/Attention-Residuals)) — learned depth-attention at block boundaries, drop-in quality boost for small models
