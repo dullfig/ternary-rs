@@ -61,9 +61,10 @@ cargo run --release --bin bitnet-bench -- --cpu-only --prefill 32 --decode 16
 ```
 
 Set `TERNARY_BACKEND=avx2`, `wgpu`, or `scalar` to explicitly select a
-backend. On the current i7-9700K + RTX 2080 SUPER, AVX2 is faster than the
-resident Vulkan path; see [STATUS.md](STATUS.md) for measured results and the
-remaining GPU work.
+backend. After QKV/Gate+Up fusion, resident Vulkan reaches about 130–138 tok/s
+decode on the synthetic 2B benchmark (i7-9700K + RTX 2080 SUPER), versus about
+20–24 tok/s with AVX2. Real-model validation remains pending; see
+[STATUS.md](STATUS.md) for prefill results and limitations.
 
 ## Architecture
 
@@ -152,7 +153,8 @@ let logits = loaded.model.forward(&tokens, 0);
 - [x] KV cache for autoregressive generation
 - [x] Multi-core AVX2 ternary kernel
 - [x] VRAM-resident wgpu compute shaders for full-model GPU inference
-- [ ] GPU projection fusion and prefill optimization to surpass AVX2
+- [x] GPU projection fusion and initial prefill optimization
+- [ ] Real-GGUF validation and continued backend tuning
 - [ ] AVX-512 and ARM NEON kernels
 - [ ] Float matmul path (standard GGUF models alongside ternary)
 - [ ] Heuristic stop conditions for base models

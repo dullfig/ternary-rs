@@ -47,7 +47,9 @@ struct NormQuantParams {
     // 4 = RmsNorm + Quantize on last token (step.last_token_offset -> slot 0)
     mode: u32,
     eps: f32,
-    _pad: f32,
+    // Input token stride. Normally `dim`; Gate|Up uses `2 * intermediate`
+    // so down-projection normalization reads only each token's Gate half.
+    input_stride: u32,
 }
 
 @group(0) @binding(0) var<storage, read> input: array<f32>;
@@ -69,7 +71,7 @@ fn rmsnorm_quantize(
     let is_last_only = params.mode >= 3u;
     let src_tok = select(wid.x, step.last_token_offset, is_last_only);
     let dst_tok = select(wid.x, 0u, is_last_only);
-    let src_base = src_tok * dim;
+    let src_base = src_tok * params.input_stride;
     let dst_base = dst_tok * dim;
 
     let do_norm = params.mode != 1u;
@@ -180,11 +182,11 @@ struct MatmulParams {
     // 1 = residual += [0..step.batch_size]
     // 2 = write [0..step.active_out_tokens] (output head)
     accumulate_mode: u32,
-    _pad0: u32,
-    weight_scale: f32,
     residual_scale: f32,
+    _pad0: f32,
     _pad1: f32,
     _pad2: f32,
+    _pad3: f32,
 }
 
 @group(0) @binding(0) var<storage, read> weights: array<u32>;
@@ -193,6 +195,9 @@ struct MatmulParams {
 @group(0) @binding(3) var<storage, read_write> output: array<f32>;
 @group(0) @binding(4) var<uniform> params: MatmulParams;
 @group(0) @binding(5) var<uniform> step: StepParams;
+// One f32 scale per four output rows. Replicated when building a single projection,
+// or packed from sibling scales for fused QKV and Gate+Up projections.
+@group(0) @binding(6) var<storage, read> row_weight_scales: array<f32>;
 
 var<workgroup> shared_acc0: array<i32, 256>;
 var<workgroup> shared_acc1: array<i32, 256>;
@@ -334,7 +339,7 @@ fn ternary_matmul(
 
     if (lane_id == 0u && valid_row) {
         let is_res = params.accumulate_mode == 1u;
-        let ws = params.weight_scale;
+        let ws = row_weight_scales[row >> 2u];
         let rs = params.residual_scale;
 
         if (v0) {
@@ -374,16 +379,18 @@ struct RopeParams {
     n_kv_heads: u32,
     head_dim: u32,
     rope_layout: u32, // 0 = Interleaved, 1 = Halved
+    qkv_stride: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
-@group(0) @binding(0) var<storage, read_write> q_buf: array<f32>;
-@group(0) @binding(1) var<storage, read> k_buf: array<f32>;
-@group(0) @binding(2) var<storage, read> v_buf: array<f32>;
-@group(0) @binding(3) var<storage, read> inv_freq: array<f32>;
-@group(0) @binding(4) var<storage, read_write> k_cache: array<f32>;
-@group(0) @binding(5) var<storage, read_write> v_cache: array<f32>;
-@group(0) @binding(6) var<uniform> params: RopeParams;
-@group(0) @binding(7) var<uniform> step: StepParams;
+@group(0) @binding(0) var<storage, read_write> qkv_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> inv_freq: array<f32>;
+@group(0) @binding(2) var<storage, read_write> k_cache: array<f32>;
+@group(0) @binding(3) var<storage, read_write> v_cache: array<f32>;
+@group(0) @binding(4) var<uniform> params: RopeParams;
+@group(0) @binding(5) var<uniform> step: StepParams;
 
 @compute @workgroup_size(64)
 fn rope_kv_append(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -410,24 +417,25 @@ fn rope_kv_append(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i1 = select(pair * 2u + 1u, pair + half, params.rope_layout == 1u);
 
     // Rotate Q in-place
-    let q_base = t * q_dim + head * params.head_dim;
-    let q0 = q_buf[q_base + i0];
-    let q1 = q_buf[q_base + i1];
-    q_buf[q_base + i0] = q0 * c - q1 * s;
-    q_buf[q_base + i1] = q0 * s + q1 * c;
+    let q_base = t * params.qkv_stride + head * params.head_dim;
+    let q0 = qkv_buf[q_base + i0];
+    let q1 = qkv_buf[q_base + i1];
+    qkv_buf[q_base + i0] = q0 * c - q1 * s;
+    qkv_buf[q_base + i1] = q0 * s + q1 * c;
 
     // Rotate K and write both RoPE'd K and V directly into VRAM KV cache
     if (head < params.n_kv_heads) {
-        let kv_src_base = t * kv_dim + head * params.head_dim;
+        let kv_src_base = t * params.qkv_stride + q_dim + head * params.head_dim;
+        let v_src_base = kv_src_base + kv_dim;
         let kv_dst_base = (step.start_pos + t) * kv_dim + head * params.head_dim;
 
-        let k0 = k_buf[kv_src_base + i0];
-        let k1 = k_buf[kv_src_base + i1];
+        let k0 = qkv_buf[kv_src_base + i0];
+        let k1 = qkv_buf[kv_src_base + i1];
         k_cache[kv_dst_base + i0] = k0 * c - k1 * s;
         k_cache[kv_dst_base + i1] = k0 * s + k1 * c;
 
-        v_cache[kv_dst_base + i0] = v_buf[kv_src_base + i0];
-        v_cache[kv_dst_base + i1] = v_buf[kv_src_base + i1];
+        v_cache[kv_dst_base + i0] = qkv_buf[v_src_base + i0];
+        v_cache[kv_dst_base + i1] = qkv_buf[v_src_base + i1];
     }
 }
 "#;
@@ -472,13 +480,14 @@ fn gqa_attention(
     let head_dim = params.head_dim;
     let q_dim = params.n_heads * head_dim;
     let kv_dim = params.n_kv_heads * head_dim;
+    let qkv_stride = q_dim + 2u * kv_dim;
     let hpg = params.n_heads / params.n_kv_heads;
     let kv_h = qh / hpg;
     let attend_len = step.start_pos + t + 1u;
 
     // Cache query head vector in shared memory
     var d = lid;
-    let q_off = t * q_dim + qh * head_dim;
+    let q_off = t * qkv_stride + qh * head_dim;
     while (d < head_dim) {
         shared_q[d] = q_buf[q_off + d];
         d += 128u;
@@ -561,10 +570,9 @@ struct ActParams {
     _pad1: u32,
 }
 
-@group(0) @binding(0) var<storage, read_write> gate_buf: array<f32>;
-@group(0) @binding(1) var<storage, read> up_buf: array<f32>;
-@group(0) @binding(2) var<uniform> params: ActParams;
-@group(0) @binding(3) var<uniform> step: StepParams;
+@group(0) @binding(0) var<storage, read_write> gate_up_buf: array<f32>;
+@group(0) @binding(1) var<uniform> params: ActParams;
+@group(0) @binding(2) var<uniform> step: StepParams;
 
 @compute @workgroup_size(256)
 fn gated_act(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -572,13 +580,16 @@ fn gated_act(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (idx >= step.batch_size * params.intermediate) {
         return;
     }
-    let g = gate_buf[idx];
-    let u = up_buf[idx];
+    let t = idx / params.intermediate;
+    let i = idx % params.intermediate;
+    let base = t * (2u * params.intermediate);
+    let g = gate_up_buf[base + i];
+    let u = gate_up_buf[base + params.intermediate + i];
     if (params.act_type == 1u) {
         let r = max(g, 0.0);
-        gate_buf[idx] = r * r * u;
+        gate_up_buf[base + i] = r * r * u;
     } else {
-        gate_buf[idx] = (g / (1.0 + exp(-g))) * u;
+        gate_up_buf[base + i] = (g / (1.0 + exp(-g))) * u;
     }
 }
 "#;
@@ -670,7 +681,7 @@ struct NormQuantParams {
     dim: u32,
     mode: u32,
     eps: f32,
-    _pad: f32,
+    input_stride: u32,
 }
 
 #[repr(C)]
@@ -679,11 +690,11 @@ struct MatmulParams {
     rows: u32,
     cols: u32,
     accumulate_mode: u32,
-    _pad0: u32,
-    weight_scale: f32,
     residual_scale: f32,
+    _pad0: f32,
     _pad1: f32,
     _pad2: f32,
+    _pad3: f32,
 }
 
 #[repr(C)]
@@ -693,6 +704,10 @@ struct RopeParams {
     n_kv_heads: u32,
     head_dim: u32,
     rope_layout: u32,
+    qkv_stride: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 #[repr(C)]
@@ -792,20 +807,35 @@ fn pack_f32_matrix_to_f16_u32(data: &[f32], rows: usize, cols: usize) -> Vec<u32
     out
 }
 
+/// Pack sibling projections row-by-row and replicate each scale for its output rows.
+/// A single dispatch can then share activation reads across the fused matrix.
+fn pack_fused_projections(projections: &[&BitLinear]) -> (Vec<u8>, Vec<f32>, usize) {
+    let mut packed = Vec::new();
+    let mut row_scales = Vec::new();
+    let mut total_rows = 0usize;
+    for proj in projections {
+        let rows = proj.out_features();
+        assert_eq!(proj.in_features(), projections[0].in_features());
+        assert!(proj.weights().is_interleaved_128());
+        assert!(rows.is_multiple_of(4));
+        packed.extend_from_slice(proj.weights().packed_data());
+        row_scales.resize(row_scales.len() + rows.div_ceil(4), proj.weight_scale());
+        total_rows += rows;
+    }
+    (packed, row_scales, total_rows)
+}
+
 // ---------------------------------------------------------------------------
 // Pre-built GPU BindGroups per Layer & Output Head
 // ---------------------------------------------------------------------------
 
 struct GpuLayerStatic {
     attn_norm_bg: wgpu::BindGroup,
-    q_bg: wgpu::BindGroup,
-    k_bg: wgpu::BindGroup,
-    v_bg: wgpu::BindGroup,
+    qkv_bg: wgpu::BindGroup,
     o_prep_bg: wgpu::BindGroup,
     o_bg: wgpu::BindGroup,
     ffn_norm_bg: wgpu::BindGroup,
-    gate_bg: wgpu::BindGroup,
-    up_bg: wgpu::BindGroup,
+    gate_up_bg: wgpu::BindGroup,
     act_bg: wgpu::BindGroup,
     down_prep_bg: wgpu::BindGroup,
     down_bg: wgpu::BindGroup,
@@ -872,9 +902,8 @@ pub struct GpuModelRunner {
 
     // Shared workspace buffers in VRAM
     hidden_buf: wgpu::Buffer,
-    q_buf: wgpu::Buffer,
-    k_buf: wgpu::Buffer,
-    v_buf: wgpu::Buffer,
+    // Concatenated Q|K|V and Gate|Up workspaces, token-major.
+    qkv_buf: wgpu::Buffer,
     attn_out_buf: wgpu::Buffer,
     logits_buf: wgpu::Buffer,
     staging_logits_buf: wgpu::Buffer,
@@ -975,6 +1004,7 @@ impl GpuModelRunner {
                 storage_entry(3, false),
                 uniform_entry(4),
                 uniform_entry(5),
+                storage_entry(6, true),
             ],
         );
 
@@ -985,12 +1015,10 @@ impl GpuModelRunner {
             &[
                 storage_entry(0, false),
                 storage_entry(1, true),
-                storage_entry(2, true),
-                storage_entry(3, true),
-                storage_entry(4, false),
-                storage_entry(5, false),
-                uniform_entry(6),
-                uniform_entry(7),
+                storage_entry(2, false),
+                storage_entry(3, false),
+                uniform_entry(4),
+                uniform_entry(5),
             ],
         );
 
@@ -1013,12 +1041,7 @@ impl GpuModelRunner {
             device,
             "gated_act",
             SHADER_GATED_ACT,
-            &[
-                storage_entry(0, false),
-                storage_entry(1, true),
-                uniform_entry(2),
-                uniform_entry(3),
-            ],
+            &[storage_entry(0, false), uniform_entry(1), uniform_entry(2)],
         );
 
         let (pipe_f16_out, bgl_f16_out) = Self::build_pipeline(
@@ -1059,17 +1082,19 @@ impl GpuModelRunner {
 
         let act_q_buf = create_buf(device, "gpu_act_q", MAX_GPU_BATCH * max_dim, rw_usage);
         let act_scale_buf = create_buf(device, "gpu_act_scale", MAX_GPU_BATCH * 4, rw_usage);
-        let q_buf = create_buf(device, "gpu_q", MAX_GPU_BATCH * q_dim * 4, rw_usage);
-        let k_buf = create_buf(device, "gpu_k", MAX_GPU_BATCH * kv_dim * 4, rw_usage);
-        let v_buf = create_buf(device, "gpu_v", MAX_GPU_BATCH * kv_dim * 4, rw_usage);
-        let attn_out_buf = create_buf(device, "gpu_attn_out", MAX_GPU_BATCH * q_dim * 4, rw_usage);
-        let gate_buf = create_buf(
+        let qkv_buf = create_buf(
             device,
-            "gpu_gate",
-            MAX_GPU_BATCH * intermediate * 4,
+            "gpu_qkv_fused",
+            MAX_GPU_BATCH * (q_dim + 2 * kv_dim) * 4,
             rw_usage,
         );
-        let up_buf = create_buf(device, "gpu_up", MAX_GPU_BATCH * intermediate * 4, rw_usage);
+        let attn_out_buf = create_buf(device, "gpu_attn_out", MAX_GPU_BATCH * q_dim * 4, rw_usage);
+        let gate_up_buf = create_buf(
+            device,
+            "gpu_gate_up_fused",
+            MAX_GPU_BATCH * 2 * intermediate * 4,
+            rw_usage,
+        );
 
         let logits_bytes = MAX_GPU_BATCH * vocab_size * 4;
         let logits_buf = create_buf(device, "gpu_logits", logits_bytes, rw_usage);
@@ -1092,7 +1117,8 @@ impl GpuModelRunner {
                                   q_out_b: &wgpu::Buffer,
                                   s_out_b: &wgpu::Buffer,
                                   dim: usize,
-                                  mode: u32| {
+                                  mode: u32,
+                                  input_stride: usize| {
             let (w_buf_owned, eps) = match norm_opt {
                 Some(n) => (
                     Some(upload_f32(device, queue, "norm_w", n.weight())),
@@ -1108,7 +1134,7 @@ impl GpuModelRunner {
                     dim: dim as u32,
                     mode,
                     eps,
-                    _pad: 0.0,
+                    input_stride: input_stride as u32,
                 },
             );
             let w_ref = w_buf_owned.as_ref().unwrap_or(&dummy_weight_buf);
@@ -1138,13 +1164,15 @@ impl GpuModelRunner {
                         rows: proj.out_features() as u32,
                         cols: proj.in_features() as u32,
                         accumulate_mode,
-                        _pad0: 0,
-                        weight_scale: proj.weight_scale(),
                         residual_scale,
+                        _pad0: 0.0,
                         _pad1: 0.0,
                         _pad2: 0.0,
+                        _pad3: 0.0,
                     },
                 );
+                let row_scales = vec![proj.weight_scale(); proj.out_features().div_ceil(4)];
+                let row_scales_buf = upload_f32(device, queue, "row_weight_scales", &row_scales);
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("matmul_bg"),
                     layout: &bgl_matmul,
@@ -1155,9 +1183,44 @@ impl GpuModelRunner {
                         bg_entry(3, out_b),
                         bg_entry(4, &p_buf),
                         bg_entry(5, &step_buf),
+                        bg_entry(6, &row_scales_buf),
                     ],
                 })
             };
+
+        let make_fused_matmul_bg = |projections: &[&BitLinear], out_b: &wgpu::Buffer| {
+            let (packed, row_scales, total_rows) = pack_fused_projections(projections);
+            let w_buf = upload_bytes(device, queue, "fused_ternary_w", &packed);
+            let row_scales_buf = upload_f32(device, queue, "fused_row_weight_scales", &row_scales);
+            let p_buf = upload_uniform(
+                device,
+                queue,
+                "fused_matmul_params",
+                &MatmulParams {
+                    rows: total_rows as u32,
+                    cols: projections[0].in_features() as u32,
+                    accumulate_mode: 0,
+                    residual_scale: 1.0,
+                    _pad0: 0.0,
+                    _pad1: 0.0,
+                    _pad2: 0.0,
+                    _pad3: 0.0,
+                },
+            );
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("fused_matmul_bg"),
+                layout: &bgl_matmul,
+                entries: &[
+                    bg_entry(0, &w_buf),
+                    bg_entry(1, &act_q_buf),
+                    bg_entry(2, &act_scale_buf),
+                    bg_entry(3, out_b),
+                    bg_entry(4, &p_buf),
+                    bg_entry(5, &step_buf),
+                    bg_entry(6, &row_scales_buf),
+                ],
+            })
+        };
 
         // Upload all decoder blocks
         let mut layers_static = Vec::with_capacity(blocks.len());
@@ -1175,10 +1238,9 @@ impl GpuModelRunner {
                 &act_scale_buf,
                 embed_dim,
                 0,
+                embed_dim,
             );
-            let q_bg = make_matmul_bg(q_proj, &q_buf, 0, 1.0);
-            let k_bg = make_matmul_bg(k_proj, &k_buf, 0, 1.0);
-            let v_bg = make_matmul_bg(v_proj, &v_buf, 0, 1.0);
+            let qkv_bg = make_fused_matmul_bg(&[q_proj, k_proj, v_proj], &qkv_buf);
 
             let o_prep_mode = if attn.o_sub_norm().is_some() { 0 } else { 1 };
             let o_prep_bg = make_norm_quant_bg(
@@ -1189,6 +1251,7 @@ impl GpuModelRunner {
                 &act_scale_buf,
                 q_dim,
                 o_prep_mode,
+                q_dim,
             );
             let o_bg = make_matmul_bg(o_proj, &hidden_buf, 1, attn_res_scale);
 
@@ -1200,9 +1263,9 @@ impl GpuModelRunner {
                 &act_scale_buf,
                 embed_dim,
                 0,
+                embed_dim,
             );
-            let gate_bg = make_matmul_bg(gate_proj, &gate_buf, 0, 1.0);
-            let up_bg = make_matmul_bg(up_proj, &up_buf, 0, 1.0);
+            let gate_up_bg = make_fused_matmul_bg(&[gate_proj, up_proj], &gate_up_buf);
 
             let act_type = match ffn.activation() {
                 GateActivation::SiLU => 0u32,
@@ -1223,22 +1286,22 @@ impl GpuModelRunner {
                 label: Some("act_bg"),
                 layout: &bgl_gated_act,
                 entries: &[
-                    bg_entry(0, &gate_buf),
-                    bg_entry(1, &up_buf),
-                    bg_entry(2, &act_params_buf),
-                    bg_entry(3, &step_buf),
+                    bg_entry(0, &gate_up_buf),
+                    bg_entry(1, &act_params_buf),
+                    bg_entry(2, &step_buf),
                 ],
             });
 
             let down_prep_mode = if ffn.sub_norm().is_some() { 0 } else { 1 };
             let down_prep_bg = make_norm_quant_bg(
-                &gate_buf,
+                &gate_up_buf,
                 ffn.sub_norm(),
                 &dummy_norm_out,
                 &act_q_buf,
                 &act_scale_buf,
                 intermediate,
                 down_prep_mode,
+                2 * intermediate,
             );
             let down_bg = make_matmul_bg(down_proj, &hidden_buf, 1, ffn_res_scale);
 
@@ -1257,19 +1320,20 @@ impl GpuModelRunner {
                     n_kv_heads: n_kv_heads as u32,
                     head_dim: head_dim as u32,
                     rope_layout,
+                    qkv_stride: (q_dim + 2 * kv_dim) as u32,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
                 },
             );
 
             layers_static.push(GpuLayerStatic {
                 attn_norm_bg,
-                q_bg,
-                k_bg,
-                v_bg,
+                qkv_bg,
                 o_prep_bg,
                 o_bg,
                 ffn_norm_bg,
-                gate_bg,
-                up_bg,
+                gate_up_bg,
                 act_bg,
                 down_prep_bg,
                 down_bg,
@@ -1292,6 +1356,7 @@ impl GpuModelRunner {
                     &act_scale_buf,
                     embed_dim,
                     0,
+                    embed_dim,
                 );
                 let final_norm_quant_last_bg = make_norm_quant_bg(
                     &hidden_buf,
@@ -1301,9 +1366,13 @@ impl GpuModelRunner {
                     &act_scale_buf,
                     embed_dim,
                     4,
+                    embed_dim,
                 );
                 let w_buf =
                     upload_bytes(device, queue, "out_ternary_w", proj.weights().packed_data());
+                let row_scales = vec![proj.weight_scale(); vocab_size.div_ceil(4)];
+                let row_scales_buf =
+                    upload_f32(device, queue, "out_row_weight_scales", &row_scales);
                 let make_out_bg = |mode: u32| {
                     let p_buf = upload_uniform(
                         device,
@@ -1313,11 +1382,11 @@ impl GpuModelRunner {
                             rows: vocab_size as u32,
                             cols: embed_dim as u32,
                             accumulate_mode: mode,
-                            _pad0: 0,
-                            weight_scale: proj.weight_scale(),
                             residual_scale: 1.0,
+                            _pad0: 0.0,
                             _pad1: 0.0,
                             _pad2: 0.0,
+                            _pad3: 0.0,
                         },
                     );
                     device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1330,6 +1399,7 @@ impl GpuModelRunner {
                             bg_entry(3, &logits_buf),
                             bg_entry(4, &p_buf),
                             bg_entry(5, &step_buf),
+                            bg_entry(6, &row_scales_buf),
                         ],
                     })
                 };
@@ -1381,9 +1451,7 @@ impl GpuModelRunner {
             &bgl_rope_kv,
             &bgl_gqa_attn,
             &layers_static,
-            &q_buf,
-            &k_buf,
-            &v_buf,
+            &qkv_buf,
             &attn_out_buf,
             &step_buf,
             n_heads,
@@ -1411,9 +1479,7 @@ impl GpuModelRunner {
             bgl_rope_kv,
             bgl_gqa_attn,
             hidden_buf,
-            q_buf,
-            k_buf,
-            v_buf,
+            qkv_buf,
             attn_out_buf,
             logits_buf,
             staging_logits_buf,
@@ -1450,6 +1516,7 @@ impl GpuModelRunner {
             &wgpu::Buffer,
             usize,
             u32,
+            usize,
         ) -> wgpu::BindGroup,
     {
         let final_norm_all_bg = make_norm_quant_bg(
@@ -1460,6 +1527,7 @@ impl GpuModelRunner {
             dummy_scale_buf,
             embed_dim,
             2,
+            embed_dim,
         );
         let final_norm_last_bg = make_norm_quant_bg(
             hidden_buf,
@@ -1469,6 +1537,7 @@ impl GpuModelRunner {
             dummy_scale_buf,
             embed_dim,
             3,
+            embed_dim,
         );
 
         let packed_u32 = pack_f32_matrix_to_f16_u32(weights_f32, vocab_size, embed_dim);
@@ -1527,9 +1596,7 @@ impl GpuModelRunner {
         bgl_rope_kv: &wgpu::BindGroupLayout,
         bgl_gqa_attn: &wgpu::BindGroupLayout,
         layers_static: &[GpuLayerStatic],
-        q_buf: &wgpu::Buffer,
-        k_buf: &wgpu::Buffer,
-        v_buf: &wgpu::Buffer,
+        qkv_buf: &wgpu::Buffer,
         attn_out_buf: &wgpu::Buffer,
         step_buf: &wgpu::Buffer,
         n_heads: usize,
@@ -1558,14 +1625,12 @@ impl GpuModelRunner {
                 label: Some("rope_kv_bg"),
                 layout: bgl_rope_kv,
                 entries: &[
-                    bg_entry(0, q_buf),
-                    bg_entry(1, k_buf),
-                    bg_entry(2, v_buf),
-                    bg_entry(3, &ls.inv_freq_buf),
-                    bg_entry(4, &k_cache_buf),
-                    bg_entry(5, &v_cache_buf),
-                    bg_entry(6, &ls.rope_params_buf),
-                    bg_entry(7, step_buf),
+                    bg_entry(0, qkv_buf),
+                    bg_entry(1, &ls.inv_freq_buf),
+                    bg_entry(2, &k_cache_buf),
+                    bg_entry(3, &v_cache_buf),
+                    bg_entry(4, &ls.rope_params_buf),
+                    bg_entry(5, step_buf),
                 ],
             });
 
@@ -1589,7 +1654,7 @@ impl GpuModelRunner {
                 label: Some("gqa_attn_bg"),
                 layout: bgl_gqa_attn,
                 entries: &[
-                    bg_entry(0, q_buf),
+                    bg_entry(0, qkv_buf),
                     bg_entry(1, &k_cache_buf),
                     bg_entry(2, &v_cache_buf),
                     bg_entry(3, &scores_buf),
@@ -1633,9 +1698,7 @@ impl GpuModelRunner {
             &self.bgl_rope_kv,
             &self.bgl_gqa_attn,
             &self.layers_static,
-            &self.q_buf,
-            &self.k_buf,
-            &self.v_buf,
+            &self.qkv_buf,
             &self.attn_out_buf,
             &self.step_buf,
             self.n_heads,
@@ -1808,10 +1871,9 @@ impl GpuModelRunner {
 
         let b_u32 = batch_size as u32;
         let batch_tiles_4 = batch_size.div_ceil(4) as u32;
-        let q_wg = self.q_dim.div_ceil(8) as u32;
-        let kv_wg = self.kv_dim.div_ceil(8) as u32;
+        let qkv_wg = (self.q_dim + 2 * self.kv_dim).div_ceil(8) as u32;
         let embed_wg = self.embed_dim.div_ceil(8) as u32;
-        let inter_wg = self.intermediate.div_ceil(8) as u32;
+        let gate_up_wg = (2 * self.intermediate).div_ceil(8) as u32;
         let rope_pairs = batch_size * self.n_heads * (self.head_dim / 2);
         let rope_wg = rope_pairs.div_ceil(64) as u32;
         let act_wg = (batch_size * self.intermediate).div_ceil(256) as u32;
@@ -1832,14 +1894,10 @@ impl GpuModelRunner {
                 pass.set_bind_group(0, &ls.attn_norm_bg, &[]);
                 pass.dispatch_workgroups(b_u32, 1, 1);
 
-                // 2. Q, K, V ternary projections
+                // 2. Fused Q+K+V ternary projections, sharing activation reads
                 pass.set_pipeline(&self.pipe_matmul);
-                pass.set_bind_group(0, &ls.q_bg, &[]);
-                pass.dispatch_workgroups(q_wg, batch_tiles_4, 1);
-                pass.set_bind_group(0, &ls.k_bg, &[]);
-                pass.dispatch_workgroups(kv_wg, batch_tiles_4, 1);
-                pass.set_bind_group(0, &ls.v_bg, &[]);
-                pass.dispatch_workgroups(kv_wg, batch_tiles_4, 1);
+                pass.set_bind_group(0, &ls.qkv_bg, &[]);
+                pass.dispatch_workgroups(qkv_wg, batch_tiles_4, 1);
 
                 // 3. RoPE on Q & K + append K/V directly to VRAM KV cache
                 pass.set_pipeline(&self.pipe_rope_kv);
@@ -1865,12 +1923,10 @@ impl GpuModelRunner {
                 pass.set_bind_group(0, &ls.ffn_norm_bg, &[]);
                 pass.dispatch_workgroups(b_u32, 1, 1);
 
-                // 7. Gate & Up ternary projections + Gated activation (ReLU² / SiLU)
+                // 7. Fused Gate+Up projections + gated activation (ReLU² / SiLU)
                 pass.set_pipeline(&self.pipe_matmul);
-                pass.set_bind_group(0, &ls.gate_bg, &[]);
-                pass.dispatch_workgroups(inter_wg, batch_tiles_4, 1);
-                pass.set_bind_group(0, &ls.up_bg, &[]);
-                pass.dispatch_workgroups(inter_wg, batch_tiles_4, 1);
+                pass.set_bind_group(0, &ls.gate_up_bg, &[]);
+                pass.dispatch_workgroups(gate_up_wg, batch_tiles_4, 1);
 
                 pass.set_pipeline(&self.pipe_gated_act);
                 pass.set_bind_group(0, &ls.act_bg, &[]);

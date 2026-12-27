@@ -78,7 +78,8 @@ Pure-Rust 1.58-bit inference engine. Ternary weights {-1, 0, +1}, zero multiplic
 - [x] Multi-core AVX2 ternary kernel
 - [x] VRAM-resident WGSL full-model GPU inference
 - [x] Wire GGUF loader → TransformerModel construction (load_model helper)
-- [ ] GPU projection fusion and prefill optimization to surpass AVX2
+- [x] GPU projection fusion and initial prefill optimization (synthetic benchmark)
+- [ ] Real-GGUF numerical/quality validation and broader backend benchmarking
 - [ ] AVX-512 and ARM NEON kernels via std::arch
 - [ ] Engine trait matching SharedEngine interface
 

@@ -1019,8 +1019,8 @@ mod tests {
         };
 
         let vocab_size = 128;
-        let embed_dim = 128;
-        let n_heads = 1;
+        let embed_dim = 256;
+        let n_heads = 2;
         let n_kv_heads = 1;
         let head_dim = embed_dim / n_heads;
         let kv_dim = n_kv_heads * head_dim;
@@ -1036,7 +1036,7 @@ mod tests {
             let values: Vec<i8> = (0..rows * cols)
                 .map(|i| ((i * 17 + salt * 13) % 3) as i8 - 1)
                 .collect();
-            make_bitlinear(&values, rows, cols, 0.02)
+            make_bitlinear(&values, rows, cols, 0.01 + salt as f32 * 0.003)
         };
         let build_blocks = || {
             let mut blocks = Vec::new();
@@ -1084,7 +1084,7 @@ mod tests {
             OutputProjection::TiedEmbedding,
         );
         gpu_model.set_backend(Arc::new(gpu));
-        let mut gpu_runner = crate::compute::gpu_model::GpuModelRunner::try_new(
+        let gpu_runner = crate::compute::gpu_model::GpuModelRunner::try_new(
             gpu_model.embedding.data(),
             &gpu_model.blocks,
             &gpu_model.final_norm,
