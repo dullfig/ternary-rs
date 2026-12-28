@@ -32,7 +32,9 @@ Last verified: 2026-12-28, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
   streaming `text/event-stream` SSE with trailing `finish_reason`, `usage`, and
   `data: [DONE]`, OpenAI `response_format` `json_object` and `json_schema`
   constrained decoding and schema-constrained OpenAI `tools` / `tool_choice`
-  function calling via shared `cortex-grammar`, multi-turn `messages`,
+  function calling via shared `cortex-grammar` with Falcon-3 native
+  `<tools>[...]</tools>` + `<tool_call>[...]</tool_call>` prompt/history
+  formatting and immediate pre-prefill SSE header flush, multi-turn `messages`,
   `assistant.tool_calls`, `role: "tool"`, and content-part arrays, incremental
   UTF-8 token byte streaming, stop-sequence holdback, and automatic multi-turn
   KV-cache prefix reuse), `POST /v1/completions`, `POST /v1/tokenize` (`{"text",
@@ -72,8 +74,8 @@ Last verified: 2026-12-28, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
 
 ## Verification
 
-- `cargo test --release -- --test-threads=1`: **306 passed**.
-- `cargo test --no-default-features --release --lib`: **294 passed**.
+- `cargo test --release -- --test-threads=1`: **307 passed**.
+- `cargo test --no-default-features --release --lib`: **295 passed**.
 - `cargo clippy --lib --bins -- -D warnings`: clean, with and without GPU.
 - `RUSTDOCFLAGS="-D warnings -D missing_docs" cargo doc --no-deps --lib`: clean.
 - End-to-end `load_model()` integration tests build both a BitNet-b1.58 GGUF v3
