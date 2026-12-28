@@ -468,24 +468,137 @@ impl Tokenizer {
 
     /// Format a single user turn according to `template`.
     pub fn format_chat_user_turn(&self, template: ChatTemplate, user_msg: &str) -> String {
+        self.format_chat_messages(template, &[("user", user_msg)])
+    }
+
+    /// Format a multi-turn conversation (`(role, content)` pairs) according to `template`,
+    /// appending the assistant generation prompt at the end.
+    pub fn format_chat_messages(
+        &self,
+        template: ChatTemplate,
+        messages: &[(&str, &str)],
+    ) -> String {
         match template {
-            ChatTemplate::Raw => user_msg.to_string(),
-            ChatTemplate::BitNetRoleEot => {
-                format!("User: {}<|eot_id|>Assistant: ", user_msg.trim())
+            ChatTemplate::Raw => {
+                if messages.len() == 1 && messages[0].0.eq_ignore_ascii_case("user") {
+                    return messages[0].1.to_string();
+                }
+                let mut out = String::new();
+                for &(role, content) in messages {
+                    let label = match role.to_ascii_lowercase().as_str() {
+                        "system" | "developer" => "System",
+                        "assistant" => "Assistant",
+                        "tool" => "Tool",
+                        _ => "User",
+                    };
+                    out.push_str(label);
+                    out.push_str(": ");
+                    out.push_str(content.trim());
+                    out.push('\n');
+                }
+                out.push_str("Assistant: ");
+                out
             }
-            ChatTemplate::Llama3Header => format!(
-                "<|start_header_id|>user<|end_header_id|>\n\n{}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
-                user_msg.trim()
-            ),
+            ChatTemplate::BitNetRoleEot => {
+                let mut out = String::new();
+                for &(role, content) in messages {
+                    let label = match role.to_ascii_lowercase().as_str() {
+                        "system" | "developer" => "System",
+                        "assistant" => "Assistant",
+                        "tool" => "Tool",
+                        _ => "User",
+                    };
+                    out.push_str(label);
+                    out.push_str(": ");
+                    out.push_str(content.trim());
+                    out.push_str("<|eot_id|>");
+                }
+                out.push_str("Assistant: ");
+                out
+            }
+            ChatTemplate::Llama3Header => {
+                let mut out = String::new();
+                for &(role, content) in messages {
+                    let norm_role = match role.to_ascii_lowercase().as_str() {
+                        "system" | "developer" => "system",
+                        "assistant" => "assistant",
+                        "tool" => "ipython",
+                        _ => "user",
+                    };
+                    out.push_str("<|start_header_id|>");
+                    out.push_str(norm_role);
+                    out.push_str("<|end_header_id|>\n\n");
+                    out.push_str(content.trim());
+                    out.push_str("<|eot_id|>");
+                }
+                out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+                out
+            }
             ChatTemplate::Falcon3Role => {
-                format!("<|user|>\n{}\n<|assistant|>\n", user_msg.trim())
+                let mut out = String::new();
+                for &(role, content) in messages {
+                    match role.to_ascii_lowercase().as_str() {
+                        "system" | "developer" => {
+                            out.push_str("<|system|>\n");
+                            out.push_str(content.trim());
+                            out.push('\n');
+                        }
+                        "assistant" => {
+                            out.push_str("<|assistant|>\n");
+                            out.push_str(content.trim());
+                            out.push_str("<|endoftext|>\n");
+                        }
+                        _ => {
+                            out.push_str("<|user|>\n");
+                            out.push_str(content.trim());
+                            out.push('\n');
+                        }
+                    }
+                }
+                out.push_str("<|assistant|>\n");
+                out
             }
             ChatTemplate::ChatMl => {
-                format!(
-                    "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
-                    user_msg.trim()
-                )
+                let mut out = String::new();
+                for &(role, content) in messages {
+                    let norm_role = match role.to_ascii_lowercase().as_str() {
+                        "system" | "developer" => "system",
+                        "assistant" => "assistant",
+                        "tool" => "tool",
+                        _ => "user",
+                    };
+                    out.push_str("<|im_start|>");
+                    out.push_str(norm_role);
+                    out.push('\n');
+                    out.push_str(content.trim());
+                    out.push_str("<|im_end|>\n");
+                }
+                out.push_str("<|im_start|>assistant\n");
+                out
             }
+        }
+    }
+
+    /// Role-boundary stop strings associated with `template`.
+    pub fn default_stop_markers(template: ChatTemplate) -> &'static [&'static str] {
+        match template {
+            ChatTemplate::Raw => &[],
+            ChatTemplate::BitNetRoleEot => &[
+                "User: ",
+                "\nUser:",
+                "<|eot_id|>",
+                "<|end_of_text|>",
+                "<|begin_of_text|>",
+            ],
+            _ => &[
+                "<|user|>",
+                "<|assistant|>",
+                "<|system|>",
+                "<|endoftext|>",
+                "<|eot_id|>",
+                "<|im_end|>",
+                "<|start_header_id|>",
+            ],
         }
     }
 
@@ -574,6 +687,36 @@ impl Tokenizer {
         match self.mode {
             BpeMode::SentencePiece => self.decode_sentencepiece(tokens),
             BpeMode::Gpt2 => self.decode_gpt2(tokens),
+        }
+    }
+
+    /// Decode a single generated token ID into its raw UTF-8 bytes for incremental streaming,
+    /// allowing multi-byte UTF-8 sequences split across consecutive byte-level BPE tokens to
+    /// reassemble without `U+FFFD` replacement characters.
+    pub fn decode_token_bytes(&self, id: u32, is_first_sentencepiece_tok: bool) -> Vec<u8> {
+        if (id as usize) >= self.vocab.len() || id == self.bos_token_id || self.is_eos_token(id) {
+            return Vec::new();
+        }
+        let token_type = self.token_types[id as usize];
+        if token_type == TokenType::Control {
+            return Vec::new();
+        }
+        let token_str = &self.vocab[id as usize];
+        match self.mode {
+            BpeMode::Gpt2 => token_str.chars().map(gpt2_char_to_byte).collect(),
+            BpeMode::SentencePiece => {
+                if token_type == TokenType::Byte {
+                    if let Some(b) = parse_byte_token(token_str) {
+                        return vec![b];
+                    }
+                    return Vec::new();
+                }
+                let mut replaced = token_str.replace('\u{2581}', " ");
+                if is_first_sentencepiece_tok && replaced.starts_with(' ') {
+                    replaced.remove(0);
+                }
+                replaced.into_bytes()
+            }
         }
     }
 

@@ -23,6 +23,7 @@ pub mod gguf;
 pub mod layers;
 pub mod loader;
 pub mod ops;
+pub mod server;
 pub mod tensor;
 pub mod tokenizer;
 

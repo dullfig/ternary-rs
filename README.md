@@ -23,8 +23,9 @@ The result: 16x weight compression (2 bits vs 32), dramatically reduced memory b
 - **Sampler** — temperature, top-k, top-p, repetition penalty
 - **Multi-core SIMD CPU kernels** — AVX-512 (`avx512f` + `avx512bw`), AVX2, and ARM64 NEON kernels over interleaved 128-weight blocks with fused projections and batched prefill
 - **VRAM-resident GPU inference** — WGSL transformer layers and KV cache, one submission per decode step
+- **OpenAI-compatible HTTP/SSE server (`bitnet-serve`)** — zero external network crates (`std::net`), `/v1/models`, `/v1/chat/completions` (JSON + SSE `stream: true`), `/v1/completions`, and `O(1)` multi-turn KV-cache prefix reuse
 - **KV cache and cached generation** — zero-allocation CPU decode workspace and source-`f16` embedding residency
-- **295 tests**, including direct GPU/CPU cached-forward, BitNet & Falcon-3 `load_model` GGUF equivalence, and AVX-512/NEON lane simulators
+- **299 tests**, including direct GPU/CPU cached-forward, BitNet & Falcon-3 `load_model` GGUF equivalence, OpenAI HTTP/SSE endpoints, and AVX-512/NEON lane simulators
 
 ## Quick start
 
@@ -40,10 +41,11 @@ git clone https://huggingface.co/microsoft/BitNet-b1.58-2B-4T-gguf
 
 Or download directly from: https://huggingface.co/microsoft/BitNet-b1.58-2B-4T-gguf
 
-### Chat with the model
+### Chat with the model (CLI or OpenAI-compatible HTTP server)
 
 ```bash
 cargo run --release --bin bitnet-chat -- path/to/ggml-model-i2_s.gguf
+cargo run --release --bin bitnet-serve -- path/to/ggml-model-i2_s.gguf --port 8080
 ```
 
 ### Inspect a GGUF file
@@ -140,7 +142,8 @@ let logits = loaded.model.forward(&tokens, 0);
 
 | Binary | Description |
 |--------|-------------|
-| `bitnet-chat` | Interactive chat with a BitNet model |
+| `bitnet-chat` | Interactive chat with a BitNet / Falcon-3 model |
+| `bitnet-serve` | OpenAI-compatible HTTP/1.1 & SSE server (`/v1/models`, `/v1/chat/completions`) |
 | `bitnet-bench` | Benchmark matmul kernels on real model weights |
 | `bitnet-diag` | Diagnostic tool — weight distributions, attention probes |
 | `gguf-info` | Inspect GGUF file metadata and tensor info |
