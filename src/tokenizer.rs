@@ -746,7 +746,11 @@ impl Tokenizer {
         }
         let token_str = &self.vocab[id as usize];
         match self.mode {
-            BpeMode::Gpt2 => token_str.chars().map(gpt2_char_to_byte).collect(),
+            BpeMode::Gpt2 => {
+                let mut bytes = Vec::with_capacity(token_str.len());
+                gpt2_append_token_bytes(token_str, token_type, &mut bytes);
+                bytes
+            }
             BpeMode::SentencePiece => {
                 if token_type == TokenType::Byte {
                     if let Some(b) = parse_byte_token(token_str) {
@@ -922,10 +926,7 @@ impl Tokenizer {
             }
 
             let token_str = &self.vocab[id as usize];
-            // Map GPT-2 Unicode characters back to bytes
-            for ch in token_str.chars() {
-                bytes.push(gpt2_char_to_byte(ch));
-            }
+            gpt2_append_token_bytes(token_str, token_type, &mut bytes);
         }
 
         String::from_utf8_lossy(&bytes).to_string()
@@ -1028,25 +1029,53 @@ fn gpt2_byte_to_char(b: u8) -> char {
     char::from_u32(ch).unwrap()
 }
 
-/// Reverse GPT-2 Unicode→byte mapping.
-fn gpt2_char_to_byte(ch: char) -> u8 {
+/// Try reversing GPT-2's 256-codepoint Unicode→byte table, returning `None` for literal
+/// unmapped characters (e.g. raw `'\n'`, `'\t'`, `' '`, or Unicode codepoints >= U+0144).
+fn gpt2_try_char_to_byte(ch: char) -> Option<u8> {
     let cp = ch as u32;
-    // Direct mappings: if the codepoint falls in a "direct" range, it IS the byte
     if matches!(cp, 33..=126 | 161..=172 | 174..=255) {
-        return cp as u8;
+        return Some(cp as u8);
     }
-    // Indirect: codepoints U+0100..U+013F map to the "gap" bytes
     if cp >= 256 {
         let offset = (cp - 256) as usize;
-        let gap_bytes: Vec<u8> = (0..=255u8)
-            .filter(|&b| !matches!(b as u32, 33..=126 | 161..=172 | 174..=255))
-            .collect();
-        if offset < gap_bytes.len() {
-            return gap_bytes[offset];
+        const GAP_BYTES: [u8; 68] = [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            24, 25, 26, 27, 28, 29, 30, 31, 32, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136,
+            137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153,
+            154, 155, 156, 157, 158, 159, 160, 173,
+        ];
+        if offset < GAP_BYTES.len() {
+            return Some(GAP_BYTES[offset]);
         }
     }
-    // Fallback: shouldn't happen with valid GPT-2 tokens
-    b'?'
+    None
+}
+
+/// Reverse GPT-2 Unicode→byte mapping.
+#[cfg(test)]
+fn gpt2_char_to_byte(ch: char) -> u8 {
+    gpt2_try_char_to_byte(ch).unwrap_or(b'?')
+}
+
+/// Append the decoded UTF-8 bytes of a GPT-2 vocabulary token.
+///
+/// `TokenType::UserDefined` tokens (such as Falcon-3's added literal `"\n"` token ID 12)
+/// store raw UTF-8 strings directly in GGUF `tokenizer.ggml.tokens` rather than GPT-2
+/// byte-mapped codepoints (`"Ċ"`). Standard BPE tokens decode through GPT-2's 256-entry
+/// byte table, falling back to literal UTF-8 encoding for any unmapped character.
+fn gpt2_append_token_bytes(token_str: &str, token_type: TokenType, out: &mut Vec<u8>) {
+    if token_type == TokenType::UserDefined {
+        out.extend_from_slice(token_str.as_bytes());
+        return;
+    }
+    let mut utf8_buf = [0u8; 4];
+    for ch in token_str.chars() {
+        if let Some(b) = gpt2_try_char_to_byte(ch) {
+            out.push(b);
+        } else {
+            out.extend_from_slice(ch.encode_utf8(&mut utf8_buf).as_bytes());
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1994,5 +2023,29 @@ mod tests {
         assert_eq!(ids.first().copied(), Some(user_id));
         assert!(ids.contains(&assistant_id));
         assert!(!ids.contains(&endoftext_id));
+    }
+
+    #[test]
+    fn falcon3_user_defined_literal_newline_decodes_and_streams_without_question_marks() {
+        let mut vocab: Vec<String> = (0..=255u8)
+            .map(|b| gpt2_byte_to_char(b).to_string())
+            .collect();
+        let mut types = vec![TokenType::Normal; vocab.len()];
+
+        let endoftext_id = vocab.len() as u32;
+        vocab.push("<|endoftext|>".to_string());
+        types.push(TokenType::Control);
+
+        // Falcon-3 stores literal `"\n"` as a `TokenType::UserDefined` added token (ID 12 in real GGUF).
+        let literal_nl_id = vocab.len() as u32;
+        vocab.push("\n".to_string());
+        types.push(TokenType::UserDefined);
+
+        let tok =
+            Tokenizer::from_parts_gpt2(vocab, types, endoftext_id, endoftext_id, &[]).unwrap();
+        let ids = tok.encode("Paris.\n\nThus", false);
+        assert!(ids.contains(&literal_nl_id));
+        assert_eq!(tok.decode(&ids), "Paris.\n\nThus");
+        assert_eq!(tok.decode_token_bytes(literal_nl_id, false), b"\n");
     }
 }
