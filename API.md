@@ -1,4 +1,4 @@
-# Ternary-rs API (v1.0.0)
+# Ternary-rs API (v1.1.0)
 
 ## Overview
 Pure-Rust 1.58-bit ternary LLM inference engine (`BitNet b1.58`, `Falcon-3 1.58-bit`) and OpenAI-compatible HTTP/1.1 & SSE server. The crate root (`src/lib.rs`) is the sole public API surface of `ternary-rs`. All SIMD (`AVX-512`, `AVX2`, `ARM64 NEON`), `wgpu`/WGSL compute shaders, packed tensor storage, and individual neural-network layers are private modules behind these exports.
@@ -403,6 +403,43 @@ let server: Arc<OpenAiServer> = OpenAiServer::new(model, tokenizer, config);
 **Example:**
 ```rust
 let server = OpenAiServer::new(loaded.model, loaded.tokenizer, config);
+```
+
+### `OpenAiServer.set_model_metadata`
+**Signature:** `pub fn set_model_metadata( &self, trained_context_length: u32, weights_file: Option<String>, weights_sha256: Option<String>, )`
+**Purpose:** Record GGUF file provenance (`trained_context_length`, `weights_file`, and `weights_sha256`) advertised on `GET /v1/models` for MultiSlice / `uni-graph` model tracking.
+**Parameters:** `trained_context_length` - model's trained context length from `ModelConfig::context_length`; `weights_file` - optional GGUF filename or path; `weights_sha256` - optional lowercase hex SHA-256 digest of the GGUF file.
+**Returns:** nothing
+**Errors:** none
+**Example:**
+```rust
+server.set_model_metadata(
+    loaded.config.context_length,
+    Some("falcon3-7b-instruct-1.58bit.gguf".into()),
+    Some(OpenAiServer::compute_file_sha256(Path::new("falcon3-7b-instruct-1.58bit.gguf"))?),
+);
+```
+
+### `OpenAiServer.compute_file_sha256`
+**Signature:** `pub fn compute_file_sha256(path: &Path) -> io::Result<String>`
+**Purpose:** Compute the lowercase hexadecimal SHA-256 digest of a GGUF weights file on disk.
+**Parameters:** `path` - filesystem path to hash.
+**Returns:** A 64-character lowercase hex SHA-256 string.
+**Errors:** `std::io::Error` if the file cannot be opened or read.
+**Example:**
+```rust
+let sha = OpenAiServer::compute_file_sha256(Path::new("model.gguf"))?;
+```
+
+### `OpenAiServer.probe_json`
+**Signature:** `pub fn probe_json(models_dir: Option<&Path>, model_files: &[PathBuf]) -> String`
+**Purpose:** Execute a fast (`<100ms`), header-only hardware and GGUF fit probe (`schema_version: 1`) returning a single JSON document suitable for `bitnet-serve --probe-json`.
+**Parameters:** `models_dir` - optional directory whose `.gguf` files should be scanned; `model_files` - optional slice of explicit `.gguf` file paths to scan.
+**Returns:** A serialized JSON string matching the unified MultiSlice / Cortex `schema_version: 1` contract.
+**Errors:** none
+**Example:**
+```rust
+let json = OpenAiServer::probe_json(Some(Path::new("models")), &[]);
 ```
 
 ### `OpenAiServer.model_id`
@@ -1326,9 +1363,9 @@ std::env::set_var(ROPE_LAYOUT_ENV, "halved");
 ```
 
 ## Changes since the last version
-v1.0.0 (first version)
+v1.1.0 (adds)
 
-- Added: `load_model`, `LoadedModel` (with `model`, `tokenizer`, `config`), `TransformerModel`, `ModelKvCache`, `Sampler`, `SamplerConfig`, `Tokenizer` (with its methods), `ChatTemplate` (with its variants), `OpenAiServer` (with its methods), `ServerConfig` (with its fields), `ServerHandle` (with its methods), `GgufFile` (with its methods), `ModelConfig` (with its fields), `MetadataValue` (with its variants and `as_*` methods), `TensorInfo` (with its fields), `GgmlType` (with its variants), `GgufError` (with its variants), `BACKEND_ENV`, `ROPE_LAYOUT_ENV`.
+- Added: `OpenAiServer.set_model_metadata`, `OpenAiServer.compute_file_sha256`, `OpenAiServer.probe_json`.
 - Changed: none.
 - Removed: none.
 
