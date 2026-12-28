@@ -13,6 +13,7 @@ mod layers;
 mod loader;
 #[allow(dead_code)]
 mod ops;
+mod probe;
 mod server;
 #[allow(dead_code)]
 mod tensor;

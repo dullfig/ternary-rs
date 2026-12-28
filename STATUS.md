@@ -22,12 +22,21 @@ Last verified: 2026-12-27, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
   selected rows to `f32` on lookup.
 - KV-cached autoregressive generation, including GPU-side sequence tracking and
   `O(1)` `ModelKvCache::truncate` prefix reuse across multi-turn sessions.
-- Zero-dependency OpenAI-compatible HTTP/1.1 & SSE server (`src/server.rs` and
-  `bitnet-serve` binary over `std::net`): `GET /v1/models`, `POST /v1/chat/completions`
-  (non-streaming JSON and streaming `text/event-stream` SSE with `data: [DONE]`,
-  multi-turn `messages` and content-part arrays, incremental UTF-8 token byte
-  streaming, stop-sequence holdback, and automatic multi-turn KV-cache prefix
-  reuse), `POST /v1/completions`, `GET /health`, and optional Bearer `--api-key`.
+- Zero-dependency OpenAI-compatible HTTP/1.1 & SSE server (`src/server.rs`,
+  `src/probe.rs`, and `bitnet-serve` binary over `std::net`):
+  `GET /v1/capabilities`, `GET /v1/models` (with `context_length`,
+  `trained_context_length`, `weights_file`, and pure-Rust FIPS 180-4
+  `weights_sha256`), `POST /v1/chat/completions` (non-streaming JSON and
+  streaming `text/event-stream` SSE with trailing `finish_reason`, `usage`, and
+  `data: [DONE]`, multi-turn `messages` and content-part arrays, incremental
+  UTF-8 token byte streaming, stop-sequence holdback, and automatic multi-turn
+  KV-cache prefix reuse), `POST /v1/completions`, `POST /v1/tokenize` (`{"text",
+  "add_bos"}` → `{"tokens", "count"}` with `400 input_too_long` enforcement),
+  `GET /health` (`status: "ready"`, `uptime_secs`), MultiSlice managed CLI flags
+  (`--model`, `--bind`, `--port`, `--max-seq-len`, `--api-key`,
+  `--api-key-file`), and `<100ms` header-only `--probe-json` (`schema_version: 1`)
+  hardware/GGUF fit scanning with mutual exclusion against dense float and
+  K-quant GGUFs.
 - BitNet b1.58 architecture: tied embeddings, halved RoPE, ReLU² gated FFN,
   and sub-normalization before O/down projections.
 - Interleaved-128 ternary weight storage, shared with the GGUF I2S layout.
@@ -58,9 +67,10 @@ Last verified: 2026-12-27, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
 
 ## Verification
 
-- `cargo test --release -- --test-threads=1`: **299 passed**.
-- `cargo test --no-default-features --release --lib`: **287 passed**.
+- `cargo test --release -- --test-threads=1`: **302 passed**.
+- `cargo test --no-default-features --release --lib`: **290 passed**.
 - `cargo clippy --lib --bins -- -D warnings`: clean, with and without GPU.
+- `RUSTDOCFLAGS="-D warnings -D missing_docs" cargo doc --no-deps --lib`: clean.
 - End-to-end `load_model()` integration tests build both a BitNet-b1.58 GGUF v3
   file (`I2_S` 32-byte scale tail, tied `F16` `token_embd.weight`, sub-norms,
   `<|eot_id|>` chat template) and a Falcon3-7B-style LLaMA GGUF v3 file

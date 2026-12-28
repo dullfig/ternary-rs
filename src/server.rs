@@ -13,6 +13,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -131,11 +132,20 @@ impl EngineSession {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ModelFileMetadata {
+    trained_context_length: u32,
+    weights_file: Option<String>,
+    weights_sha256: Option<String>,
+}
+
 /// Shared server state across accepted HTTP connections.
 pub struct OpenAiServer {
     session: Mutex<EngineSession>,
     config: ServerConfig,
     created_unix: u64,
+    started_at: Instant,
+    model_meta: Mutex<ModelFileMetadata>,
 }
 
 impl OpenAiServer {
@@ -147,12 +157,65 @@ impl OpenAiServer {
     /// * `config` - server model ID, context window, default `max_tokens`, and optional API key
     pub fn new(model: TransformerModel, tokenizer: Tokenizer, config: ServerConfig) -> Arc<Self> {
         let created_unix = unix_timestamp_secs();
+        let default_trained_ctx = config.max_seq_len as u32;
         let session = EngineSession::new(model, tokenizer, &config);
         Arc::new(Self {
             session: Mutex::new(session),
             config,
             created_unix,
+            started_at: Instant::now(),
+            model_meta: Mutex::new(ModelFileMetadata {
+                trained_context_length: default_trained_ctx,
+                weights_file: None,
+                weights_sha256: None,
+            }),
         })
+    }
+
+    /// Record GGUF file provenance (`trained_context_length`, `weights_file`, and `weights_sha256`)
+    /// advertised on `GET /v1/models` for MultiSlice / `uni-graph` model tracking.
+    ///
+    /// # Arguments
+    /// * `trained_context_length` - model's trained context length from `ModelConfig::context_length`
+    /// * `weights_file` - optional GGUF filename or path
+    /// * `weights_sha256` - optional lowercase hex SHA-256 digest of the GGUF file
+    pub fn set_model_metadata(
+        &self,
+        trained_context_length: u32,
+        weights_file: Option<String>,
+        weights_sha256: Option<String>,
+    ) {
+        let mut meta = self.model_meta.lock().unwrap();
+        meta.trained_context_length = trained_context_length;
+        meta.weights_file = weights_file;
+        meta.weights_sha256 = weights_sha256;
+    }
+
+    /// Compute the lowercase hexadecimal SHA-256 digest of a GGUF weights file on disk.
+    ///
+    /// # Arguments
+    /// * `path` - filesystem path to hash
+    ///
+    /// # Returns
+    /// 64-character lowercase hex SHA-256 string.
+    ///
+    /// # Errors
+    /// Returns `std::io::Error` if the file cannot be opened or read.
+    pub fn compute_file_sha256(path: &Path) -> io::Result<String> {
+        crate::probe::sha256_file(path)
+    }
+
+    /// Execute a fast (`<100ms`), header-only hardware and GGUF fit probe (`schema_version: 1`)
+    /// returning a single JSON document suitable for `bitnet-serve --probe-json`.
+    ///
+    /// # Arguments
+    /// * `models_dir` - optional directory whose `.gguf` files should be scanned
+    /// * `model_files` - optional slice of explicit `.gguf` file paths to scan
+    ///
+    /// # Returns
+    /// Serialized JSON string matching the unified MultiSlice / Cortex `schema_version: 1` contract.
+    pub fn probe_json(models_dir: Option<&Path>, model_files: &[PathBuf]) -> String {
+        crate::probe::probe_json(models_dir, model_files)
     }
 
     /// Return the canonical model identifier advertised by `GET /v1/models`.
@@ -292,6 +355,10 @@ impl OpenAiServer {
                     self.handle_health(&mut writer, close_after)?;
                     !close_after
                 }
+                ("GET", "/v1/capabilities" | "/capabilities") => {
+                    self.handle_capabilities(&mut writer, close_after)?;
+                    !close_after
+                }
                 ("GET", "/v1/models" | "/models") => {
                     self.handle_list_models(&mut writer, close_after)?;
                     !close_after
@@ -299,6 +366,10 @@ impl OpenAiServer {
                 ("GET", p) if p.starts_with("/v1/models/") || p.starts_with("/models/") => {
                     let id = p.rsplit('/').next().unwrap_or("");
                     self.handle_get_model(&mut writer, id, close_after)?;
+                    !close_after
+                }
+                ("POST", "/v1/tokenize" | "/tokenize") => {
+                    self.handle_tokenize(&mut writer, &req.body, close_after)?;
                     !close_after
                 }
                 ("POST", "/v1/chat/completions" | "/chat/completions") => {
@@ -328,11 +399,105 @@ impl OpenAiServer {
 
     fn handle_health(&self, writer: &mut TcpStream, close: bool) -> io::Result<()> {
         let backend = self.session.lock().unwrap().backend_name;
+        let uptime_secs = self.started_at.elapsed().as_secs();
         let body = format!(
-            "{{\"status\":\"ok\",\"model\":\"{}\",\"backend\":\"{}\",\"max_seq_len\":{}}}",
+            "{{\"status\":\"ready\",\"model\":\"{}\",\"uptime_secs\":{},\"backend\":\"{}\",\"max_seq_len\":{}}}",
             json_escape(&self.config.model_id),
+            uptime_secs,
             json_escape(backend),
             self.config.max_seq_len
+        );
+        write_json_response(writer, 200, "OK", &body, close)
+    }
+
+    fn handle_capabilities(&self, writer: &mut TcpStream, close: bool) -> io::Result<()> {
+        let body = crate::probe::capabilities_json();
+        write_json_response(writer, 200, "OK", &body, close)
+    }
+
+    fn handle_tokenize(
+        &self,
+        writer: &mut TcpStream,
+        body_bytes: &[u8],
+        close: bool,
+    ) -> io::Result<()> {
+        let json = match parse_json_bytes(body_bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                return write_json_error(
+                    writer,
+                    400,
+                    "Bad Request",
+                    &e,
+                    "invalid_request_error",
+                    close,
+                );
+            }
+        };
+
+        let session = self.session.lock().unwrap();
+        let text = if let Some(s) = json
+            .get("text")
+            .or_else(|| json.get("content"))
+            .or_else(|| json.get("prompt"))
+            .and_then(|v| v.as_str())
+        {
+            s.to_string()
+        } else if let Some(msgs) = json.get("messages").and_then(|v| v.as_array()) {
+            let mut parsed = Vec::with_capacity(msgs.len());
+            for m in msgs {
+                let role = m
+                    .get("role")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("user")
+                    .to_string();
+                let content = extract_message_content(m.get("content"));
+                parsed.push((role, content));
+            }
+            let refs: Vec<(&str, &str)> = parsed
+                .iter()
+                .map(|(r, c)| (r.as_str(), c.as_str()))
+                .collect();
+            session
+                .tokenizer
+                .format_chat_messages(session.chat_template, &refs)
+        } else {
+            return write_json_error(
+                writer,
+                400,
+                "Bad Request",
+                "Expected `text`, `content`, `prompt`, or `messages` field",
+                "invalid_request_error",
+                close,
+            );
+        };
+
+        let add_bos = json
+            .get("add_bos")
+            .or_else(|| json.get("add_special"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| session.tokenizer.should_add_bos());
+
+        let tokens = session.tokenizer.encode(&text, add_bos);
+        if tokens.len() > self.config.max_seq_len {
+            return write_json_error(
+                writer,
+                400,
+                "Bad Request",
+                &format!(
+                    "Tokenized input length ({} tokens) exceeds max_seq_len ({})",
+                    tokens.len(),
+                    self.config.max_seq_len
+                ),
+                "input_too_long",
+                close,
+            );
+        }
+        let tok_strs: Vec<String> = tokens.iter().map(|t| t.to_string()).collect();
+        let body = format!(
+            "{{\"tokens\":[{}],\"count\":{}}}",
+            tok_strs.join(","),
+            tokens.len()
         );
         write_json_response(writer, 200, "OK", &body, close)
     }
@@ -365,10 +530,23 @@ impl OpenAiServer {
     }
 
     fn model_object_json(&self, id: &str) -> String {
+        let meta = self.model_meta.lock().unwrap().clone();
+        let weights_file_json = match meta.weights_file {
+            Some(ref wf) => format!("\"{}\"", json_escape(wf)),
+            None => "null".to_string(),
+        };
+        let weights_sha_json = match meta.weights_sha256 {
+            Some(ref sha) => format!("\"{}\"", json_escape(sha)),
+            None => "null".to_string(),
+        };
         format!(
-            "{{\"id\":\"{}\",\"object\":\"model\",\"created\":{},\"owned_by\":\"ternary-rs\"}}",
+            "{{\"id\":\"{}\",\"object\":\"model\",\"created\":{},\"owned_by\":\"ternary-rs\",\"context_length\":{},\"trained_context_length\":{},\"weights_file\":{},\"weights_sha256\":{}}}",
             json_escape(id),
-            self.created_unix
+            self.created_unix,
+            self.config.max_seq_len,
+            meta.trained_context_length,
+            weights_file_json,
+            weights_sha_json
         )
     }
 
@@ -726,23 +904,21 @@ impl OpenAiServer {
             };
             let _ = writer.write_all(finish_chunk.as_bytes());
 
-            if params.include_usage {
-                let obj = match kind {
-                    EndpointKind::Chat => "chat.completion.chunk",
-                    EndpointKind::Completion => "text_completion",
-                };
-                let usage_chunk = format!(
-                    "data: {{\"id\":\"{}\",\"object\":\"{}\",\"created\":{},\"model\":\"{}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\n",
-                    json_escape(resp_id),
-                    obj,
-                    created,
-                    json_escape(&params.model),
-                    prompt_tok_count,
-                    completion_tokens,
-                    total_tok_count
-                );
-                let _ = writer.write_all(usage_chunk.as_bytes());
-            }
+            let obj = match kind {
+                EndpointKind::Chat => "chat.completion.chunk",
+                EndpointKind::Completion => "text_completion",
+            };
+            let usage_chunk = format!(
+                "data: {{\"id\":\"{}\",\"object\":\"{}\",\"created\":{},\"model\":\"{}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\n",
+                json_escape(resp_id),
+                obj,
+                created,
+                json_escape(&params.model),
+                prompt_tok_count,
+                completion_tokens,
+                total_tok_count
+            );
+            let _ = writer.write_all(usage_chunk.as_bytes());
 
             let _ = writer.write_all(b"data: [DONE]\n\n");
             let _ = writer.flush();
@@ -829,7 +1005,6 @@ enum EndpointKind {
 struct GenParams {
     model: String,
     stream: bool,
-    include_usage: bool,
     max_tokens: usize,
     sampler_config: SamplerConfig,
     seed: u64,
@@ -846,12 +1021,6 @@ fn parse_gen_params(json: &JsonValue, cfg: &ServerConfig) -> Result<GenParams, S
 
     let stream = json
         .get("stream")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    let include_usage = json
-        .get("stream_options")
-        .and_then(|so| so.get("include_usage"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
@@ -932,7 +1101,6 @@ fn parse_gen_params(json: &JsonValue, cfg: &ServerConfig) -> Result<GenParams, S
     Ok(GenParams {
         model,
         stream,
-        include_usage,
         max_tokens,
         sampler_config: SamplerConfig {
             temperature,
@@ -1830,11 +1998,142 @@ mod tests {
         );
         assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized"), "{unauth}");
 
+        let unauth_health = send_raw_http(
+            addr,
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            unauth_health.starts_with("HTTP/1.1 401 Unauthorized"),
+            "{unauth_health}"
+        );
+
         let ok = send_raw_http(
             addr,
             "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-token\r\nConnection: close\r\n\r\n",
         );
         assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
+
+        let ok_health = send_raw_http(
+            addr,
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-token\r\nConnection: close\r\n\r\n",
+        );
+        assert!(ok_health.starts_with("HTTP/1.1 200 OK"), "{ok_health}");
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn multislice_capabilities_health_models_metadata_tokenize_and_sse_usage_contract() {
+        let (srv, handle) = build_tiny_test_server(None);
+        srv.set_model_metadata(
+            32768,
+            Some("ggml-model-i2_s.gguf".to_string()),
+            Some("612ab67d4c5fb77d9f810eb521eb4a477dae46df1a85ca501018490e2dac35c6".to_string()),
+        );
+        let addr = handle.local_addr();
+
+        // 1. GET /v1/capabilities
+        let cap_resp = send_raw_http(
+            addr,
+            "GET /v1/capabilities HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(cap_resp.starts_with("HTTP/1.1 200 OK"), "{cap_resp}");
+        let cap_json =
+            parse_json_bytes(cap_resp.split("\r\n\r\n").nth(1).unwrap().as_bytes()).unwrap();
+        assert_eq!(cap_json.get("engine").unwrap().as_str(), Some("ternary-rs"));
+        assert_eq!(cap_json.get("version").unwrap().as_str(), Some("1.1.0"));
+        let feats = cap_json.get("features").unwrap();
+        assert_eq!(feats.get("streaming").unwrap().as_bool(), Some(true));
+        assert_eq!(feats.get("tokenize").unwrap().as_bool(), Some(true));
+        assert_eq!(feats.get("prefix_cache").unwrap().as_bool(), Some(true));
+        assert_eq!(feats.get("tools").unwrap().as_bool(), Some(false));
+
+        // 2. GET /health
+        let health_resp = send_raw_http(
+            addr,
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        let health_json =
+            parse_json_bytes(health_resp.split("\r\n\r\n").nth(1).unwrap().as_bytes()).unwrap();
+        assert_eq!(health_json.get("status").unwrap().as_str(), Some("ready"));
+        assert!(health_json.get("uptime_secs").unwrap().as_f64().is_some());
+
+        // 3. GET /v1/models provenance fields
+        let models_resp = send_raw_http(
+            addr,
+            "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        let models_json =
+            parse_json_bytes(models_resp.split("\r\n\r\n").nth(1).unwrap().as_bytes()).unwrap();
+        let m0 = &models_json.get("data").unwrap().as_array().unwrap()[0];
+        assert_eq!(m0.get("context_length").unwrap().as_f64(), Some(256.0));
+        assert_eq!(
+            m0.get("trained_context_length").unwrap().as_f64(),
+            Some(32768.0)
+        );
+        assert_eq!(
+            m0.get("weights_file").unwrap().as_str(),
+            Some("ggml-model-i2_s.gguf")
+        );
+        assert_eq!(
+            m0.get("weights_sha256").unwrap().as_str(),
+            Some("612ab67d4c5fb77d9f810eb521eb4a477dae46df1a85ca501018490e2dac35c6")
+        );
+
+        // 4. POST /v1/tokenize (Cortex 1:1 `{"text", "add_bos"}` + `input_too_long` overflow check)
+        let tok_no_bos = r#"{"text":"Hi","add_bos":false}"#;
+        let tok_no_bos_req = format!(
+            "POST /v1/tokenize HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            tok_no_bos.len(),
+            tok_no_bos
+        );
+        let tok_no_bos_resp = send_raw_http(addr, &tok_no_bos_req);
+        assert!(
+            tok_no_bos_resp.starts_with("HTTP/1.1 200 OK"),
+            "{tok_no_bos_resp}"
+        );
+        let tok_no_bos_json =
+            parse_json_bytes(tok_no_bos_resp.split("\r\n\r\n").nth(1).unwrap().as_bytes()).unwrap();
+        assert_eq!(tok_no_bos_json.get("count").unwrap().as_f64(), Some(2.0));
+
+        let tok_body = r#"{"text":"Hi","add_bos":true}"#;
+        let tok_req = format!(
+            "POST /v1/tokenize HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            tok_body.len(),
+            tok_body
+        );
+        let tok_resp = send_raw_http(addr, &tok_req);
+        assert!(tok_resp.starts_with("HTTP/1.1 200 OK"), "{tok_resp}");
+        let tok_json =
+            parse_json_bytes(tok_resp.split("\r\n\r\n").nth(1).unwrap().as_bytes()).unwrap();
+        assert_eq!(tok_json.get("count").unwrap().as_f64(), Some(3.0));
+        assert_eq!(tok_json.get("tokens").unwrap().as_array().unwrap().len(), 3);
+
+        let too_long_text = "Hi".repeat(260);
+        let too_long_body = format!("{{\"text\":\"{too_long_text}\",\"add_bos\":true}}");
+        let too_long_req = format!(
+            "POST /v1/tokenize HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            too_long_body.len(),
+            too_long_body
+        );
+        let too_long_resp = send_raw_http(addr, &too_long_req);
+        assert!(
+            too_long_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "{too_long_resp}"
+        );
+        assert!(too_long_resp.contains("\"type\":\"input_too_long\""));
+
+        // 5. SSE stream WITHOUT `stream_options` still terminates with `finish_reason`, `usage`, and `data: [DONE]`
+        let sse_body = r#"{"messages":[{"role":"user","content":"Hi"}],"temperature":0.0,"max_tokens":2,"stream":true}"#;
+        let sse_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        );
+        let sse_resp = send_raw_http(addr, &sse_req);
+        assert!(sse_resp.contains("\"finish_reason\":"));
+        assert!(sse_resp.contains("\"usage\":{\"prompt_tokens\":"));
+        assert!(sse_resp.ends_with("data: [DONE]\n\n"));
 
         handle.shutdown();
     }
