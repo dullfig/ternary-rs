@@ -151,6 +151,18 @@ impl KvCache {
         self.len = 0;
     }
 
+    /// Rewind the cache to `new_len` cached positions (`new_len <= self.len`),
+    /// preserving the prefix `[0..new_len)` for zero-copy multi-turn reuse.
+    pub fn truncate(&mut self, new_len: usize) {
+        assert!(
+            new_len <= self.len,
+            "cannot truncate KvCache from {} up to {}",
+            self.len,
+            new_len
+        );
+        self.len = new_len;
+    }
+
     /// Advance cached sequence length metadata when KV data lives in GPU VRAM.
     #[cfg(feature = "gpu")]
     pub(crate) fn advance_gpu_len(&mut self, n_new: usize) {
@@ -301,9 +313,16 @@ impl ModelKvCache {
         }
     }
 
+    /// Rewind all layer caches to `new_len` positions (`new_len <= self.seq_len()`),
+    /// enabling `O(1)` prefix KV-cache reuse across both CPU and GPU-resident runs.
+    pub fn truncate(&mut self, new_len: usize) {
+        for cache in &mut self.layers {
+            cache.truncate(new_len);
+        }
+    }
+
     /// Maximum sequence length configured for this cache.
-    #[cfg(feature = "gpu")]
-    pub(crate) fn max_seq_len(&self) -> usize {
+    pub fn max_seq_len(&self) -> usize {
         self.layers.first().map(|c| c.max_seq_len()).unwrap_or(0)
     }
 

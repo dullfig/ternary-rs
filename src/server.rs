@@ -1,0 +1,1825 @@
+//! Zero-dependency OpenAI-compatible HTTP/1.1 & SSE inference server (`std::net`).
+//!
+//! Exposes a loaded `TransformerModel` + `Tokenizer` as a drop-in OpenAI provider:
+//! - `GET  /health` (`/v1/health`) — liveness, canonical model ID, and active backend
+//! - `GET  /v1/models` (`/models`, `/v1/models/{id}`) — OpenAI model discovery
+//! - `POST /v1/chat/completions` (`/chat/completions`) — non-streaming JSON and SSE
+//!   (`stream: true`, `text/event-stream`, `chat.completion.chunk` + `data: [DONE]`)
+//! - `POST /v1/completions` (`/completions`) — non-streaming JSON and SSE raw completions
+//!
+//! Retains the `ModelKvCache` across requests and rewinds in `O(1)` via
+//! `ModelKvCache::truncate` to the longest common token prefix (`min(lcp, prompt_len - 1)`),
+//! skipping redundant prompt prefill across multi-turn agent conversations.
+
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::layers::kv_cache::ModelKvCache;
+use crate::layers::model::TransformerModel;
+use crate::layers::sampler::{Sampler, SamplerConfig};
+use crate::tokenizer::{ChatTemplate, Tokenizer};
+
+/// Maximum accepted HTTP request body size (16 MiB).
+const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum accepted HTTP header block lines.
+const MAX_HTTP_HEADERS: usize = 128;
+
+/// Monotonic counter for unique `chatcmpl-*` / `cmpl-*` response IDs.
+static REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Configuration for the OpenAI-compatible HTTP server.
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    /// Canonical model ID reported by `/v1/models` (e.g. `"falcon3-7b-instruct-1.58bit"`).
+    pub model_id: String,
+    /// Maximum context window (`ModelKvCache` capacity).
+    pub max_seq_len: usize,
+    /// Default `max_tokens` when omitted by the client.
+    pub default_max_tokens: usize,
+    /// Optional Bearer API key; when `None`, any (or no) `Authorization` header is accepted.
+    pub api_key: Option<String>,
+    /// Force raw prompt formatting instead of auto-detected `ChatTemplate`.
+    pub force_raw_template: bool,
+    /// Model name hint from GGUF `general.name` for `ChatTemplate` detection.
+    pub model_name_hint: Option<String>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            model_id: "ternary-rs".to_string(),
+            max_seq_len: 4096,
+            default_max_tokens: 512,
+            api_key: None,
+            force_raw_template: false,
+            model_name_hint: None,
+        }
+    }
+}
+
+struct EngineSession {
+    model: TransformerModel,
+    tokenizer: Tokenizer,
+    cache: ModelKvCache,
+    /// Exact token sequence currently stored in `cache[0..cache.seq_len()]`.
+    cached_tokens: Vec<u32>,
+    chat_template: ChatTemplate,
+    backend_name: &'static str,
+}
+
+impl EngineSession {
+    fn new(model: TransformerModel, tokenizer: Tokenizer, cfg: &ServerConfig) -> Self {
+        let chat_template = if cfg.force_raw_template {
+            ChatTemplate::Raw
+        } else {
+            tokenizer.detect_chat_template(
+                cfg.model_name_hint
+                    .as_deref()
+                    .or(Some(cfg.model_id.as_str())),
+            )
+        };
+        let backend_name = if model.is_gpu_resident() {
+            "wgpu"
+        } else {
+            "cpu-simd"
+        };
+        let cache = model.create_kv_cache(cfg.max_seq_len.max(16));
+        Self {
+            model,
+            tokenizer,
+            cache,
+            cached_tokens: Vec::with_capacity(cfg.max_seq_len),
+            chat_template,
+            backend_name,
+        }
+    }
+
+    /// Prefill `prompt_ids` using `O(1)` KV-cache prefix reuse and return `(last_logits, reused_prefix_len)`.
+    fn prefill_with_prefix_reuse(&mut self, prompt_ids: &[u32]) -> (Vec<f32>, usize) {
+        assert!(!prompt_ids.is_empty(), "prompt_ids must not be empty");
+
+        // Ensure cached_tokens matches actual KV cache length.
+        if self.cached_tokens.len() != self.cache.seq_len() {
+            self.cache.clear();
+            self.cached_tokens.clear();
+        }
+
+        let common = self
+            .cached_tokens
+            .iter()
+            .zip(prompt_ids.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+
+        // Always forward at least the final prompt token so we compute fresh `last_logits`.
+        let reuse_len = common.min(prompt_ids.len().saturating_sub(1));
+        if reuse_len < self.cache.seq_len() {
+            self.cache.truncate(reuse_len);
+            self.cached_tokens.truncate(reuse_len);
+        }
+
+        let suffix = &prompt_ids[reuse_len..];
+        let logits = self.model.forward_cached_last(suffix, &mut self.cache);
+        self.cached_tokens.extend_from_slice(suffix);
+        debug_assert_eq!(self.cached_tokens.len(), self.cache.seq_len());
+        (logits, reuse_len)
+    }
+}
+
+/// Shared server state across accepted HTTP connections.
+pub struct OpenAiServer {
+    session: Mutex<EngineSession>,
+    config: ServerConfig,
+    created_unix: u64,
+}
+
+impl OpenAiServer {
+    /// Wrap a loaded `TransformerModel` and `Tokenizer` into an OpenAI-compatible HTTP server.
+    pub fn new(model: TransformerModel, tokenizer: Tokenizer, config: ServerConfig) -> Arc<Self> {
+        let created_unix = unix_timestamp_secs();
+        let session = EngineSession::new(model, tokenizer, &config);
+        Arc::new(Self {
+            session: Mutex::new(session),
+            config,
+            created_unix,
+        })
+    }
+
+    /// Canonical model identifier served by `/v1/models`.
+    pub fn model_id(&self) -> &str {
+        &self.config.model_id
+    }
+
+    /// Detected or configured `ChatTemplate`.
+    pub fn chat_template(&self) -> ChatTemplate {
+        self.session.lock().unwrap().chat_template
+    }
+
+    /// Run a blocking accept loop on `listener` until an unrecoverable accept error occurs.
+    pub fn serve_blocking(self: &Arc<Self>, listener: TcpListener) -> io::Result<()> {
+        for incoming in listener.incoming() {
+            match incoming {
+                Ok(stream) => {
+                    let srv = Arc::clone(self);
+                    thread::spawn(move || {
+                        let _ = srv.handle_connection(stream);
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Spawn the server on a background thread bound to `listener`, returning a handle
+    /// with its local `SocketAddr` and clean shutdown method (ideal for tests and embedding).
+    pub fn spawn(self: &Arc<Self>, listener: TcpListener) -> io::Result<ServerHandle> {
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let srv = Arc::clone(self);
+
+        let join = thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _peer)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let conn_srv = Arc::clone(&srv);
+                        thread::spawn(move || {
+                            let _ = conn_srv.handle_connection(stream);
+                        });
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(ServerHandle {
+            addr,
+            stop,
+            join: Some(join),
+        })
+    }
+
+    fn handle_connection(&self, stream: TcpStream) -> io::Result<()> {
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut writer = stream;
+
+        loop {
+            let req = match read_http_request(&mut reader, &mut writer) {
+                Ok(Some(r)) => r,
+                Ok(None) => return Ok(()), // Clean EOF between keep-alive requests
+                Err(err_msg) => {
+                    let _ = write_json_error(
+                        &mut writer,
+                        400,
+                        "Bad Request",
+                        &err_msg,
+                        "invalid_request_error",
+                        true,
+                    );
+                    return Ok(());
+                }
+            };
+
+            let close_after = req.wants_close();
+
+            // CORS preflight
+            if req.method.eq_ignore_ascii_case("OPTIONS") {
+                write_empty_cors_response(&mut writer, close_after)?;
+                if close_after {
+                    return Ok(());
+                }
+                continue;
+            }
+
+            // Optional Bearer API key authentication
+            if let Some(ref expected_key) = self.config.api_key {
+                let authorized = req
+                    .header("authorization")
+                    .and_then(|v| {
+                        v.strip_prefix("Bearer ")
+                            .or_else(|| v.strip_prefix("bearer "))
+                    })
+                    .map(|k| k.trim() == expected_key)
+                    .unwrap_or(false);
+                if !authorized {
+                    write_json_error(
+                        &mut writer,
+                        401,
+                        "Unauthorized",
+                        "Invalid or missing Bearer API key.",
+                        "authentication_error",
+                        close_after,
+                    )?;
+                    if close_after {
+                        return Ok(());
+                    }
+                    continue;
+                }
+            }
+
+            let path = req.path_without_query();
+            let keep_open = match (req.method.as_str(), path) {
+                ("GET", "/health" | "/v1/health") => {
+                    self.handle_health(&mut writer, close_after)?;
+                    !close_after
+                }
+                ("GET", "/v1/models" | "/models") => {
+                    self.handle_list_models(&mut writer, close_after)?;
+                    !close_after
+                }
+                ("GET", p) if p.starts_with("/v1/models/") || p.starts_with("/models/") => {
+                    let id = p.rsplit('/').next().unwrap_or("");
+                    self.handle_get_model(&mut writer, id, close_after)?;
+                    !close_after
+                }
+                ("POST", "/v1/chat/completions" | "/chat/completions") => {
+                    self.handle_chat_completions(&mut writer, &req.body, close_after)?
+                }
+                ("POST", "/v1/completions" | "/completions") => {
+                    self.handle_completions(&mut writer, &req.body, close_after)?
+                }
+                _ => {
+                    write_json_error(
+                        &mut writer,
+                        404,
+                        "Not Found",
+                        &format!("Unknown endpoint: {} {}", req.method, path),
+                        "invalid_request_error",
+                        close_after,
+                    )?;
+                    !close_after
+                }
+            };
+
+            if !keep_open {
+                return Ok(());
+            }
+        }
+    }
+
+    fn handle_health(&self, writer: &mut TcpStream, close: bool) -> io::Result<()> {
+        let backend = self.session.lock().unwrap().backend_name;
+        let body = format!(
+            "{{\"status\":\"ok\",\"model\":\"{}\",\"backend\":\"{}\",\"max_seq_len\":{}}}",
+            json_escape(&self.config.model_id),
+            json_escape(backend),
+            self.config.max_seq_len
+        );
+        write_json_response(writer, 200, "OK", &body, close)
+    }
+
+    fn handle_list_models(&self, writer: &mut TcpStream, close: bool) -> io::Result<()> {
+        let body = format!(
+            "{{\"object\":\"list\",\"data\":[{}]}}",
+            self.model_object_json(&self.config.model_id)
+        );
+        write_json_response(writer, 200, "OK", &body, close)
+    }
+
+    fn handle_get_model(&self, writer: &mut TcpStream, id: &str, close: bool) -> io::Result<()> {
+        if id == self.config.model_id || id == "default" {
+            let body = self.model_object_json(id);
+            write_json_response(writer, 200, "OK", &body, close)
+        } else {
+            write_json_error(
+                writer,
+                404,
+                "Not Found",
+                &format!(
+                    "Model '{}' not found (loaded: '{}')",
+                    id, self.config.model_id
+                ),
+                "invalid_request_error",
+                close,
+            )
+        }
+    }
+
+    fn model_object_json(&self, id: &str) -> String {
+        format!(
+            "{{\"id\":\"{}\",\"object\":\"model\",\"created\":{},\"owned_by\":\"ternary-rs\"}}",
+            json_escape(id),
+            self.created_unix
+        )
+    }
+
+    fn handle_chat_completions(
+        &self,
+        writer: &mut TcpStream,
+        body_bytes: &[u8],
+        close: bool,
+    ) -> io::Result<bool> {
+        let json = match parse_json_bytes(body_bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                write_json_error(
+                    writer,
+                    400,
+                    "Bad Request",
+                    &e,
+                    "invalid_request_error",
+                    close,
+                )?;
+                return Ok(!close);
+            }
+        };
+
+        let messages_val = match json.get("messages").and_then(|v| v.as_array()) {
+            Some(arr) if !arr.is_empty() => arr,
+            _ => {
+                write_json_error(
+                    writer,
+                    400,
+                    "Bad Request",
+                    "`messages` must be a non-empty array",
+                    "invalid_request_error",
+                    close,
+                )?;
+                return Ok(!close);
+            }
+        };
+
+        let mut parsed_msgs: Vec<(String, String)> = Vec::with_capacity(messages_val.len());
+        for m in messages_val {
+            let role = m
+                .get("role")
+                .and_then(|v| v.as_str())
+                .unwrap_or("user")
+                .to_string();
+            let content = extract_message_content(m.get("content"));
+            parsed_msgs.push((role, content));
+        }
+
+        let params = match parse_gen_params(&json, &self.config) {
+            Ok(p) => p,
+            Err(e) => {
+                write_json_error(
+                    writer,
+                    400,
+                    "Bad Request",
+                    &e,
+                    "invalid_request_error",
+                    close,
+                )?;
+                return Ok(!close);
+            }
+        };
+
+        let mut session = self.session.lock().unwrap();
+        let msg_refs: Vec<(&str, &str)> = parsed_msgs
+            .iter()
+            .map(|(r, c)| (r.as_str(), c.as_str()))
+            .collect();
+        let formatted_prompt = session
+            .tokenizer
+            .format_chat_messages(session.chat_template, &msg_refs);
+        let add_bos = session.tokenizer.should_add_bos();
+        let mut prompt_ids = session.tokenizer.encode(&formatted_prompt, add_bos);
+        if prompt_ids.is_empty() {
+            prompt_ids.push(session.tokenizer.bos_token_id());
+        }
+
+        let mut stops = params.stop_sequences.clone();
+        for &default_stop in Tokenizer::default_stop_markers(session.chat_template) {
+            if !stops.iter().any(|s| s == default_stop) {
+                stops.push(default_stop.to_string());
+            }
+        }
+
+        let resp_id = format!("chatcmpl-{}", REQUEST_SEQ.fetch_add(1, Ordering::Relaxed));
+        let created = unix_timestamp_secs();
+
+        self.execute_generation(
+            &mut session,
+            writer,
+            &prompt_ids,
+            &params,
+            &stops,
+            &resp_id,
+            created,
+            EndpointKind::Chat,
+            close,
+        )
+    }
+
+    fn handle_completions(
+        &self,
+        writer: &mut TcpStream,
+        body_bytes: &[u8],
+        close: bool,
+    ) -> io::Result<bool> {
+        let json = match parse_json_bytes(body_bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                write_json_error(
+                    writer,
+                    400,
+                    "Bad Request",
+                    &e,
+                    "invalid_request_error",
+                    close,
+                )?;
+                return Ok(!close);
+            }
+        };
+
+        let prompt_str = match json.get("prompt").and_then(|v| v.as_str()) {
+            Some(s) => s,
+            None => {
+                write_json_error(
+                    writer,
+                    400,
+                    "Bad Request",
+                    "`prompt` must be a string",
+                    "invalid_request_error",
+                    close,
+                )?;
+                return Ok(!close);
+            }
+        };
+
+        let params = match parse_gen_params(&json, &self.config) {
+            Ok(p) => p,
+            Err(e) => {
+                write_json_error(
+                    writer,
+                    400,
+                    "Bad Request",
+                    &e,
+                    "invalid_request_error",
+                    close,
+                )?;
+                return Ok(!close);
+            }
+        };
+
+        let mut session = self.session.lock().unwrap();
+        let add_bos = session.tokenizer.should_add_bos();
+        let mut prompt_ids = session.tokenizer.encode(prompt_str, add_bos);
+        if prompt_ids.is_empty() {
+            prompt_ids.push(session.tokenizer.bos_token_id());
+        }
+
+        let resp_id = format!("cmpl-{}", REQUEST_SEQ.fetch_add(1, Ordering::Relaxed));
+        let created = unix_timestamp_secs();
+
+        self.execute_generation(
+            &mut session,
+            writer,
+            &prompt_ids,
+            &params,
+            &params.stop_sequences,
+            &resp_id,
+            created,
+            EndpointKind::Completion,
+            close,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_generation(
+        &self,
+        session: &mut EngineSession,
+        writer: &mut TcpStream,
+        prompt_ids: &[u32],
+        params: &GenParams,
+        stops: &[String],
+        resp_id: &str,
+        created: u64,
+        kind: EndpointKind,
+        close: bool,
+    ) -> io::Result<bool> {
+        let max_ctx = session.cache.max_seq_len();
+        if prompt_ids.len() >= max_ctx {
+            write_json_error(
+                writer,
+                400,
+                "Bad Request",
+                &format!(
+                    "Prompt length ({} tokens) exceeds server context limit ({})",
+                    prompt_ids.len(),
+                    max_ctx
+                ),
+                "context_length_exceeded",
+                close,
+            )?;
+            return Ok(!close);
+        }
+
+        let remaining_ctx = max_ctx - prompt_ids.len();
+        let max_gen = params.max_tokens.min(remaining_ctx);
+
+        let prefill_start = Instant::now();
+        let (last_logits, cached_prefix_tokens) = session.prefill_with_prefix_reuse(prompt_ids);
+        let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+
+        let mut sampler = Sampler::new(params.sampler_config.clone(), params.seed);
+        let mut next_token = if max_gen > 0 {
+            Some(sampler.sample(&last_logits))
+        } else {
+            None
+        };
+
+        if params.stream {
+            write_sse_headers(writer)?;
+            if kind == EndpointKind::Chat {
+                let role_chunk = format!(
+                    "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"\"}},\"finish_reason\":null}}]}}\n\n",
+                    json_escape(resp_id),
+                    created,
+                    json_escape(&params.model)
+                );
+                if writer.write_all(role_chunk.as_bytes()).is_err() || writer.flush().is_err() {
+                    return Ok(false);
+                }
+            }
+        }
+
+        let decode_start = Instant::now();
+        let mut utf8_stream = Utf8StreamBuffer::default();
+        let mut full_text = String::new();
+        let mut emitted_len = 0usize;
+        let mut completion_tokens = 0usize;
+        let mut finish_reason = "length";
+
+        if max_gen == 0 {
+            finish_reason = "length";
+        }
+
+        while let Some(tok) = next_token {
+            if session.tokenizer.is_eos_token(tok) {
+                // Append EOS token to KV cache if room remains so the next turn can reuse it cleanly.
+                if session.cache.seq_len() < max_ctx {
+                    let _ = session
+                        .model
+                        .forward_cached_last(&[tok], &mut session.cache);
+                    session.cached_tokens.push(tok);
+                }
+                finish_reason = "stop";
+                break;
+            }
+
+            let raw_bytes = session
+                .tokenizer
+                .decode_token_bytes(tok, completion_tokens == 0);
+            let decoded_piece = utf8_stream.push_bytes(&raw_bytes);
+            full_text.push_str(&decoded_piece);
+            completion_tokens += 1;
+
+            // Check if any stop string now appears in `full_text`.
+            if let Some(stop_pos) = find_earliest_stop(&full_text, stops) {
+                full_text.truncate(stop_pos);
+                if params.stream && stop_pos > emitted_len {
+                    let tail = &full_text[emitted_len..stop_pos];
+                    if !send_sse_delta(writer, resp_id, created, &params.model, tail, kind) {
+                        return Ok(false);
+                    }
+                    emitted_len = stop_pos;
+                }
+                finish_reason = "stop";
+                break;
+            }
+
+            // In streaming mode, flush all confirmed text except any trailing suffix that is
+            // currently a prefix of a stop string (so partial stop markers never leak).
+            if params.stream {
+                let holdback = stop_prefix_holdback(&full_text, stops);
+                let safe_end = full_text.len().saturating_sub(holdback);
+                if safe_end > emitted_len {
+                    let delta = &full_text[emitted_len..safe_end];
+                    if !send_sse_delta(writer, resp_id, created, &params.model, delta, kind) {
+                        return Ok(false);
+                    }
+                    emitted_len = safe_end;
+                }
+            }
+
+            if completion_tokens >= max_gen || session.cache.seq_len() >= max_ctx {
+                finish_reason = "length";
+                // Advance KV cache with the final emitted token so prefix cache stays consistent.
+                if session.cache.seq_len() < max_ctx {
+                    let _ = session
+                        .model
+                        .forward_cached_last(&[tok], &mut session.cache);
+                    session.cached_tokens.push(tok);
+                }
+                break;
+            }
+
+            let logits = session
+                .model
+                .forward_cached_last(&[tok], &mut session.cache);
+            session.cached_tokens.push(tok);
+            next_token = Some(sampler.sample(&logits));
+        }
+
+        let trailing = utf8_stream.finish_lossy();
+        if !trailing.is_empty() {
+            full_text.push_str(&trailing);
+            if let Some(stop_pos) = find_earliest_stop(&full_text, stops) {
+                full_text.truncate(stop_pos);
+                finish_reason = "stop";
+            }
+        }
+
+        let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
+        let tok_per_sec = if decode_ms > 0.0 {
+            completion_tokens as f64 / (decode_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let prompt_tok_count = prompt_ids.len();
+        let total_tok_count = prompt_tok_count + completion_tokens;
+
+        if params.stream {
+            if full_text.len() > emitted_len {
+                let rem = &full_text[emitted_len..];
+                if !send_sse_delta(writer, resp_id, created, &params.model, rem, kind) {
+                    return Ok(false);
+                }
+            }
+
+            let finish_chunk = match kind {
+                EndpointKind::Chat => format!(
+                    "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{}\"}}]}}\n\n",
+                    json_escape(resp_id),
+                    created,
+                    json_escape(&params.model),
+                    finish_reason
+                ),
+                EndpointKind::Completion => format!(
+                    "data: {{\"id\":\"{}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":\"{}\"}}]}}\n\n",
+                    json_escape(resp_id),
+                    created,
+                    json_escape(&params.model),
+                    finish_reason
+                ),
+            };
+            let _ = writer.write_all(finish_chunk.as_bytes());
+
+            if params.include_usage {
+                let obj = match kind {
+                    EndpointKind::Chat => "chat.completion.chunk",
+                    EndpointKind::Completion => "text_completion",
+                };
+                let usage_chunk = format!(
+                    "data: {{\"id\":\"{}\",\"object\":\"{}\",\"created\":{},\"model\":\"{}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\n",
+                    json_escape(resp_id),
+                    obj,
+                    created,
+                    json_escape(&params.model),
+                    prompt_tok_count,
+                    completion_tokens,
+                    total_tok_count
+                );
+                let _ = writer.write_all(usage_chunk.as_bytes());
+            }
+
+            let _ = writer.write_all(b"data: [DONE]\n\n");
+            let _ = writer.flush();
+            // Close connection cleanly after unchunked SSE stream so EOF signals stream completion
+            // even for clients that read until socket close.
+            Ok(false)
+        } else {
+            let body = match kind {
+                EndpointKind::Chat => format!(
+                    "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"timings\":{{\"cached_prefix_tokens\":{},\"prefill_ms\":{:.2},\"decode_ms\":{:.2},\"tokens_per_second\":{:.2}}}}}",
+                    json_escape(resp_id),
+                    created,
+                    json_escape(&params.model),
+                    json_escape(&full_text),
+                    finish_reason,
+                    prompt_tok_count,
+                    completion_tokens,
+                    total_tok_count,
+                    cached_prefix_tokens,
+                    prefill_ms,
+                    decode_ms,
+                    tok_per_sec
+                ),
+                EndpointKind::Completion => format!(
+                    "{{\"id\":\"{}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"text\":\"{}\",\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"timings\":{{\"cached_prefix_tokens\":{},\"prefill_ms\":{:.2},\"decode_ms\":{:.2},\"tokens_per_second\":{:.2}}}}}",
+                    json_escape(resp_id),
+                    created,
+                    json_escape(&params.model),
+                    json_escape(&full_text),
+                    finish_reason,
+                    prompt_tok_count,
+                    completion_tokens,
+                    total_tok_count,
+                    cached_prefix_tokens,
+                    prefill_ms,
+                    decode_ms,
+                    tok_per_sec
+                ),
+            };
+            write_json_response(writer, 200, "OK", &body, close)?;
+            Ok(!close)
+        }
+    }
+}
+
+/// Handle to a background `OpenAiServer` spawned via `OpenAiServer::spawn`.
+pub struct ServerHandle {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl ServerHandle {
+    /// Bound local socket address (`127.0.0.1:<port>`).
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Signal the accept loop to stop and wait for the listener thread to exit.
+    pub fn shutdown(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(20));
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for ServerHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum EndpointKind {
+    Chat,
+    Completion,
+}
+
+struct GenParams {
+    model: String,
+    stream: bool,
+    include_usage: bool,
+    max_tokens: usize,
+    sampler_config: SamplerConfig,
+    seed: u64,
+    stop_sequences: Vec<String>,
+}
+
+fn parse_gen_params(json: &JsonValue, cfg: &ServerConfig) -> Result<GenParams, String> {
+    let model = json
+        .get("model")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&cfg.model_id)
+        .to_string();
+
+    let stream = json
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let include_usage = json
+        .get("stream_options")
+        .and_then(|so| so.get("include_usage"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let max_tokens = json
+        .get("max_completion_tokens")
+        .or_else(|| json.get("max_tokens"))
+        .and_then(|v| v.as_f64())
+        .map(|n| n.max(0.0) as usize)
+        .unwrap_or(cfg.default_max_tokens);
+
+    let temperature = json
+        .get("temperature")
+        .and_then(|v| v.as_f64())
+        .map(|t| t as f32)
+        .unwrap_or(0.7);
+    if !temperature.is_finite() || temperature < 0.0 {
+        return Err("`temperature` must be a non-negative finite number".into());
+    }
+
+    let top_p = json
+        .get("top_p")
+        .and_then(|v| v.as_f64())
+        .map(|p| (p as f32).clamp(1e-6, 1.0))
+        .unwrap_or(0.95);
+
+    let top_k = json
+        .get("top_k")
+        .and_then(|v| v.as_f64())
+        .map(|k| k.max(0.0) as usize)
+        .unwrap_or(0);
+
+    // Support direct `repetition_penalty` or map OpenAI `frequency_penalty`/`presence_penalty` [-2, 2] -> [1.0, 1.4].
+    let repetition_penalty =
+        if let Some(rp) = json.get("repetition_penalty").and_then(|v| v.as_f64()) {
+            (rp as f32).max(1.0)
+        } else {
+            let freq = json
+                .get("frequency_penalty")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as f32;
+            let pres = json
+                .get("presence_penalty")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as f32;
+            let combined = (freq.max(0.0) + pres.max(0.0)) * 0.1;
+            1.0 + combined.clamp(0.0, 0.5)
+        };
+    let repetition_window = if repetition_penalty > 1.0 { 64 } else { 0 };
+
+    let seed = json
+        .get("seed")
+        .and_then(|v| v.as_f64())
+        .map(|s| s as u64)
+        .unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1)
+        });
+
+    let mut stop_sequences = Vec::new();
+    if let Some(stop_val) = json.get("stop") {
+        if let Some(s) = stop_val.as_str() {
+            if !s.is_empty() {
+                stop_sequences.push(s.to_string());
+            }
+        } else if let Some(arr) = stop_val.as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if !s.is_empty() {
+                        stop_sequences.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(GenParams {
+        model,
+        stream,
+        include_usage,
+        max_tokens,
+        sampler_config: SamplerConfig {
+            temperature,
+            top_k,
+            top_p,
+            repetition_penalty,
+            repetition_window,
+        },
+        seed,
+        stop_sequences,
+    })
+}
+
+fn extract_message_content(val: Option<&JsonValue>) -> String {
+    match val {
+        None | Some(JsonValue::Null) => String::new(),
+        Some(JsonValue::String(s)) => s.clone(),
+        Some(JsonValue::Array(parts)) => {
+            let mut out = String::new();
+            for p in parts {
+                if let Some(s) = p.as_str() {
+                    out.push_str(s);
+                } else if let Some(text) = p.get("text").and_then(|t| t.as_str()) {
+                    out.push_str(text);
+                }
+            }
+            out
+        }
+        Some(other) => format!("{other:?}"),
+    }
+}
+
+fn find_earliest_stop(text: &str, stops: &[String]) -> Option<usize> {
+    let mut earliest: Option<usize> = None;
+    for s in stops {
+        if s.is_empty() {
+            continue;
+        }
+        if let Some(idx) = text.find(s.as_str()) {
+            earliest = Some(earliest.map_or(idx, |cur| cur.min(idx)));
+        }
+    }
+    earliest
+}
+
+/// Number of trailing bytes of `text` that match a non-empty proper prefix of any stop sequence.
+fn stop_prefix_holdback(text: &str, stops: &[String]) -> usize {
+    let mut max_hold = 0usize;
+    for s in stops {
+        let max_check = (s.len().saturating_sub(1)).min(text.len());
+        for k in (1..=max_check).rev() {
+            let start = text.len() - k;
+            if text.is_char_boundary(start) && s.starts_with(&text[start..]) {
+                max_hold = max_hold.max(k);
+                break;
+            }
+        }
+    }
+    max_hold
+}
+
+fn send_sse_delta(
+    writer: &mut TcpStream,
+    resp_id: &str,
+    created: u64,
+    model: &str,
+    delta_text: &str,
+    kind: EndpointKind,
+) -> bool {
+    if delta_text.is_empty() {
+        return true;
+    }
+    let chunk = match kind {
+        EndpointKind::Chat => format!(
+            "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+            json_escape(resp_id),
+            created,
+            json_escape(model),
+            json_escape(delta_text)
+        ),
+        EndpointKind::Completion => format!(
+            "data: {{\"id\":\"{}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"text\":\"{}\",\"finish_reason\":null}}]}}\n\n",
+            json_escape(resp_id),
+            created,
+            json_escape(model),
+            json_escape(delta_text)
+        ),
+    };
+    writer.write_all(chunk.as_bytes()).is_ok() && writer.flush().is_ok()
+}
+
+/// Buffers incomplete trailing UTF-8 byte sequences across token boundaries.
+#[derive(Default)]
+struct Utf8StreamBuffer {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamBuffer {
+    fn push_bytes(&mut self, bytes: &[u8]) -> String {
+        if bytes.is_empty() {
+            return String::new();
+        }
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        // SAFETY: `valid_up_to` is guaranteed valid UTF-8 by `from_utf8`.
+                        let valid_prefix =
+                            unsafe { std::str::from_utf8_unchecked(&self.pending[..valid_up_to]) };
+                        out.push_str(valid_prefix);
+                        self.pending.drain(..valid_up_to);
+                    }
+                    match err.error_len() {
+                        None => {
+                            // Incomplete multi-byte sequence at end of buffer (1..=3 bytes): wait for next token.
+                            break;
+                        }
+                        Some(bad_len) => {
+                            out.push('\u{FFFD}');
+                            self.pending.drain(..bad_len);
+                        }
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
+    fn finish_lossy(&mut self) -> String {
+        if self.pending.is_empty() {
+            String::new()
+        } else {
+            let s = String::from_utf8_lossy(&self.pending).into_owned();
+            self.pending.clear();
+            s
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal HTTP/1.1 Reader & Response Helpers
+// ---------------------------------------------------------------------------
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl HttpRequest {
+    fn header(&self, name_lower: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name_lower))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn path_without_query(&self) -> &str {
+        self.path.split('?').next().unwrap_or(self.path.as_str())
+    }
+
+    fn wants_close(&self) -> bool {
+        self.header("connection")
+            .map(|v| v.eq_ignore_ascii_case("close"))
+            .unwrap_or(false)
+    }
+}
+
+fn read_http_request(
+    reader: &mut BufReader<TcpStream>,
+    writer: &mut TcpStream,
+) -> Result<Option<HttpRequest>, String> {
+    let mut request_line = String::new();
+    loop {
+        request_line.clear();
+        let n = reader
+            .read_line(&mut request_line)
+            .map_err(|e| format!("failed to read request line: {e}"))?;
+        if n == 0 {
+            return Ok(None);
+        }
+        if !request_line.trim().is_empty() {
+            break;
+        }
+    }
+
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return Err("malformed HTTP request line".into());
+    }
+    let method = parts[0].to_uppercase();
+    let path = parts[1].to_string();
+
+    let mut headers = Vec::new();
+    for _ in 0..MAX_HTTP_HEADERS {
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("failed to read HTTP header: {e}"))?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        }
+    }
+
+    // Acknowledge `Expect: 100-continue` before reading body
+    if headers
+        .iter()
+        .any(|(k, v)| k == "expect" && v.to_ascii_lowercase().contains("100-continue"))
+    {
+        let _ = writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = writer.flush();
+    }
+
+    let is_chunked = headers
+        .iter()
+        .any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
+
+    let body = if is_chunked {
+        read_chunked_body(reader)?
+    } else if let Some((_, cl_str)) = headers.iter().find(|(k, _)| k == "content-length") {
+        let len: usize = cl_str
+            .parse()
+            .map_err(|_| format!("invalid Content-Length: {cl_str}"))?;
+        if len > MAX_HTTP_BODY_BYTES {
+            return Err(format!("request body ({len} bytes) exceeds 16 MiB limit"));
+        }
+        let mut buf = vec![0u8; len];
+        reader
+            .read_exact(&mut buf)
+            .map_err(|e| format!("failed to read HTTP body: {e}"))?;
+        buf
+    } else {
+        Vec::new()
+    };
+
+    Ok(Some(HttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    }))
+}
+
+fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        let n = reader
+            .read_line(&mut size_line)
+            .map_err(|e| format!("chunked read error: {e}"))?;
+        if n == 0 {
+            return Err("unexpected EOF in chunked body".into());
+        }
+        let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| format!("invalid chunk size: {hex_part}"))?;
+        if chunk_size == 0 {
+            // Consume trailing CRLF / trailer lines up to blank line
+            loop {
+                let mut tr = String::new();
+                let tn = reader.read_line(&mut tr).unwrap_or(0);
+                if tn == 0 || tr == "\r\n" || tr == "\n" {
+                    break;
+                }
+            }
+            break;
+        }
+        if out.len() + chunk_size > MAX_HTTP_BODY_BYTES {
+            return Err("chunked request body exceeds 16 MiB limit".into());
+        }
+        let cur = out.len();
+        out.resize(cur + chunk_size, 0);
+        reader
+            .read_exact(&mut out[cur..cur + chunk_size])
+            .map_err(|e| format!("chunk read error: {e}"))?;
+        let mut crlf = String::new();
+        let _ = reader.read_line(&mut crlf);
+    }
+    Ok(out)
+}
+
+fn write_json_response(
+    writer: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &str,
+    close: bool,
+) -> io::Result<()> {
+    let conn = if close { "close" } else { "keep-alive" };
+    let header = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: {}\r\n\r\n",
+        status,
+        reason,
+        body.len(),
+        conn
+    );
+    writer.write_all(header.as_bytes())?;
+    writer.write_all(body.as_bytes())?;
+    writer.flush()
+}
+
+fn write_json_error(
+    writer: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    message: &str,
+    err_type: &str,
+    close: bool,
+) -> io::Result<()> {
+    let body = format!(
+        "{{\"error\":{{\"message\":\"{}\",\"type\":\"{}\",\"code\":null}}}}",
+        json_escape(message),
+        json_escape(err_type)
+    );
+    write_json_response(writer, status, reason, &body, close)
+}
+
+fn write_empty_cors_response(writer: &mut TcpStream, close: bool) -> io::Result<()> {
+    let conn = if close { "close" } else { "keep-alive" };
+    let resp = format!(
+        "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, OpenAI-Beta\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nContent-Length: 0\r\nConnection: {}\r\n\r\n",
+        conn
+    );
+    writer.write_all(resp.as_bytes())?;
+    writer.flush()
+}
+
+fn write_sse_headers(writer: &mut TcpStream) -> io::Result<()> {
+    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+    writer.write_all(resp.as_bytes())?;
+    writer.flush()
+}
+
+fn unix_timestamp_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Minimal RFC 8259 JSON Parser & Escaper (zero external dependencies)
+// ---------------------------------------------------------------------------
+
+/// Escape a UTF-8 string for embedding inside JSON quotes `"..."`.
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Minimal DOM representation of a parsed JSON document.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(Vec<(String, JsonValue)>),
+}
+
+impl JsonValue {
+    pub fn get(&self, key: &str) -> Option<&JsonValue> {
+        match self {
+            JsonValue::Object(entries) => {
+                entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            JsonValue::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            JsonValue::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            JsonValue::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&[JsonValue]> {
+        match self {
+            JsonValue::Array(a) => Some(a.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+/// Parse UTF-8 JSON bytes into a `JsonValue`.
+pub fn parse_json_bytes(bytes: &[u8]) -> Result<JsonValue, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("request body is not UTF-8: {e}"))?;
+    let mut parser = JsonParser {
+        bytes: text.as_bytes(),
+        pos: 0,
+    };
+    let val = parser.parse_value()?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(format!(
+            "trailing characters after JSON at byte {}",
+            parser.pos
+        ));
+    }
+    Ok(val)
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self) -> Result<JsonValue, String> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_object(),
+            Some(b'[') => self.parse_array(),
+            Some(b'"') => self.parse_string().map(JsonValue::String),
+            Some(b't') => self.expect_literal(b"true", JsonValue::Bool(true)),
+            Some(b'f') => self.expect_literal(b"false", JsonValue::Bool(false)),
+            Some(b'n') => self.expect_literal(b"null", JsonValue::Null),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            Some(ch) => Err(format!(
+                "unexpected JSON token '{}' at byte {}",
+                ch as char, self.pos
+            )),
+            None => Err("unexpected end of JSON input".into()),
+        }
+    }
+
+    fn expect_literal(&mut self, lit: &[u8], out: JsonValue) -> Result<JsonValue, String> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(out)
+        } else {
+            Err(format!("invalid JSON literal at byte {}", self.pos))
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<JsonValue, String> {
+        self.pos += 1; // '{'
+        self.skip_ws();
+        let mut entries = Vec::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonValue::Object(entries));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(format!("expected object key string at byte {}", self.pos));
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(format!("expected ':' after key at byte {}", self.pos));
+            }
+            self.pos += 1;
+            let val = self.parse_value()?;
+            entries.push((key, val));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Object(entries));
+                }
+                _ => {
+                    return Err(format!(
+                        "expected ',' or '}}' in object at byte {}",
+                        self.pos
+                    ))
+                }
+            }
+        }
+    }
+
+    fn parse_array(&mut self) -> Result<JsonValue, String> {
+        self.pos += 1; // '['
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonValue::Array(items));
+        }
+        loop {
+            let item = self.parse_value()?;
+            items.push(item);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Array(items));
+                }
+                _ => return Err(format!("expected ',' or ']' in array at byte {}", self.pos)),
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.pos += 1; // opening '"'
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = *self
+                    .bytes
+                    .get(self.pos)
+                    .ok_or_else(|| "unterminated string escape".to_string())?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let hi = self.read_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&hi) {
+                            // UTF-16 surrogate pair `\uD8xx\uDCxx`
+                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                return Err("unpaired UTF-16 high surrogate in JSON string".into());
+                            }
+                            self.pos += 2;
+                            let lo = self.read_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&lo) {
+                                return Err("invalid UTF-16 low surrogate in JSON string".into());
+                            }
+                            let cp =
+                                0x10000 + (((hi as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
+                            let ch = char::from_u32(cp)
+                                .ok_or_else(|| "invalid Unicode scalar".to_string())?;
+                            out.push(ch);
+                        } else {
+                            let ch = char::from_u32(hi as u32)
+                                .ok_or_else(|| "invalid \\uXXXX scalar".to_string())?;
+                            out.push(ch);
+                        }
+                    }
+                    other => return Err(format!("invalid JSON escape '\\{}'", other as char)),
+                }
+            } else {
+                // Decode valid UTF-8 scalar directly from `self.bytes[self.pos..]`
+                let rest = unsafe { std::str::from_utf8_unchecked(&self.bytes[self.pos..]) };
+                let ch = rest.chars().next().unwrap();
+                if (ch as u32) < 0x20 {
+                    return Err("unescaped control character in JSON string".into());
+                }
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        Err("unterminated JSON string".into())
+    }
+
+    fn read_hex4(&mut self) -> Result<u16, String> {
+        let slice = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .ok_or_else(|| "truncated \\uXXXX escape".to_string())?;
+        let s = std::str::from_utf8(slice).map_err(|_| "invalid hex escape".to_string())?;
+        let v = u16::from_str_radix(s, 16).map_err(|_| format!("invalid hex digits: {s}"))?;
+        self.pos += 4;
+        Ok(v)
+    }
+
+    fn parse_number(&mut self) -> Result<JsonValue, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        while let Some(b'0'..=b'9') = self.peek() {
+            self.pos += 1;
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            while let Some(b'0'..=b'9') = self.peek() {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            while let Some(b'0'..=b'9') = self.peek() {
+                self.pos += 1;
+            }
+        }
+        let s = unsafe { std::str::from_utf8_unchecked(&self.bytes[start..self.pos]) };
+        let n: f64 = s.parse().map_err(|_| format!("invalid JSON number: {s}"))?;
+        if !n.is_finite() {
+            return Err(format!("JSON number out of finite range: {s}"));
+        }
+        Ok(JsonValue::Number(n))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compute;
+    use crate::layers::attention::MultiHeadAttention;
+    use crate::layers::bitlinear::BitLinear;
+    use crate::layers::model::OutputProjection;
+    use crate::layers::rmsnorm::RmsNorm;
+    use crate::layers::swiglu::SwiGLU;
+    use crate::layers::transformer::TransformerBlock;
+    use crate::tensor::{f32_to_f16, EmbeddingTable, Ternary, TernaryTensor};
+    use crate::tokenizer::TokenType;
+
+    fn build_tiny_test_server(api_key: Option<&str>) -> (Arc<OpenAiServer>, ServerHandle) {
+        let vocab_size = 64usize;
+        let embed_dim = 128usize;
+        let inter = 128usize;
+        let backend = compute::detect();
+
+        let make_w = |rows: usize, cols: usize, salt: usize| -> BitLinear {
+            let vals: Vec<Ternary> = (0..rows * cols)
+                .map(|i| match (i * 17 + salt) % 3 {
+                    0 => Ternary::Neg,
+                    1 => Ternary::Zero,
+                    _ => Ternary::Pos,
+                })
+                .collect();
+            BitLinear::with_backend(
+                TernaryTensor::pack(&vals, rows, cols),
+                0.03,
+                backend.clone(),
+            )
+        };
+
+        let attn = MultiHeadAttention::new(
+            make_w(embed_dim, embed_dim, 1),
+            make_w(embed_dim, embed_dim, 2),
+            make_w(embed_dim, embed_dim, 3),
+            make_w(embed_dim, embed_dim, 4),
+            2,
+            2,
+            64,
+            10_000.0,
+        );
+        let ffn = SwiGLU::new(
+            make_w(inter, embed_dim, 5),
+            make_w(inter, embed_dim, 6),
+            make_w(embed_dim, inter, 7),
+        );
+        let block = TransformerBlock::new(
+            RmsNorm::new(vec![1.0; embed_dim], 1e-5),
+            attn,
+            RmsNorm::new(vec![1.0; embed_dim], 1e-5),
+            ffn,
+        );
+
+        let emb_f16: Vec<u16> = (0..vocab_size * embed_dim)
+            .map(|i| f32_to_f16((((i * 13 + 5) % 97) as f32 - 48.0) * 0.01))
+            .collect();
+        let emb = EmbeddingTable::from_f16(emb_f16, vocab_size, embed_dim);
+        let model = TransformerModel::with_embedding_table(
+            emb,
+            vec![block],
+            RmsNorm::new(vec![1.0; embed_dim], 1e-5),
+            OutputProjection::TiedEmbedding,
+        );
+
+        let mut vocab: Vec<String> = (0..vocab_size).map(|i| format!("w{i}")).collect();
+        let mut types = vec![TokenType::Normal; vocab_size];
+        vocab[0] = "\u{0120}".to_string(); // space
+        vocab[1] = "\u{010A}".to_string(); // newline
+        vocab[2] = "H".to_string();
+        vocab[3] = "i".to_string();
+        vocab[11] = "<|endoftext|>".to_string();
+        types[11] = TokenType::Control;
+        vocab[12] = "<|user|>".to_string();
+        types[12] = TokenType::Control;
+        vocab[13] = "<|assistant|>".to_string();
+        types[13] = TokenType::Control;
+        vocab[14] = "<|system|>".to_string();
+        types[14] = TokenType::Control;
+
+        let tok = Tokenizer::from_parts_gpt2(vocab, types, 11, 11, &[]).unwrap();
+
+        let cfg = ServerConfig {
+            model_id: "falcon3-7b-instruct-1.58bit".to_string(),
+            max_seq_len: 256,
+            default_max_tokens: 8,
+            api_key: api_key.map(|s| s.to_string()),
+            force_raw_template: false,
+            model_name_hint: Some("Falcon3-7B-Instruct-1.58bit".to_string()),
+        };
+
+        let server = OpenAiServer::new(model, tok, cfg);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let handle = server.spawn(listener).expect("spawn server");
+        (server, handle)
+    }
+
+    fn send_raw_http(addr: SocketAddr, raw_req: &str) -> String {
+        let mut stream = TcpStream::connect(addr).expect("connect to test server");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream.write_all(raw_req.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        resp
+    }
+
+    #[test]
+    fn json_parser_handles_escapes_surrogates_and_nested_objects() {
+        let raw = br#"{"model":"test","messages":[{"role":"user","content":"Hi \uD83D\uDE80\n\"quote\""}],"temperature":0.0,"stream":true}"#;
+        let val = parse_json_bytes(raw).unwrap();
+        assert_eq!(val.get("model").unwrap().as_str(), Some("test"));
+        assert_eq!(val.get("stream").unwrap().as_bool(), Some(true));
+        let msg0 = &val.get("messages").unwrap().as_array().unwrap()[0];
+        assert_eq!(
+            msg0.get("content").unwrap().as_str(),
+            Some("Hi 🚀\n\"quote\"")
+        );
+    }
+
+    #[test]
+    fn utf8_stream_buffer_reassembles_split_multibyte_characters() {
+        let mut buf = Utf8StreamBuffer::default();
+        // '🚀' = [0xF0, 0x9F, 0x9A, 0x80] split across 2 tokens
+        assert_eq!(buf.push_bytes(&[b'A', 0xF0, 0x9F]), "A");
+        assert_eq!(buf.push_bytes(&[0x9A, 0x80, b'!']), "🚀!");
+        assert_eq!(buf.finish_lossy(), "");
+    }
+
+    #[test]
+    fn openai_http_models_chat_prefix_cache_and_sse_streaming_end_to_end() {
+        let (_srv, handle) = build_tiny_test_server(None);
+        let addr = handle.local_addr();
+
+        // 1. GET /v1/models
+        let models_resp = send_raw_http(
+            addr,
+            "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(models_resp.starts_with("HTTP/1.1 200 OK"), "{models_resp}");
+        let models_body = models_resp.split("\r\n\r\n").nth(1).unwrap();
+        let models_json = parse_json_bytes(models_body.as_bytes()).unwrap();
+        assert_eq!(models_json.get("object").unwrap().as_str(), Some("list"));
+        assert_eq!(
+            models_json.get("data").unwrap().as_array().unwrap()[0]
+                .get("id")
+                .unwrap()
+                .as_str(),
+            Some("falcon3-7b-instruct-1.58bit")
+        );
+
+        // 2. POST /v1/chat/completions (non-streaming, content array parts)
+        let body1 = r#"{"model":"custom-alias","messages":[{"role":"system","content":"Hi"},{"role":"user","content":[{"type":"text","text":"Hi"}]}],"temperature":0.0,"max_completion_tokens":4}"#;
+        let req1 = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body1.len(),
+            body1
+        );
+        let resp1 = send_raw_http(addr, &req1);
+        assert!(resp1.starts_with("HTTP/1.1 200 OK"), "{resp1}");
+        let json1 = parse_json_bytes(resp1.split("\r\n\r\n").nth(1).unwrap().as_bytes()).unwrap();
+        assert_eq!(
+            json1.get("object").unwrap().as_str(),
+            Some("chat.completion")
+        );
+        assert_eq!(json1.get("model").unwrap().as_str(), Some("custom-alias"));
+        let content1 = json1.get("choices").unwrap().as_array().unwrap()[0]
+            .get("message")
+            .unwrap()
+            .get("content")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!content1.is_empty());
+
+        // 3. Multi-turn follow-up reusing the Turn 1 KV-cache prefix!
+        let body2 = format!(
+            "{{\"messages\":[{{\"role\":\"system\",\"content\":\"Hi\"}},{{\"role\":\"user\",\"content\":\"Hi\"}},{{\"role\":\"assistant\",\"content\":\"{}\"}},{{\"role\":\"user\",\"content\":\"Hi\"}}],\"temperature\":0.0,\"max_tokens\":3}}",
+            json_escape(&content1)
+        );
+        let req2 = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body2.len(),
+            body2
+        );
+        let resp2 = send_raw_http(addr, &req2);
+        assert!(resp2.starts_with("HTTP/1.1 200 OK"), "{resp2}");
+        let json2 = parse_json_bytes(resp2.split("\r\n\r\n").nth(1).unwrap().as_bytes()).unwrap();
+        let reused = json2
+            .get("timings")
+            .unwrap()
+            .get("cached_prefix_tokens")
+            .unwrap()
+            .as_f64()
+            .unwrap();
+        assert!(
+            reused >= 6.0,
+            "expected multi-turn KV prefix reuse > 0, got {reused}"
+        );
+
+        // 4. POST /v1/chat/completions with `stream: true` + `stream_options.include_usage: true`
+        let body3 = r#"{"messages":[{"role":"user","content":"Hi"}],"temperature":0.0,"max_tokens":3,"stream":true,"stream_options":{"include_usage":true}}"#;
+        let req3 = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body3.len(),
+            body3
+        );
+        let resp3 = send_raw_http(addr, &req3);
+        assert!(resp3.starts_with("HTTP/1.1 200 OK"), "{resp3}");
+        assert!(resp3.contains("Content-Type: text/event-stream"));
+        assert!(resp3.contains("\"object\":\"chat.completion.chunk\""));
+        assert!(resp3.contains("\"usage\":{"));
+        assert!(resp3.ends_with("data: [DONE]\n\n"));
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn openai_http_api_key_rejects_unauthorized_requests() {
+        let (_srv, handle) = build_tiny_test_server(Some("secret-token"));
+        let addr = handle.local_addr();
+
+        let unauth = send_raw_http(
+            addr,
+            "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized"), "{unauth}");
+
+        let ok = send_raw_http(
+            addr,
+            "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-token\r\nConnection: close\r\n\r\n",
+        );
+        assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
+
+        handle.shutdown();
+    }
+}

@@ -20,7 +20,14 @@ Last verified: 2026-12-27, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
   in host memory (avoiding 1.25 GiB `f32` expansion and 626 MiB duplicate
   `output_f16` / GPU upload buffers on 128K × 2560 tables) while converting
   selected rows to `f32` on lookup.
-- KV-cached autoregressive generation, including GPU-side sequence tracking.
+- KV-cached autoregressive generation, including GPU-side sequence tracking and
+  `O(1)` `ModelKvCache::truncate` prefix reuse across multi-turn sessions.
+- Zero-dependency OpenAI-compatible HTTP/1.1 & SSE server (`src/server.rs` and
+  `bitnet-serve` binary over `std::net`): `GET /v1/models`, `POST /v1/chat/completions`
+  (non-streaming JSON and streaming `text/event-stream` SSE with `data: [DONE]`,
+  multi-turn `messages` and content-part arrays, incremental UTF-8 token byte
+  streaming, stop-sequence holdback, and automatic multi-turn KV-cache prefix
+  reuse), `POST /v1/completions`, `GET /health`, and optional Bearer `--api-key`.
 - BitNet b1.58 architecture: tied embeddings, halved RoPE, ReLU² gated FFN,
   and sub-normalization before O/down projections.
 - Interleaved-128 ternary weight storage, shared with the GGUF I2S layout.
@@ -51,8 +58,8 @@ Last verified: 2026-12-27, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
 
 ## Verification
 
-- `cargo test --release -- --test-threads=1`: **295 passed**.
-- `cargo test --no-default-features --release --lib`: **283 passed**.
+- `cargo test --release -- --test-threads=1`: **299 passed**.
+- `cargo test --no-default-features --release --lib`: **287 passed**.
 - `cargo clippy --lib --bins -- -D warnings`: clean, with and without GPU.
 - End-to-end `load_model()` integration tests build both a BitNet-b1.58 GGUF v3
   file (`I2_S` 32-byte scale tail, tied `F16` `token_embd.weight`, sub-norms,
