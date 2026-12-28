@@ -259,7 +259,7 @@ fn bench_sustained(
 }
 
 struct PromptTrace {
-    prompt: &'static str,
+    prompt: String,
     prefill_logits: Vec<f32>,
     generated_ids: Vec<u32>,
     generated_text: String,
@@ -289,18 +289,28 @@ fn top_k_ids(logits: &[f32], k: usize) -> Vec<u32> {
 fn run_prompt_suite(
     model: &TransformerModel,
     tokenizer: &Tokenizer,
+    model_name: Option<&str>,
     gen_len: usize,
 ) -> Vec<PromptTrace> {
-    const PROMPTS: [&str; 4] = [
-        "The capital of France is",
-        "In computer science, a binary search algorithm",
-        "The sum of 2 and 2 is",
-        "User: What is the capital of France?<|eot_id|>Assistant: ",
+    let detected_tpl = tokenizer.detect_chat_template(model_name);
+    let chat_tpl = if detected_tpl != ternary_rs::tokenizer::ChatTemplate::Raw {
+        detected_tpl
+    } else if tokenizer.token_id("<|user|>").is_some() {
+        ternary_rs::tokenizer::ChatTemplate::Falcon3Role
+    } else {
+        ternary_rs::tokenizer::ChatTemplate::BitNetRoleEot
+    };
+    let prompts: [String; 4] = [
+        "The capital of France is".to_string(),
+        "In computer science, a binary search algorithm".to_string(),
+        "The sum of 2 and 2 is".to_string(),
+        tokenizer.format_chat_user_turn(chat_tpl, "What is the capital of France?"),
     ];
 
-    let mut traces = Vec::with_capacity(PROMPTS.len());
-    for prompt in PROMPTS {
-        let prompt_ids = tokenizer.encode(prompt, true);
+    let add_bos = tokenizer.should_add_bos();
+    let mut traces = Vec::with_capacity(prompts.len());
+    for prompt in prompts {
+        let prompt_ids = tokenizer.encode(&prompt, add_bos);
         let mut cache = model.create_kv_cache(prompt_ids.len() + gen_len + 8);
         let prefill_logits = model.forward_cached_last(&prompt_ids, &mut cache);
         assert!(
@@ -647,8 +657,10 @@ fn run_gguf_bench(
 
     #[cfg(feature = "gpu")]
     if !cpu_only && loaded.model.is_gpu_resident() {
+        let model_name = loaded.config.model_name.clone();
         let gpu_logits = bench_sustained("wgpu", &loaded.model, prefill_len, decode_tokens, trials);
-        let gpu_prompts = run_prompt_suite(&loaded.model, &loaded.tokenizer, 16);
+        let gpu_prompts =
+            run_prompt_suite(&loaded.model, &loaded.tokenizer, model_name.as_deref(), 16);
 
         loaded.model.set_backend(cpu_backend.clone());
         let cpu_logits = bench_sustained(
@@ -658,7 +670,8 @@ fn run_gguf_bench(
             decode_tokens,
             trials,
         );
-        let cpu_prompts = run_prompt_suite(&loaded.model, &loaded.tokenizer, 16);
+        let cpu_prompts =
+            run_prompt_suite(&loaded.model, &loaded.tokenizer, model_name.as_deref(), 16);
 
         let max_diff = cpu_logits
             .iter()
@@ -721,7 +734,12 @@ fn run_gguf_bench(
         decode_tokens,
         trials,
     );
-    let cpu_prompts = run_prompt_suite(&loaded.model, &loaded.tokenizer, 16);
+    let cpu_prompts = run_prompt_suite(
+        &loaded.model,
+        &loaded.tokenizer,
+        loaded.config.model_name.as_deref(),
+        16,
+    );
     println!("\n--- Real-Prompt Greedy Generation (16 tokens) ---");
     for cp in &cpu_prompts {
         let top5 = top_k_ids(&cp.prefill_logits, 5);

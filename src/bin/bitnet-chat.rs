@@ -162,11 +162,21 @@ fn main() {
             continue;
         }
 
-        // Wrap input with detected chat template unless running in raw completion mode
-        let formatted_input = tokenizer.format_chat_user_turn(chat_template, line);
+        // Wrap input with detected chat template unless running in raw completion mode.
+        // In multi-turn Falcon-3 / ChatML sessions, separate prior `<|endoftext|>` / `<|im_end|>`
+        // from the next `<|user|>` / `<|im_start|>` turn with a newline.
+        let mut formatted_input = tokenizer.format_chat_user_turn(chat_template, line);
+        if total_tokens > 0
+            && matches!(
+                chat_template,
+                ChatTemplate::Falcon3Role | ChatTemplate::ChatMl
+            )
+        {
+            formatted_input.insert(0, '\n');
+        }
 
         // Tokenize input
-        let add_bos = total_tokens == 0; // BOS only on first turn
+        let add_bos = total_tokens == 0 && tokenizer.should_add_bos(); // BOS only on first turn if enabled
         let input_tokens = tokenizer.encode(&formatted_input, add_bos);
         let n_input = input_tokens.len();
 
@@ -268,9 +278,9 @@ fn main() {
             next_token = sampler.sample(&logits);
         }
 
-        // In BitNet `User: ...<|eot_id|>Assistant: ...<|eot_id|>` sessions, feed `<|eot_id|>`
-        // into the KV cache if generation stopped at `<|eot_id|>` so multi-turn context stays aligned.
-        if chat_template == ChatTemplate::BitNetRoleEot
+        // Feed end-of-turn stop token (`<|eot_id|>`, `<|endoftext|>`, `<|im_end|>`) into the KV
+        // cache when running a structured chat template so multi-turn context stays aligned.
+        if chat_template != ChatTemplate::Raw
             && tokenizer.is_eos_token(next_token)
             && total_tokens < max_seq_len
         {

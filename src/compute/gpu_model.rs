@@ -26,6 +26,11 @@ const MAX_GPU_BATCH: usize = 64;
 /// Initial GPU KV cache capacity (grows dynamically on demand).
 const INITIAL_GPU_MAX_SEQ: usize = 2048;
 
+/// Cap individual `f16` vocabulary projection chunks at 128 MiB so 700+ MiB untied heads
+/// (e.g. Falcon3-7B `131,080 × 3,072 × 2 = 768 MiB`) upload cleanly without large host
+/// staging spikes or contiguous-VRAM fragmentation on 8 GB cards.
+const F16_HEAD_MAX_CHUNK_BYTES: usize = 128 * 1024 * 1024;
+
 // ---------------------------------------------------------------------------
 // WGSL Shaders (100% portable WGSL 1.0 — zero extension gates)
 // ---------------------------------------------------------------------------
@@ -1871,7 +1876,8 @@ impl GpuModelRunner {
 
         let bytes_per_row = embed_dim * 2;
         let max_binding_bytes = (device.limits().max_storage_buffer_binding_size as usize)
-            .min(device.limits().max_buffer_size as usize);
+            .min(device.limits().max_buffer_size as usize)
+            .min(F16_HEAD_MAX_CHUNK_BYTES);
         let max_rows_per_chunk = (max_binding_bytes / bytes_per_row).max(1) & !7usize;
         let max_rows_per_chunk = max_rows_per_chunk.max(8);
 
@@ -1988,7 +1994,8 @@ impl GpuModelRunner {
         let bytes_per_row = half_cols * 4;
 
         let max_binding_bytes = (device.limits().max_storage_buffer_binding_size as usize)
-            .min(device.limits().max_buffer_size as usize);
+            .min(device.limits().max_buffer_size as usize)
+            .min(F16_HEAD_MAX_CHUNK_BYTES);
         let max_rows_per_chunk = (max_binding_bytes / bytes_per_row).max(1) & !7usize;
         let max_rows_per_chunk = max_rows_per_chunk.max(8);
 
