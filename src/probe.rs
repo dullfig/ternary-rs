@@ -22,7 +22,7 @@ pub(crate) const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Render the shared `"features"` JSON object used in both `GET /v1/capabilities` and `--probe-json`.
 pub(crate) fn features_json_object() -> &'static str {
-    "{\"streaming\":true,\"tools\":false,\"response_format\":false,\"tokenize\":true,\"prefix_cache\":true,\"ram_parking\":false,\"time_slice\":false}"
+    "{\"streaming\":true,\"tools\":true,\"response_format\":true,\"tokenize\":true,\"prefix_cache\":true,\"ram_parking\":false,\"time_slice\":false}"
 }
 
 /// Render the complete `GET /v1/capabilities` JSON payload matching Cortex PR #36.

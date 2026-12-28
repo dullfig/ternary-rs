@@ -149,12 +149,17 @@ impl Sampler {
         // 2. Convert to probabilities via softmax
         softmax_inplace(&mut scaled);
 
-        // 3. Build sorted index (descending probability)
+        // 3. Build sorted index (descending probability) and exclude `-inf` / zero-prob masked tokens
         let mut indices: Vec<usize> = (0..scaled.len()).collect();
         indices.sort_unstable_by(|&a, &b| scaled[b].partial_cmp(&scaled[a]).unwrap());
+        let positive_count = indices
+            .iter()
+            .take_while(|&&i| scaled[i] > 0.0 && logits[i].is_finite())
+            .count()
+            .max(1);
 
         // 4. Apply top-k filter
-        let mut candidates = indices.len();
+        let mut candidates = positive_count;
         if self.config.top_k > 0 && self.config.top_k < candidates {
             candidates = self.config.top_k;
         }
@@ -233,8 +238,13 @@ impl Sampler {
     fn sample_from_probs(&mut self, probs: &[f32]) -> u32 {
         let mut indices: Vec<usize> = (0..probs.len()).collect();
         indices.sort_unstable_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap());
+        let positive_count = indices
+            .iter()
+            .take_while(|&&i| probs[i] > 0.0)
+            .count()
+            .max(1);
 
-        let mut candidates = indices.len();
+        let mut candidates = positive_count;
         if self.config.top_k > 0 && self.config.top_k < candidates {
             candidates = self.config.top_k;
         }

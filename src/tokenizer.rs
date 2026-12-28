@@ -1000,7 +1000,7 @@ fn parse_byte_token(s: &str) -> Option<u8> {
 
 /// GPT-2's byte→Unicode mapping. Printable ASCII and Latin-1 supplement map
 /// to themselves; control chars and gaps map to U+0100 onwards.
-fn gpt2_byte_to_char(b: u8) -> char {
+pub(crate) fn gpt2_byte_to_char(b: u8) -> char {
     // Build the mapping: printable ranges stay put, gaps fill from U+0100
     let b = b as u32;
     let ch = match b {

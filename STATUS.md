@@ -30,7 +30,10 @@ Last verified: 2026-12-28, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
   `trained_context_length`, `weights_file`, and pure-Rust FIPS 180-4
   `weights_sha256`), `POST /v1/chat/completions` (non-streaming JSON and
   streaming `text/event-stream` SSE with trailing `finish_reason`, `usage`, and
-  `data: [DONE]`, multi-turn `messages` and content-part arrays, incremental
+  `data: [DONE]`, OpenAI `response_format` `json_object` and `json_schema`
+  constrained decoding and schema-constrained OpenAI `tools` / `tool_choice`
+  function calling via shared `cortex-grammar`, multi-turn `messages`,
+  `assistant.tool_calls`, `role: "tool"`, and content-part arrays, incremental
   UTF-8 token byte streaming, stop-sequence holdback, and automatic multi-turn
   KV-cache prefix reuse), `POST /v1/completions`, `POST /v1/tokenize` (`{"text",
   "add_bos"}` → `{"tokens", "count"}` with `400 input_too_long` enforcement),
@@ -69,8 +72,8 @@ Last verified: 2026-12-28, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
 
 ## Verification
 
-- `cargo test --release -- --test-threads=1`: **303 passed**.
-- `cargo test --no-default-features --release --lib`: **291 passed**.
+- `cargo test --release -- --test-threads=1`: **306 passed**.
+- `cargo test --no-default-features --release --lib`: **294 passed**.
 - `cargo clippy --lib --bins -- -D warnings`: clean, with and without GPU.
 - `RUSTDOCFLAGS="-D warnings -D missing_docs" cargo doc --no-deps --lib`: clean.
 - End-to-end `load_model()` integration tests build both a BitNet-b1.58 GGUF v3
