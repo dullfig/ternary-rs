@@ -30,6 +30,9 @@ use crate::layers::swiglu::{GateActivation, SwiGLU};
 use crate::layers::transformer::TransformerBlock;
 use crate::tokenizer::Tokenizer;
 
+/// Environment variable overriding RoPE pair layout (`interleaved` or `halved`).
+pub const ROPE_LAYOUT_ENV: &str = "TERNARY_ROPE_LAYOUT";
+
 /// A fully loaded model ready for inference.
 pub struct LoadedModel {
     /// The transformer model.
@@ -53,28 +56,11 @@ pub fn load_model(path: &str) -> Result<LoadedModel, GgufError> {
     let config = gguf.model_config()?;
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
 
-    let emb_bytes_per_elem = match gguf
-        .tensor_info("token_embd.weight")
-        .map(|info| info.ggml_type)
-    {
-        Some(crate::gguf::GgmlType::F16) => 2.0,
-        _ => 4.0,
-    };
+    let total_weight_mb = gguf.total_tensor_bytes() as f64 / (1024.0 * 1024.0);
 
     eprintln!(
-        "  [boot] Model: {} layers, {} embed, {} vocab, {:.0}MB weights",
-        config.n_layers,
-        config.embedding_dim,
-        config.vocab_size,
-        // Ternary weights: 2 bits per param, plus source-precision embeddings
-        (config.vocab_size as f64 * config.embedding_dim as f64) * emb_bytes_per_elem
-            / (1024.0 * 1024.0)
-            + (config.n_layers as f64
-                * config.embedding_dim as f64
-                * config.embedding_dim as f64
-                * 7.0)
-                * 0.25
-                / (1024.0 * 1024.0),
+        "  [boot] Model: {} layers, {} embed (head_dim={}), {} vocab, {:.0}MB weights",
+        config.n_layers, config.embedding_dim, config.head_dim, config.vocab_size, total_weight_mb,
     );
 
     info!(
@@ -83,16 +69,15 @@ pub fn load_model(path: &str) -> Result<LoadedModel, GgufError> {
         n_layers = config.n_layers,
         n_heads = config.n_heads,
         n_kv_heads = config.n_kv_heads,
+        head_dim = config.head_dim,
         intermediate = config.intermediate_size,
         rope_theta = config.rope_theta,
         "loading model"
     );
 
-    let embed_dim = config.embedding_dim as usize;
     let n_heads = config.n_heads as usize;
     let n_kv_heads = config.n_kv_heads as usize;
-    let head_dim = embed_dim / n_heads;
-    let intermediate = config.intermediate_size as usize;
+    let head_dim = config.head_dim as usize;
 
     // Detect architecture string (used for RoPE and activation inference)
     let arch = gguf
@@ -100,33 +85,61 @@ pub fn load_model(path: &str) -> Result<LoadedModel, GgufError> {
         .and_then(|v| v.as_str())
         .unwrap_or("llama");
 
-    // Determine RoPE layout.
-    // BitNet models from HuggingFace use halved (NeoX) RoPE convention.
-    // BitNet.cpp's converter does NOT apply the Q/K weight permutation,
-    // so we need halved RoPE for bitnet architectures.
-    let rope_layout = match config.rope_type {
-        2 => {
-            info!("using halved (NeoX/HF) RoPE layout");
-            RoPELayout::Halved
+    // Determine RoPE layout (with optional `TERNARY_ROPE_LAYOUT=interleaved|halved` override).
+    // BitNet models from HuggingFace use halved (NeoX) RoPE convention because BitNet.cpp's
+    // `BitnetModel` converter does not apply Q/K weight permutation, whereas `LlamaModel`
+    // (including Falcon3-7B-Instruct-1.58bit) uses `general.architecture = "llama"`.
+    let rope_layout = if let Ok(raw) = std::env::var(ROPE_LAYOUT_ENV) {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "halved" | "neox" => {
+                info!(override_env = %raw, "using halved (NeoX) RoPE layout from env override");
+                RoPELayout::Halved
+            }
+            "interleaved" | "norm" => {
+                info!(override_env = %raw, "using interleaved (NORM) RoPE layout from env override");
+                RoPELayout::Interleaved
+            }
+            _ => {
+                tracing::warn!(
+                    override_env = %raw,
+                    "unrecognized {} value (expected interleaved|halved), falling back to metadata",
+                    ROPE_LAYOUT_ENV
+                );
+                if config.rope_type == 2 || arch.contains("bitnet") {
+                    RoPELayout::Halved
+                } else {
+                    RoPELayout::Interleaved
+                }
+            }
         }
-        _ if arch.contains("bitnet") => {
-            info!("detected bitnet architecture, using halved (NeoX/HF) RoPE layout");
-            RoPELayout::Halved
-        }
-        _ => {
-            info!("using interleaved (llama.cpp) RoPE layout");
-            RoPELayout::Interleaved
+    } else {
+        match config.rope_type {
+            2 => {
+                info!("using halved (NeoX/HF) RoPE layout");
+                RoPELayout::Halved
+            }
+            _ if arch.contains("bitnet") => {
+                info!("detected bitnet architecture, using halved (NeoX/HF) RoPE layout");
+                RoPELayout::Halved
+            }
+            _ => {
+                info!("using interleaved (llama.cpp) RoPE layout");
+                RoPELayout::Interleaved
+            }
         }
     };
+
+    let has_bitnet_sub_norms = gguf.tensor_info("blk.0.attn_sub_norm.weight").is_some()
+        || gguf.tensor_info("blk.0.ffn_sub_norm.weight").is_some();
 
     let activation = match config.hidden_act.as_str() {
         "relu2" | "relu_squared" | "squared_relu" => {
             info!("using squared ReLU (relu²) activation (from metadata)");
             GateActivation::ReLU2
         }
-        "silu" if arch.contains("bitnet") => {
-            // Metadata defaulted to "silu" but architecture is bitnet → use relu²
-            info!("detected bitnet architecture, using squared ReLU (relu²) activation");
+        "silu" if arch == "bitnet-b1.58" || (arch.contains("bitnet") && has_bitnet_sub_norms) => {
+            // Metadata defaulted to "silu" on BitNet-b1.58 (with sub-norms) → use relu²
+            info!("detected bitnet-b1.58 architecture, using squared ReLU (relu²) activation");
             GateActivation::ReLU2
         }
         other => {
@@ -282,8 +295,6 @@ pub fn load_model(path: &str) -> Result<LoadedModel, GgufError> {
         model.vocab_size(),
         tokenizer.vocab_size()
     );
-
-    let _ = intermediate; // used implicitly through GGUF tensor shapes
 
     Ok(LoadedModel {
         model,
@@ -606,6 +617,324 @@ mod tests {
             assert!(
                 decode_diff < 2e-3,
                 "load_model I2_S+F16 GPU/CPU decode max diff: {decode_diff}"
+            );
+        }
+
+        #[cfg(not(feature = "gpu"))]
+        let _ = &mut loaded;
+    }
+
+    /// Build a minimal valid GGUF v3 binary matching TII's `Falcon3-7B-Instruct-1.58bit-GGUF`:
+    /// - `general.architecture = "llama"` (`LlamaModel` converter path, interleaved RoPE, `SiLU`)
+    /// - `llama.vocab_size` omitted (derived from `tokenizer.ggml.tokens` / `token_embd.weight`)
+    /// - `head_dim = 256` (`n_heads = 2`, `n_kv_heads = 1`, `embed_dim = 512`, `intermediate = 1536`)
+    /// - `rope_theta = 1_000_042.0`, `rms_norm_eps = 1e-6`, no `attn_sub_norm` / `ffn_sub_norm`
+    /// - Untied `F16` `token_embd.weight` AND distinct `F16` `output.weight`
+    /// - `tokenizer.ggml.pre = "falcon3"`, `bos_token_id == eos_token_id == 11` (`<|endoftext|>`),
+    ///   `<|user|>`, `<|assistant|>`, and Falcon-3 `chat_template`.
+    fn build_mini_falcon3_i2s_gguf_bytes() -> Vec<u8> {
+        let vocab_size = 128usize;
+        let embed_dim = 512usize;
+        let intermediate = 1536usize;
+        let n_layers = 2usize;
+        let n_heads = 2usize; // head_dim = 512 / 2 = 256
+        let n_kv_heads = 1usize; // kv_dim = 256 (multiple of 128 for GPU Interleaved128)
+        let kv_dim = n_kv_heads * (embed_dim / n_heads);
+        let alignment = 32usize;
+
+        let mut meta: Vec<(String, u32, Vec<u8>)> = Vec::new();
+        let push_str = |m: &mut Vec<(String, u32, Vec<u8>)>, k: &str, v: &str| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            b.extend_from_slice(v.as_bytes());
+            m.push((k.to_string(), 8, b));
+        };
+        let push_u32 = |m: &mut Vec<(String, u32, Vec<u8>)>, k: &str, v: u32| {
+            m.push((k.to_string(), 4, v.to_le_bytes().to_vec()));
+        };
+        let push_f32 = |m: &mut Vec<(String, u32, Vec<u8>)>, k: &str, v: f32| {
+            m.push((k.to_string(), 6, v.to_le_bytes().to_vec()));
+        };
+
+        push_str(&mut meta, "general.architecture", "llama");
+        push_str(&mut meta, "general.name", "Falcon3-7B-Instruct-1.58bit");
+        // Intentionally omit `llama.vocab_size` to exercise token/tensor derivation
+        push_u32(&mut meta, "llama.embedding_length", embed_dim as u32);
+        push_u32(&mut meta, "llama.block_count", n_layers as u32);
+        push_u32(&mut meta, "llama.attention.head_count", n_heads as u32);
+        push_u32(
+            &mut meta,
+            "llama.attention.head_count_kv",
+            n_kv_heads as u32,
+        );
+        push_u32(&mut meta, "llama.context_length", 32768);
+        push_u32(&mut meta, "llama.feed_forward_length", intermediate as u32);
+        push_f32(&mut meta, "llama.rope.freq_base", 1_000_042.0);
+        push_f32(&mut meta, "llama.attention.layer_norm_rms_epsilon", 1e-6);
+
+        push_str(&mut meta, "tokenizer.ggml.model", "gpt2");
+        push_str(&mut meta, "tokenizer.ggml.pre", "falcon3");
+        push_u32(&mut meta, "tokenizer.ggml.bos_token_id", 11);
+        push_u32(&mut meta, "tokenizer.ggml.eos_token_id", 11);
+        push_str(
+            &mut meta,
+            "tokenizer.chat_template",
+            "{% for message in messages %}{% if message['role'] == 'user' %}{{ '<|user|>\\n' + message['content'] + '\\n' }}{% elif message['role'] == 'assistant' %}{{ '<|assistant|>\\n' + message['content'] + '<|endoftext|>' }}{% endif %}{% endfor %}{% if add_generation_prompt %}{{ '<|assistant|>\\n' }}{% endif %}",
+        );
+
+        let mut tok_strings: Vec<String> = (0..vocab_size).map(|i| format!("tok_{i}")).collect();
+        tok_strings[0] = "\u{0120}".to_string(); // GPT-2 space 'Ġ'
+        tok_strings[1] = "\u{010A}".to_string(); // GPT-2 newline 'Ċ' (byte 0x0A -> U+010A)
+        tok_strings[2] = "2".to_string();
+        tok_strings[3] = "4".to_string();
+        tok_strings[4] = "?".to_string();
+        tok_strings[10] = "<|startoftext|>".to_string();
+        tok_strings[11] = "<|endoftext|>".to_string();
+        tok_strings[12] = "<|user|>".to_string();
+        tok_strings[13] = "<|assistant|>".to_string();
+        tok_strings[14] = "<|pad|>".to_string();
+
+        let mut tok_arr = Vec::new();
+        tok_arr.extend_from_slice(&8u32.to_le_bytes());
+        tok_arr.extend_from_slice(&(tok_strings.len() as u64).to_le_bytes());
+        for s in &tok_strings {
+            tok_arr.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            tok_arr.extend_from_slice(s.as_bytes());
+        }
+        meta.push(("tokenizer.ggml.tokens".to_string(), 9, tok_arr));
+
+        let mut type_arr = Vec::new();
+        type_arr.extend_from_slice(&5u32.to_le_bytes());
+        type_arr.extend_from_slice(&(tok_strings.len() as u64).to_le_bytes());
+        for idx in 0..tok_strings.len() {
+            let t: i32 = if (10..=14).contains(&idx) { 3 } else { 1 };
+            type_arr.extend_from_slice(&t.to_le_bytes());
+        }
+        meta.push(("tokenizer.ggml.token_type".to_string(), 9, type_arr));
+
+        let mut tensors: Vec<(String, Vec<u64>, GgmlType, Vec<u8>)> = Vec::new();
+
+        // Untied F16 `token_embd.weight` and distinct F16 `output.weight`
+        let make_f16_matrix = |rows: usize, cols: usize, prime: usize| -> Vec<u8> {
+            let mut bytes = Vec::with_capacity(rows * cols * 2);
+            for i in 0..(rows * cols) {
+                let val = (((i * prime + 11) % 127) as f32 - 63.0) * 0.003;
+                bytes.extend_from_slice(&f32_to_f16(val).to_le_bytes());
+            }
+            bytes
+        };
+
+        tensors.push((
+            "token_embd.weight".to_string(),
+            vec![vocab_size as u64, embed_dim as u64],
+            GgmlType::F16,
+            make_f16_matrix(vocab_size, embed_dim, 17),
+        ));
+        tensors.push((
+            "output.weight".to_string(),
+            vec![vocab_size as u64, embed_dim as u64],
+            GgmlType::F16,
+            make_f16_matrix(vocab_size, embed_dim, 29),
+        ));
+
+        let make_i2s = |rows: usize, cols: usize, salt: usize, scale: f32| -> Vec<u8> {
+            let n = rows * cols;
+            let packed_bytes = n / 4;
+            let mut buf = vec![0u8; packed_bytes + 32];
+            for b_idx in 0..(n / 128) {
+                for p in 0..32 {
+                    let c0 = ((b_idx * 128 + p + salt) % 3) as u8;
+                    let c1 = ((b_idx * 128 + p + 32 + salt * 3) % 3) as u8;
+                    let c2 = ((b_idx * 128 + p + 64 + salt * 5) % 3) as u8;
+                    let c3 = ((b_idx * 128 + p + 96 + salt * 7) % 3) as u8;
+                    buf[b_idx * 32 + p] = (c0 << 6) | (c1 << 4) | (c2 << 2) | c3;
+                }
+            }
+            buf[packed_bytes..packed_bytes + 4].copy_from_slice(&scale.to_le_bytes());
+            buf
+        };
+
+        let make_f32_ones = |len: usize| -> Vec<u8> {
+            std::iter::repeat_n(1.0f32, len)
+                .flat_map(|v| v.to_le_bytes())
+                .collect()
+        };
+
+        for l in 0..n_layers {
+            tensors.push((
+                format!("blk.{l}.attn_q.weight"),
+                vec![embed_dim as u64, embed_dim as u64],
+                GgmlType::I2S,
+                make_i2s(embed_dim, embed_dim, l * 13 + 1, 0.015),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_k.weight"),
+                vec![kv_dim as u64, embed_dim as u64],
+                GgmlType::I2S,
+                make_i2s(kv_dim, embed_dim, l * 13 + 2, 0.018),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_v.weight"),
+                vec![kv_dim as u64, embed_dim as u64],
+                GgmlType::I2S,
+                make_i2s(kv_dim, embed_dim, l * 13 + 3, 0.02),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_output.weight"),
+                vec![embed_dim as u64, embed_dim as u64],
+                GgmlType::I2S,
+                make_i2s(embed_dim, embed_dim, l * 13 + 4, 0.015),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_gate.weight"),
+                vec![intermediate as u64, embed_dim as u64],
+                GgmlType::I2S,
+                make_i2s(intermediate, embed_dim, l * 13 + 5, 0.012),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_up.weight"),
+                vec![intermediate as u64, embed_dim as u64],
+                GgmlType::I2S,
+                make_i2s(intermediate, embed_dim, l * 13 + 6, 0.014),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_down.weight"),
+                vec![embed_dim as u64, intermediate as u64],
+                GgmlType::I2S,
+                make_i2s(embed_dim, intermediate, l * 13 + 7, 0.012),
+            ));
+            // Standard LLaMA norms only — no `attn_sub_norm` or `ffn_sub_norm` on Falcon3
+            for norm_name in [
+                format!("blk.{l}.attn_norm.weight"),
+                format!("blk.{l}.ffn_norm.weight"),
+            ] {
+                tensors.push((
+                    norm_name,
+                    vec![embed_dim as u64],
+                    GgmlType::F32,
+                    make_f32_ones(embed_dim),
+                ));
+            }
+        }
+        tensors.push((
+            "output_norm.weight".to_string(),
+            vec![embed_dim as u64],
+            GgmlType::F32,
+            make_f32_ones(embed_dim),
+        ));
+
+        let align_up = |off: usize| -> usize { off.div_ceil(alignment) * alignment };
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x46554747u32.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(meta.len() as u64).to_le_bytes());
+
+        for (k, ty, bytes) in &meta {
+            out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(&ty.to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+
+        let mut rel_offset = 0usize;
+        for (name, shape, ggml_type, data) in &tensors {
+            out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&(shape.len() as u32).to_le_bytes());
+            for &dim in shape.iter().rev() {
+                out.extend_from_slice(&dim.to_le_bytes());
+            }
+            out.extend_from_slice(&(*ggml_type as u32).to_le_bytes());
+            out.extend_from_slice(&(rel_offset as u64).to_le_bytes());
+            rel_offset = align_up(rel_offset + data.len());
+        }
+
+        let data_start = align_up(out.len());
+        out.resize(data_start, 0);
+        for (_, _, _, data) in &tensors {
+            out.extend_from_slice(data);
+            let cur = out.len() - data_start;
+            out.resize(data_start + align_up(cur), 0);
+        }
+        out
+    }
+
+    #[test]
+    fn load_model_falcon3_arch_head_dim_256_untied_f16_and_gpu_cpu_equivalence() {
+        let gguf_bytes = build_mini_falcon3_i2s_gguf_bytes();
+        let mut tmp = tempfile::NamedTempFile::new().expect("temp falcon3 gguf");
+        tmp.write_all(&gguf_bytes).expect("write temp falcon3 gguf");
+        tmp.flush().expect("flush temp falcon3 gguf");
+
+        let path_str = tmp.path().to_str().expect("utf-8 temp path");
+        let mut loaded =
+            load_model(path_str).expect("load_model should succeed on Falcon3-style I2_S GGUF");
+
+        assert_eq!(loaded.config.vocab_size, 128);
+        assert_eq!(loaded.config.head_dim, 256);
+        assert!(loaded.model.embedding_table().is_f16());
+        assert!(!loaded.tokenizer.should_add_bos());
+        assert!(loaded.tokenizer.is_eos_token(11));
+        assert_eq!(
+            loaded
+                .tokenizer
+                .detect_chat_template(loaded.config.model_name.as_deref()),
+            ChatTemplate::Falcon3Role
+        );
+
+        let chat_prompt = loaded
+            .tokenizer
+            .format_chat_user_turn(ChatTemplate::Falcon3Role, "24?");
+        assert_eq!(chat_prompt, "<|user|>\n24?\n<|assistant|>\n");
+        let prompt_ids = loaded
+            .tokenizer
+            .encode(&chat_prompt, loaded.tokenizer.should_add_bos());
+        // Starts directly with `<|user|>` (12), never prepending `<|endoftext|>` (11),
+        // and splits `24` into individual digits `2` (2) and `4` (3) plus `?` (4).
+        assert_eq!(prompt_ids[0], 12);
+        assert!(!prompt_ids.contains(&11));
+        assert!(prompt_ids.windows(3).any(|w| w == [2, 3, 4]));
+        assert!(prompt_ids.contains(&13));
+
+        let mut first_cache = loaded.model.create_kv_cache(64);
+        let first_prefill = loaded
+            .model
+            .forward_cached_last(&prompt_ids, &mut first_cache);
+        assert_eq!(first_prefill.len(), 128);
+        assert!(first_prefill.iter().all(|v| v.is_finite()));
+        let first_decode = loaded.model.forward_cached_last(&[2], &mut first_cache);
+        assert!(first_decode.iter().all(|v| v.is_finite()));
+
+        #[cfg(feature = "gpu")]
+        if loaded.model.is_gpu_resident() {
+            let cpu_backend = crate::compute::detect_cpu_only();
+            loaded.model.set_backend(cpu_backend);
+            assert!(!loaded.model.is_gpu_resident());
+
+            let mut cpu_cache = loaded.model.create_kv_cache(64);
+            let cpu_prefill = loaded
+                .model
+                .forward_cached_last(&prompt_ids, &mut cpu_cache);
+            let prefill_diff = first_prefill
+                .iter()
+                .zip(cpu_prefill.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                prefill_diff < 2e-3,
+                "Falcon3 head_dim=256 untied-F16 GPU/CPU prefill max diff: {prefill_diff}"
+            );
+
+            let cpu_decode = loaded.model.forward_cached_last(&[2], &mut cpu_cache);
+            let decode_diff = first_decode
+                .iter()
+                .zip(cpu_decode.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                decode_diff < 2e-3,
+                "Falcon3 head_dim=256 untied-F16 GPU/CPU decode max diff: {decode_diff}"
             );
         }
 

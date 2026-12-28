@@ -27,11 +27,7 @@ fn main() {
     let config = gguf.model_config().expect("failed to read config");
     println!(
         "  [config] rope_theta={}, n_heads={}, n_kv_heads={}, embed_dim={}, head_dim={}",
-        config.rope_theta,
-        config.n_heads,
-        config.n_kv_heads,
-        config.embedding_dim,
-        config.embedding_dim / config.n_heads
+        config.rope_theta, config.n_heads, config.n_kv_heads, config.embedding_dim, config.head_dim
     );
 
     // === 1. Tokenizer check ===
@@ -52,7 +48,7 @@ fn main() {
         "The capital of France is",
     ];
     for text in test_texts {
-        let tokens = tok.encode(text, true);
+        let tokens = tok.encode(text, tok.should_add_bos());
         let decoded = tok.decode(&tokens);
         println!("  \"{text}\"");
         println!("    tokens: {:?}", tokens);
@@ -64,10 +60,12 @@ fn main() {
 
     // === 2. Ternary distribution check ===
     println!("\n=== Ternary Weight Distribution ===");
+    let mid_layer = config.n_layers / 2;
+    let mid_q_name = format!("blk.{mid_layer}.attn_q.weight");
     let tensor_names = [
         "blk.0.attn_q.weight",
         "blk.0.ffn_gate.weight",
-        "blk.15.attn_q.weight",
+        mid_q_name.as_str(),
     ];
     for name in &tensor_names {
         let (tw, scale) = gguf.load_ternary(name).expect(name);
@@ -142,7 +140,7 @@ fn main() {
     // === 5. Non-cached vs cached generation comparison ===
     println!("\n=== Prompt Forward (non-cached) ===");
     let prompt = "The capital of France is";
-    let prompt_tokens = tok.encode(prompt, true);
+    let prompt_tokens = tok.encode(prompt, tok.should_add_bos());
     println!("  prompt tokens: {:?}", prompt_tokens);
 
     // Non-cached: feed all tokens at once
@@ -212,9 +210,9 @@ fn main() {
 /// This tests whether the model's Q/K projections + our RoPE produce position-dependent scores.
 fn attention_probe(gguf: &GgufFile, loaded: &ternary_rs::loader::LoadedModel) {
     let config = &loaded.config;
-    let embed_dim = config.embedding_dim as usize;
     let n_heads = config.n_heads as usize;
-    let head_dim = embed_dim / n_heads;
+    let head_dim = config.head_dim as usize;
+    let _ = n_heads;
 
     // Load Q and K projections from layer 0
     let (q_w, q_s) = gguf.load_ternary("blk.0.attn_q.weight").expect("q weights");

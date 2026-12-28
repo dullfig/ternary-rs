@@ -49,8 +49,10 @@ enum BpeMode {
 enum PreTokenizerType {
     /// Standard GPT-2 regex: `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ...`
     Gpt2,
-    /// LLaMA3/Falcon3 regex: case-insensitive contractions, 3-digit numbers.
+    /// LLaMA3 regex: case-insensitive contractions, 3-digit numbers.
     Llama3,
+    /// Falcon3 sequence (`Punctuation(Contiguous)` → `ByteLevel` regex → `Digits(individual)`).
+    Falcon3,
 }
 
 /// Detected prompt/chat template style for interactive generation and validation.
@@ -84,6 +86,8 @@ pub struct Tokenizer {
     bos_token_id: u32,
     /// Primary end of sequence token ID.
     eos_token_id: u32,
+    /// Whether prompts should automatically prepend `bos_token_id` by default.
+    add_bos_token: bool,
     /// All recognized end-of-sequence / end-of-turn stop token IDs (e.g. `128001` and `128009` `<|eot_id|>`).
     eos_token_ids: Vec<u32>,
     /// Control / user-defined special tokens matched verbatim before BPE pre-tokenization (longest-first).
@@ -138,8 +142,15 @@ impl Tokenizer {
         let vocab_size = vocab.len();
 
         let pre_type = match pre_str {
-            "llama3" | "falcon3" | "llama-v3" | "llama-bpe" | "smaug-bpe" => {
-                PreTokenizerType::Llama3
+            "falcon3" | "falcon" | "falcon_e" | "falcon-e" => PreTokenizerType::Falcon3,
+            "llama3" | "llama-v3" | "llama-bpe" | "smaug-bpe" => PreTokenizerType::Llama3,
+            "default"
+                if mode == BpeMode::Gpt2
+                    && vocab.iter().any(|t| t == "<|user|>")
+                    && vocab.iter().any(|t| t == "<|assistant|>")
+                    && !vocab.iter().any(|t| t == "<|begin_of_text|>") =>
+            {
+                PreTokenizerType::Falcon3
             }
             "default"
                 if mode == BpeMode::Gpt2 && vocab.iter().any(|t| t == "<|begin_of_text|>") =>
@@ -203,6 +214,14 @@ impl Tokenizer {
             .and_then(|v| v.as_u32())
             .unwrap_or(2);
 
+        // Honor explicit `tokenizer.ggml.add_bos_token` when present; otherwise only prepend
+        // BOS automatically when `bos_token_id != eos_token_id` (Falcon-3 sets both to 11
+        // `<|endoftext|>` and does not prepend BOS by default).
+        let add_bos_token = gguf
+            .get_metadata("tokenizer.ggml.add_bos_token")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(bos_token_id != eos_token_id);
+
         let chat_template_raw = gguf
             .get_metadata("tokenizer.chat_template")
             .and_then(|v| v.as_str())
@@ -218,6 +237,7 @@ impl Tokenizer {
             pre_type,
             &merges,
         )?;
+        tok.add_bos_token = add_bos_token;
         tok.chat_template_raw = chat_template_raw;
         Ok(tok)
     }
@@ -360,6 +380,7 @@ impl Tokenizer {
             byte_to_token,
             bos_token_id,
             eos_token_id,
+            add_bos_token: bos_token_id != eos_token_id,
             eos_token_ids,
             special_tokens,
             chat_template_raw: None,
@@ -377,6 +398,12 @@ impl Tokenizer {
     /// Beginning-of-sequence token ID.
     pub fn bos_token_id(&self) -> u32 {
         self.bos_token_id
+    }
+
+    /// Whether prompts should automatically prepend `bos_token_id` on initial encoding.
+    #[inline]
+    pub fn should_add_bos(&self) -> bool {
+        self.add_bos_token
     }
 
     /// End-of-sequence token ID.
@@ -450,9 +477,14 @@ impl Tokenizer {
                 "<|start_header_id|>user<|end_header_id|>\n\n{}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
                 user_msg.trim()
             ),
-            ChatTemplate::Falcon3Role => format!("<|user|>\n{}\n<|assistant|>\n", user_msg),
+            ChatTemplate::Falcon3Role => {
+                format!("<|user|>\n{}\n<|assistant|>\n", user_msg.trim())
+            }
             ChatTemplate::ChatMl => {
-                format!("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n", user_msg)
+                format!(
+                    "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
+                    user_msg.trim()
+                )
             }
         }
     }
@@ -565,7 +597,7 @@ impl Tokenizer {
         let mut text = String::new();
 
         for &id in tokens {
-            if id == self.bos_token_id || id == self.eos_token_id {
+            if id == self.bos_token_id || self.is_eos_token(id) {
                 continue;
             }
             let token_str = &self.vocab[id as usize];
@@ -661,6 +693,7 @@ impl Tokenizer {
         let words = match self.pre_type {
             PreTokenizerType::Gpt2 => gpt2_pre_tokenize(text),
             PreTokenizerType::Llama3 => llama3_pre_tokenize(text),
+            PreTokenizerType::Falcon3 => falcon3_pre_tokenize(text),
         };
 
         for word in &words {
@@ -694,7 +727,7 @@ impl Tokenizer {
         let mut bytes = Vec::new();
 
         for &id in tokens {
-            if id == self.bos_token_id || id == self.eos_token_id {
+            if id == self.bos_token_id || self.is_eos_token(id) {
                 continue;
             }
             let token_type = self.token_types[id as usize];
@@ -906,11 +939,17 @@ fn gpt2_pre_tokenize(text: &str) -> Vec<String> {
         // Whitespace (including lone spaces not followed by letter/digit/other)
         if chars[i].is_whitespace() {
             let start = i;
-            while i < n && chars[i].is_whitespace() {
-                i += 1;
+            let mut j = i;
+            while j < n && chars[j].is_whitespace() {
+                j += 1;
             }
-            // If followed by non-whitespace, emit all but last whitespace separately
-            // (GPT-2: `\s+(?!\S)|\s+` — trailing whitespace as one group, else split)
+            // GPT-2: `\s+(?!\S)|\s+` — when multiple whitespace chars precede non-whitespace,
+            // emit all but the final space so the final space attaches to the next word.
+            if j < n && j - start > 1 && chars[j - 1] == ' ' {
+                i = j - 1;
+            } else {
+                i = j;
+            }
             let word: String = chars[start..i].iter().collect();
             result.push(word);
             continue;
@@ -1117,6 +1156,128 @@ fn try_contraction_ci(chars: &[char], i: usize) -> Option<(String, usize)> {
         }
     }
     None
+}
+
+// ---------------------------------------------------------------------------
+// Falcon3 pre-tokenization
+// ---------------------------------------------------------------------------
+
+/// HuggingFace `tokenizers` `Punctuation` character predicate (ASCII punctuation/symbols
+/// `33..=47 | 58..=64 | 91..=96 | 123..=126` plus Unicode General Category `P`).
+fn is_falcon3_punctuation(ch: char) -> bool {
+    if ch.is_ascii_punctuation() {
+        return true;
+    }
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x00A1
+            | 0x00A7
+            | 0x00AB
+            | 0x00B6..=0x00B7
+            | 0x00BB
+            | 0x00BF
+            | 0x037E
+            | 0x0387
+            | 0x055A..=0x055F
+            | 0x0589..=0x058A
+            | 0x05BE
+            | 0x05C0
+            | 0x05C3
+            | 0x05C6
+            | 0x05F3..=0x05F4
+            | 0x0609..=0x060A
+            | 0x060C..=0x060D
+            | 0x061B
+            | 0x061E..=0x061F
+            | 0x066A..=0x066D
+            | 0x06D4
+            | 0x2010..=0x2027
+            | 0x2030..=0x205E
+            | 0x2E00..=0x2E52
+            | 0x3001..=0x3003
+            | 0x3008..=0x3011
+            | 0x3014..=0x301F
+            | 0x3030
+            | 0x303D
+            | 0x30A0
+            | 0x30FB
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE52
+            | 0xFE54..=0xFE61
+            | 0xFE63
+            | 0xFE68
+            | 0xFE6A..=0xFE6B
+            | 0xFF01..=0xFF03
+            | 0xFF05..=0xFF0A
+            | 0xFF0C..=0xFF0F
+            | 0xFF1A..=0xFF1B
+            | 0xFF1F..=0xFF20
+            | 0xFF3B..=0xFF3D
+            | 0xFF3F
+            | 0xFF5B
+            | 0xFF5D
+            | 0xFF5F..=0xFF65
+    )
+}
+
+/// Split text using Falcon3's 3-stage `tokenizer.json` pre-tokenizer pipeline:
+/// 1. `Punctuation(Contiguous)` — isolate contiguous runs of ASCII/Unicode punctuation
+/// 2. `ByteLevel(add_prefix_space=false, use_regex=true)` — GPT-2 byte-level regex split
+/// 3. `Digits(individual_digits=true)` — split every numeric digit into its own 1-char token
+fn falcon3_pre_tokenize(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+
+    // Stage 1: Punctuation(Contiguous)
+    let mut stage1 = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((start, first_ch)) = chars.next() {
+        let is_punc = is_falcon3_punctuation(first_ch);
+        let mut end = start + first_ch.len_utf8();
+        while let Some(&(idx, next_ch)) = chars.peek() {
+            if is_falcon3_punctuation(next_ch) == is_punc {
+                end = idx + next_ch.len_utf8();
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        stage1.push((is_punc, &text[start..end]));
+    }
+
+    // Stage 2: ByteLevel regex on non-punctuation segments (punctuation runs are already isolated)
+    // Stage 3: Digits(individual_digits=true)
+    let mut result = Vec::new();
+    for (is_punc, seg) in stage1 {
+        if is_punc {
+            result.push(seg.to_string());
+            continue;
+        }
+        for piece in gpt2_pre_tokenize(seg) {
+            if !piece.chars().any(|c| c.is_numeric()) {
+                result.push(piece);
+                continue;
+            }
+            let mut non_digit_buf = String::new();
+            for ch in piece.chars() {
+                if ch.is_numeric() {
+                    if !non_digit_buf.is_empty() {
+                        result.push(std::mem::take(&mut non_digit_buf));
+                    }
+                    result.push(ch.to_string());
+                } else {
+                    non_digit_buf.push(ch);
+                }
+            }
+            if !non_digit_buf.is_empty() {
+                result.push(non_digit_buf);
+            }
+        }
+    }
+
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -1604,5 +1765,48 @@ mod tests {
             tok_with_tpl.detect_chat_template(Some("bitnet2b")),
             ChatTemplate::BitNetRoleEot
         );
+    }
+
+    #[test]
+    fn falcon3_pretokenize_contiguous_punctuation_and_individual_digits() {
+        let pieces = falcon3_pre_tokenize("What is 24 + 2? Don't wait...");
+        assert_eq!(
+            pieces,
+            vec![
+                "What", " is", " ", "2", "4", " ", "+", " ", "2", "?", " Don", "'", "t", " wait",
+                "..."
+            ]
+        );
+    }
+
+    #[test]
+    fn falcon3_bos_equals_eos_disables_default_add_bos_and_formats_role_prompt() {
+        let mut vocab: Vec<String> = (0..=255u8)
+            .map(|b| gpt2_byte_to_char(b).to_string())
+            .collect();
+        let mut types = vec![TokenType::Normal; vocab.len()];
+
+        let endoftext_id = vocab.len() as u32;
+        vocab.push("<|endoftext|>".to_string());
+        types.push(TokenType::Control);
+        let user_id = vocab.len() as u32;
+        vocab.push("<|user|>".to_string());
+        types.push(TokenType::Control);
+        let assistant_id = vocab.len() as u32;
+        vocab.push("<|assistant|>".to_string());
+        types.push(TokenType::Control);
+
+        // Falcon3 sets both `bos_token_id` and `eos_token_id` to `<|endoftext|>` (11 in real model).
+        let tok =
+            Tokenizer::from_parts_gpt2(vocab, types, endoftext_id, endoftext_id, &[]).unwrap();
+        assert!(!tok.should_add_bos());
+        assert!(tok.is_eos_token(endoftext_id));
+
+        let prompt = tok.format_chat_user_turn(ChatTemplate::Falcon3Role, "Hello!");
+        assert_eq!(prompt, "<|user|>\nHello!\n<|assistant|>\n");
+        let ids = tok.encode(&prompt, tok.should_add_bos());
+        assert_eq!(ids.first().copied(), Some(user_id));
+        assert!(ids.contains(&assistant_id));
+        assert!(!ids.contains(&endoftext_id));
     }
 }

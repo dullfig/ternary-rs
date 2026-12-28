@@ -16,15 +16,15 @@ The result: 16x weight compression (2 bits vs 32), dramatically reduced memory b
 
 ## Features
 
-- **GGUF model loading** — loads BitNet models in GGUF format (TQ1_0, TQ2_0, F16, BF16, F32)
+- **GGUF model loading** — loads BitNet and Falcon-3 1.58-bit models in GGUF format (I2_S, TQ1_0, TQ2_0, F16, BF16, F32)
 - **Two matmul kernels**: I2S (conditional add/sub/skip) and LUT (TL1 lookup table)
-- **Full transformer stack** — embedding, RoPE, GQA attention, SwiGLU FFN, RMSNorm
-- **Tokenizer** — BPE tokenizer from GGUF metadata (no sentencepiece dependency)
+- **Full transformer stack** — embedding, RoPE, GQA attention (`head_dim` up to 256), SwiGLU / ReLU² FFN, RMSNorm
+- **Tokenizer** — SentencePiece, LLaMA-3, and Falcon-3 GPT-2 BPE tokenizers + chat templates from GGUF metadata
 - **Sampler** — temperature, top-k, top-p, repetition penalty
 - **Multi-core SIMD CPU kernels** — AVX-512 (`avx512f` + `avx512bw`), AVX2, and ARM64 NEON kernels over interleaved 128-weight blocks with fused projections and batched prefill
 - **VRAM-resident GPU inference** — WGSL transformer layers and KV cache, one submission per decode step
 - **KV cache and cached generation** — zero-allocation CPU decode workspace and source-`f16` embedding residency
-- **291 tests**, including direct GPU/CPU cached-forward, `load_model` GGUF equivalence, and AVX-512/NEON lane simulators
+- **295 tests**, including direct GPU/CPU cached-forward, BitNet & Falcon-3 `load_model` GGUF equivalence, and AVX-512/NEON lane simulators
 
 ## Quick start
 

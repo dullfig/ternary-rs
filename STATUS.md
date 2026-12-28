@@ -4,10 +4,14 @@ Last verified: 2026-12-27, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
 
 ## Built
 
-- GGUF v3 loading (TQ1_0, TQ2_0, I2S 32-byte scale tail, F32, F16, BF16),
-  tokenizer (including verbatim `<|eot_id|>` / `<|begin_of_text|>` control-token
-  matching, multi-EOS stop IDs, and `tokenizer.chat_template` detection for
-  BitNet `User: ...<|eot_id|>Assistant: `, LLaMA-3, Falcon-3, and ChatML),
+- GGUF v3 loading (TQ1_0, TQ2_0, I2S 32-byte scale tail, F32, F16, BF16;
+  `vocab_size` fallback from `tokenizer.ggml.tokens` / `token_embd.weight` and
+  explicit `head_dim` up to `256` for LLaMA/Falcon-3 GGUFs),
+  tokenizer (including verbatim `<|eot_id|>` / `<|begin_of_text|>` /
+  `<|endoftext|>` / `<|user|>` / `<|assistant|>` control-token matching,
+  multi-EOS stop IDs, `should_add_bos()` suppression when `bos == eos`,
+  3-stage `falcon3` pre-tokenization, and `tokenizer.chat_template` detection
+  for BitNet `User: ...<|eot_id|>Assistant: `, LLaMA-3, Falcon-3, and ChatML),
   sampler, and `load_model()` wiring into the full transformer.
 - F32 activations at layer boundaries; i8 is used only for quantized ternary
   projection inputs. F16 is a **weight-storage** format, never an intermediate
@@ -47,12 +51,16 @@ Last verified: 2026-12-27, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
 
 ## Verification
 
-- `cargo test --release -- --test-threads=1`: **291 passed**.
-- `cargo test --no-default-features --release --lib`: **279 passed**.
+- `cargo test --release -- --test-threads=1`: **295 passed**.
+- `cargo test --no-default-features --release --lib`: **283 passed**.
 - `cargo clippy --lib --bins -- -D warnings`: clean, with and without GPU.
-- End-to-end `load_model()` integration test builds a BitNet-b1.58 GGUF v3 file
-  (`I2_S` 32-byte scale tail, `F16` `token_embd.weight`, sub-norms, `<|eot_id|>`
-  chat template) and verifies GPU-vs-AVX2 cached prefill/decode equivalence.
+- End-to-end `load_model()` integration tests build both a BitNet-b1.58 GGUF v3
+  file (`I2_S` 32-byte scale tail, tied `F16` `token_embd.weight`, sub-norms,
+  `<|eot_id|>` chat template) and a Falcon3-7B-style LLaMA GGUF v3 file
+  (omitted `llama.vocab_size`, `head_dim = 256`, `SiLU` without sub-norms,
+  untied `F16` `token_embd.weight` + `output.weight` chunked at `<= 128 MiB`,
+  `falcon3` pre-tokenizer, `bos == eos == 11` `<|endoftext|>`) and verify
+  GPU-vs-AVX2 cached prefill/decode equivalence.
 - Direct GPU-resident vs AVX2 cached prefill/decode regressions cover both `f32`
   and source-`f16` embeddings, grouped query attention, distinct projection
   scales, sub-norms, RoPE, ReLU², residuals, all-token prefill logits, and
@@ -99,10 +107,12 @@ not used as a proxy for model-level backend selection.
 
 ## Next, in measured-impact order
 
-1. Integrate `device-probe` for measured GPU capabilities/device selection and
+1. Validate and benchmark real `tiiuae/Falcon3-7B-Instruct-1.58bit-GGUF`
+   (`ggml-model-i2_s.gguf`, 3.28 GB) across resident Vulkan and multi-core AVX2.
+2. Integrate `device-probe` for measured GPU capabilities/device selection and
    `vram-heap` for budgeted static weights, KV storage, and reusable workspaces.
    Their wgpu version must match ours; adoption alone is not a speedup claim.
-2. Benchmark `Avx512Backend` and `NeonBackend` directly on AVX-512 (`avx512f` +
+3. Benchmark `Avx512Backend` and `NeonBackend` directly on AVX-512 (`avx512f` +
    `avx512bw`) and ARM64 (`aarch64`) hardware when available.
 
 ## Guardrails

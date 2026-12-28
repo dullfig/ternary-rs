@@ -213,6 +213,8 @@ pub struct ModelConfig {
     pub n_layers: u32,
     pub n_heads: u32,
     pub n_kv_heads: u32,
+    /// Per-head query/key dimension (`{arch}.attention.key_length`, or `blk.0.attn_q.weight` rows / `n_heads`, or `embedding_dim / n_heads`).
+    pub head_dim: u32,
     pub context_length: u32,
     pub intermediate_size: u32,
     pub rope_theta: f32,
@@ -847,20 +849,82 @@ impl GgufFile {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
+        let embedding_dim = get_u32("embedding_length")?;
+        let n_layers = get_u32("block_count")?;
+        let n_heads = get_u32("attention.head_count")?;
+        let n_kv_heads = get_u32("attention.head_count_kv")?;
+        let context_length = get_u32("context_length")?;
+        let intermediate_size = get_u32("feed_forward_length")?;
+        let rope_theta = get_f32("rope.freq_base")?;
+        let rms_norm_eps = get_f32("attention.layer_norm_rms_epsilon")?;
+
+        // Many LLaMA-architecture GGUFs (including Falcon3-7B-Instruct-1.58bit) omit
+        // `{arch}.vocab_size`, deriving it from `tokenizer.ggml.tokens` or `token_embd.weight`.
+        let vocab_key = format!("{arch}.vocab_size");
+        let vocab_size = if let Some(val) = self.metadata.get(&vocab_key) {
+            val.as_u32().ok_or(GgufError::MetadataTypeMismatch {
+                key: vocab_key,
+                expected: "u32",
+            })?
+        } else if let Some(arr) = self
+            .get_metadata("tokenizer.ggml.tokens")
+            .and_then(|v| v.as_array())
+            .filter(|a| !a.is_empty())
+        {
+            arr.len() as u32
+        } else if let Some(rows) = self
+            .tensors
+            .get("token_embd.weight")
+            .and_then(|t| t.shape.first().copied())
+            .filter(|&r| r > 0)
+        {
+            rows as u32
+        } else {
+            return Err(GgufError::MissingMetadata(vocab_key));
+        };
+
+        // Explicit `{arch}.attention.key_length` takes precedence; otherwise infer from
+        // `blk.0.attn_q.weight` rows / `n_heads` (when present) or `embedding_dim / n_heads`.
+        let key_len_key = format!("{arch}.attention.key_length");
+        let head_dim = if let Some(val) = self.metadata.get(&key_len_key) {
+            val.as_u32().ok_or(GgufError::MetadataTypeMismatch {
+                key: key_len_key,
+                expected: "u32",
+            })?
+        } else if let Some(q_rows) = self
+            .tensors
+            .get("blk.0.attn_q.weight")
+            .and_then(|t| t.shape.first().copied())
+            .filter(|&r| n_heads > 0 && r > 0 && r.is_multiple_of(n_heads as usize))
+        {
+            (q_rows / n_heads as usize) as u32
+        } else {
+            embedding_dim / n_heads.max(1)
+        };
+
         Ok(ModelConfig {
-            vocab_size: get_u32("vocab_size")?,
-            embedding_dim: get_u32("embedding_length")?,
-            n_layers: get_u32("block_count")?,
-            n_heads: get_u32("attention.head_count")?,
-            n_kv_heads: get_u32("attention.head_count_kv")?,
-            context_length: get_u32("context_length")?,
-            intermediate_size: get_u32("feed_forward_length")?,
-            rope_theta: get_f32("rope.freq_base")?,
-            rms_norm_eps: get_f32("attention.layer_norm_rms_epsilon")?,
+            vocab_size,
+            embedding_dim,
+            n_layers,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            context_length,
+            intermediate_size,
+            rope_theta,
+            rms_norm_eps,
             rope_type,
             hidden_act,
             model_name,
         })
+    }
+
+    /// Total raw byte footprint of all tensors declared in the GGUF header.
+    pub fn total_tensor_bytes(&self) -> u64 {
+        self.tensors
+            .values()
+            .map(|info| tensor_byte_size(info.ggml_type, info.n_elements, self.alignment) as u64)
+            .sum()
     }
 
     /// All tensor infos.
@@ -1554,9 +1618,44 @@ mod tests {
         assert_eq!(config.n_layers, 22);
         assert_eq!(config.n_heads, 32);
         assert_eq!(config.n_kv_heads, 4);
+        assert_eq!(config.head_dim, 64);
         assert_eq!(config.context_length, 4096);
         assert_eq!(config.intermediate_size, 5632);
         assert!((config.rope_theta - 10000.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn model_config_falcon3_derives_vocab_from_embedding_and_head_dim_256() {
+        let mut b = GgufBuilder::new();
+        b.add_metadata_string("general.architecture", "llama");
+        b.add_metadata_string("general.name", "Falcon3-7B-Instruct-1.58bit");
+        // Omit `llama.vocab_size` — derive from `token_embd.weight` shape `[16, 3072]` (or tokens)
+        b.add_metadata_u32("llama.embedding_length", 3072);
+        b.add_metadata_u32("llama.block_count", 28);
+        b.add_metadata_u32("llama.attention.head_count", 12);
+        b.add_metadata_u32("llama.attention.head_count_kv", 4);
+        b.add_metadata_u32("llama.context_length", 32768);
+        b.add_metadata_u32("llama.feed_forward_length", 23040);
+        b.add_metadata_f32("llama.rope.freq_base", 1_000_042.0);
+        b.add_metadata_f32("llama.attention.layer_norm_rms_epsilon", 1e-6);
+        b.add_tensor(
+            "token_embd.weight",
+            &[16, 8],
+            GgmlType::F16 as u32,
+            vec![0u8; 16 * 8 * 2],
+        );
+        let data = b.build();
+
+        let gguf = GgufFile::open_reader(Cursor::new(data)).unwrap();
+        let config = gguf.model_config().unwrap();
+        assert_eq!(config.vocab_size, 16);
+        assert_eq!(config.embedding_dim, 3072);
+        assert_eq!(config.n_layers, 28);
+        assert_eq!(config.n_heads, 12);
+        assert_eq!(config.n_kv_heads, 4);
+        assert_eq!(config.head_dim, 256);
+        assert_eq!(config.intermediate_size, 23040);
+        assert!((config.rope_theta - 1_000_042.0).abs() < 1.0);
     }
 
     #[test]
