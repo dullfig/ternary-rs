@@ -447,7 +447,7 @@ pub struct TransformerModel {
 }
 
 /// Output projection: either a learned weight matrix or tied to embedding.
-pub enum OutputProjection {
+pub(crate) enum OutputProjection {
     /// Separate learned ternary projection (BitLinear: embed_dim → vocab_size).
     Linear(BitLinear),
     /// Separate learned float projection (embed_dim → vocab_size).
@@ -460,7 +460,8 @@ pub enum OutputProjection {
 
 impl TransformerModel {
     /// Create a transformer model from an `f32` `FloatTensor` embedding and components.
-    pub fn new(
+    #[cfg(test)]
+    pub(crate) fn new(
         embedding: FloatTensor,
         blocks: Vec<TransformerBlock>,
         final_norm: RmsNorm,
@@ -476,7 +477,7 @@ impl TransformerModel {
     }
 
     /// Create a transformer model preserving source `f16` or `f32` embedding storage.
-    pub fn with_embedding_table(
+    pub(crate) fn with_embedding_table(
         embedding: EmbeddingTable,
         blocks: Vec<TransformerBlock>,
         final_norm: RmsNorm,
@@ -603,25 +604,33 @@ impl TransformerModel {
         }
     }
 
-    /// Vocabulary size.
+    /// Return the model vocabulary size (number of logit entries per token).
     #[inline]
     pub fn vocab_size(&self) -> usize {
         self.vocab_size
     }
 
-    /// Embedding dimension.
+    /// Return the hidden state / token embedding dimension.
     #[inline]
     pub fn embed_dim(&self) -> usize {
         self.embed_dim
     }
 
-    /// Select CPU execution for this model and release any GPU-resident state.
-    ///
-    /// Backend changes are deliberately one-way: to enable GPU execution, load
-    /// a new model with `TERNARY_BACKEND=wgpu`. This prevents stale GPU weights
-    /// or execution state from being reused after a live backend transition.
+    /// Switch execution from any GPU-resident pipeline to the fastest detected multi-core CPU SIMD backend,
+    /// releasing resident VRAM weights and workspaces.
+    pub fn use_cpu_backend(&mut self) {
+        #[cfg(feature = "gpu")]
+        {
+            self.set_backend(crate::compute::detect_cpu_only());
+        }
+    }
+
+    /// Select an explicit internal CPU backend and release any GPU-resident state.
     #[cfg(feature = "gpu")]
-    pub fn set_backend(&mut self, backend: std::sync::Arc<dyn crate::compute::ComputeBackend>) {
+    pub(crate) fn set_backend(
+        &mut self,
+        backend: std::sync::Arc<dyn crate::compute::ComputeBackend>,
+    ) {
         self.gpu_runner = None;
         for block in &mut self.blocks {
             block.set_backend(backend.clone());
@@ -634,25 +643,33 @@ impl TransformerModel {
         }
     }
 
-    /// Number of transformer blocks (layers).
+    /// Return the number of stacked transformer decoder blocks.
     #[inline]
     pub fn n_layers(&self) -> usize {
         self.blocks.len()
     }
 
     /// Access the precision-preserving embedding table.
+    #[cfg(test)]
     #[inline]
-    pub fn embedding_table(&self) -> &EmbeddingTable {
+    pub(crate) fn embedding_table(&self) -> &EmbeddingTable {
         &self.embedding
     }
 
     /// Access raw `f32` embedding data when stored in `f32` precision (`None` if stored as `f16`).
+    #[cfg(test)]
     #[inline]
-    pub fn embedding_data(&self) -> Option<&[f32]> {
+    pub(crate) fn embedding_data(&self) -> Option<&[f32]> {
         self.embedding.as_f32_slice()
     }
 
-    /// Look up a single token's `f32` embedding vector (converting on demand if stored as `f16`).
+    /// Look up a single token's `f32` embedding vector of length `embed_dim` (converting on demand if stored as `f16`).
+    ///
+    /// # Arguments
+    /// * `token_id` - vocabulary token index (`< vocab_size`)
+    ///
+    /// # Panics
+    /// Panics if `token_id as usize >= self.vocab_size()`.
     pub fn token_embedding(&self, token_id: u32) -> Vec<f32> {
         let tok = token_id as usize;
         assert!(
@@ -704,7 +721,7 @@ impl TransformerModel {
         }
     }
 
-    /// Whether this model executes via the full VRAM-resident GPU pipeline.
+    /// Return `true` when this model executes through the VRAM-resident `wgpu` pipeline.
     pub fn is_gpu_resident(&self) -> bool {
         #[cfg(feature = "gpu")]
         {
@@ -716,7 +733,15 @@ impl TransformerModel {
         }
     }
 
-    /// Forward pass: token IDs → logits `[seq_len, vocab_size]`.
+    /// Run a stateless forward pass for `tokens` starting at RoPE offset `start_pos`,
+    /// returning flattened `[tokens.len() * vocab_size]` logits.
+    ///
+    /// # Arguments
+    /// * `tokens` - non-empty slice of input token IDs
+    /// * `start_pos` - starting sequence position for Rotary Position Embeddings
+    ///
+    /// # Panics
+    /// Panics if `tokens` is empty or any token ID is `>= vocab_size`.
     pub fn forward(&self, tokens: &[u32], start_pos: usize) -> Vec<f32> {
         let seq_len = tokens.len();
         assert!(seq_len > 0, "must have at least one token");
@@ -740,10 +765,14 @@ impl TransformerModel {
         self.project_logits(&normed, seq_len)
     }
 
-    /// Forward pass returning only the logits for the last token.
+    /// Run a stateless forward pass returning only the final token's `[vocab_size]` logit vector.
     ///
-    /// Avoids computing the expensive `embed_dim → vocab_size` output projection
-    /// for intermediate prompt tokens.
+    /// # Arguments
+    /// * `tokens` - non-empty slice of input token IDs
+    /// * `start_pos` - starting sequence position for Rotary Position Embeddings
+    ///
+    /// # Panics
+    /// Panics if `tokens` is empty or any token ID is `>= vocab_size`.
     pub fn forward_last(&self, tokens: &[u32], start_pos: usize) -> Vec<f32> {
         let seq_len = tokens.len();
         assert!(seq_len > 0, "must have at least one token");
@@ -809,7 +838,14 @@ impl TransformerModel {
         Some(&ws.final_normed[..self.embed_dim])
     }
 
-    /// Forward pass with KV cache returning logits for all new tokens `[seq_len, vocab_size]`.
+    /// Run an incremental forward pass appending `tokens` to `cache`, returning `[tokens.len() * vocab_size]` logits.
+    ///
+    /// # Arguments
+    /// * `tokens` - non-empty slice of new token IDs to append at `cache.seq_len()`
+    /// * `cache` - mutable `ModelKvCache` sized for this model
+    ///
+    /// # Panics
+    /// Panics if `tokens` is empty, any token ID is `>= vocab_size`, or `cache.seq_len() + tokens.len() > cache.max_seq_len()`.
     pub fn forward_cached(&self, tokens: &[u32], cache: &mut ModelKvCache) -> Vec<f32> {
         let seq_len = tokens.len();
         assert!(seq_len > 0, "must have at least one token");
@@ -838,10 +874,15 @@ impl TransformerModel {
         self.project_logits(&normed, seq_len)
     }
 
-    /// Forward pass with KV cache returning logits **only for the last token** `[vocab_size]`.
+    /// Run an incremental forward pass appending `tokens` to `cache` while projecting `[vocab_size]` logits
+    /// only for the final token in `tokens`.
     ///
-    /// Populates the KV cache for every token in `tokens` identically to `forward_cached`,
-    /// while skipping `seq_len - 1` discarded 128K-vocab output projections during prefill.
+    /// # Arguments
+    /// * `tokens` - non-empty slice of new token IDs to append at `cache.seq_len()`
+    /// * `cache` - mutable `ModelKvCache` sized for this model
+    ///
+    /// # Panics
+    /// Panics if `tokens` is empty, any token ID is `>= vocab_size`, or `cache.seq_len() + tokens.len() > cache.max_seq_len()`.
     pub fn forward_cached_last(&self, tokens: &[u32], cache: &mut ModelKvCache) -> Vec<f32> {
         let seq_len = tokens.len();
         assert!(seq_len > 0, "must have at least one token");
@@ -885,14 +926,27 @@ impl TransformerModel {
         hidden
     }
 
-    /// Create a KV cache sized for this model.
+    /// Allocate a `ModelKvCache` configured for this model's layer count and KV head geometry.
+    ///
+    /// # Arguments
+    /// * `max_seq_len` - maximum total sequence positions the cache can store
     pub fn create_kv_cache(&self, max_seq_len: usize) -> ModelKvCache {
         let n_kv_heads = self.blocks[0].attention().n_kv_heads();
         let head_dim = self.blocks[0].attention().head_dim();
         ModelKvCache::new(self.blocks.len(), n_kv_heads, head_dim, max_seq_len)
     }
 
-    /// Generate tokens autoregressively.
+    /// Generate up to `max_tokens` autoregressively from `prompt`, returning the full token sequence (`prompt` + generated tokens).
+    ///
+    /// # Arguments
+    /// * `prompt` - non-empty prompt token ID slice
+    /// * `max_tokens` - maximum number of new completion tokens to generate
+    /// * `sampler_config` - temperature, top-k, top-p, and repetition-penalty settings
+    /// * `seed` - PRNG seed for stochastic sampling
+    /// * `stop_token` - optional EOS token ID that halts generation before being appended
+    ///
+    /// # Panics
+    /// Panics if `prompt` is empty or contains an out-of-range token ID.
     pub fn generate(
         &self,
         prompt: &[u32],

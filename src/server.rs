@@ -139,7 +139,12 @@ pub struct OpenAiServer {
 }
 
 impl OpenAiServer {
-    /// Wrap a loaded `TransformerModel` and `Tokenizer` into an OpenAI-compatible HTTP server.
+    /// Wrap a loaded `TransformerModel` and `Tokenizer` into a thread-safe OpenAI-compatible HTTP server.
+    ///
+    /// # Arguments
+    /// * `model` - loaded transformer model (GPU-resident or CPU SIMD)
+    /// * `tokenizer` - BPE tokenizer paired with `model`
+    /// * `config` - server model ID, context window, default `max_tokens`, and optional API key
     pub fn new(model: TransformerModel, tokenizer: Tokenizer, config: ServerConfig) -> Arc<Self> {
         let created_unix = unix_timestamp_secs();
         let session = EngineSession::new(model, tokenizer, &config);
@@ -150,17 +155,23 @@ impl OpenAiServer {
         })
     }
 
-    /// Canonical model identifier served by `/v1/models`.
+    /// Return the canonical model identifier advertised by `GET /v1/models`.
     pub fn model_id(&self) -> &str {
         &self.config.model_id
     }
 
-    /// Detected or configured `ChatTemplate`.
+    /// Return the active `ChatTemplate` used to format `/v1/chat/completions` conversations.
     pub fn chat_template(&self) -> ChatTemplate {
         self.session.lock().unwrap().chat_template
     }
 
-    /// Run a blocking accept loop on `listener` until an unrecoverable accept error occurs.
+    /// Run a blocking HTTP/1.1 accept loop on `listener` until an unrecoverable socket error occurs.
+    ///
+    /// # Arguments
+    /// * `listener` - bound `TcpListener` accepting client connections
+    ///
+    /// # Errors
+    /// Returns `std::io::Error` if `listener.incoming()` yields an accept failure.
     pub fn serve_blocking(self: &Arc<Self>, listener: TcpListener) -> io::Result<()> {
         for incoming in listener.incoming() {
             match incoming {
@@ -176,8 +187,13 @@ impl OpenAiServer {
         Ok(())
     }
 
-    /// Spawn the server on a background thread bound to `listener`, returning a handle
-    /// with its local `SocketAddr` and clean shutdown method (ideal for tests and embedding).
+    /// Spawn the HTTP/1.1 accept loop on a background thread bound to `listener`, returning a `ServerHandle`.
+    ///
+    /// # Arguments
+    /// * `listener` - bound `TcpListener` (may be bound to port `0` for an ephemeral port)
+    ///
+    /// # Errors
+    /// Returns `std::io::Error` if reading `local_addr()` or configuring non-blocking accept mode fails.
     pub fn spawn(self: &Arc<Self>, listener: TcpListener) -> io::Result<ServerHandle> {
         let addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -1276,7 +1292,7 @@ fn unix_timestamp_secs() -> u64 {
 // ---------------------------------------------------------------------------
 
 /// Escape a UTF-8 string for embedding inside JSON quotes `"..."`.
-pub fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 4);
     for ch in s.chars() {
         match ch {
@@ -1298,7 +1314,7 @@ pub fn json_escape(s: &str) -> String {
 
 /// Minimal DOM representation of a parsed JSON document.
 #[derive(Debug, Clone, PartialEq)]
-pub enum JsonValue {
+pub(crate) enum JsonValue {
     Null,
     Bool(bool),
     Number(f64),
@@ -1308,7 +1324,7 @@ pub enum JsonValue {
 }
 
 impl JsonValue {
-    pub fn get(&self, key: &str) -> Option<&JsonValue> {
+    pub(crate) fn get(&self, key: &str) -> Option<&JsonValue> {
         match self {
             JsonValue::Object(entries) => {
                 entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
@@ -1317,28 +1333,28 @@ impl JsonValue {
         }
     }
 
-    pub fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             JsonValue::String(s) => Some(s.as_str()),
             _ => None,
         }
     }
 
-    pub fn as_bool(&self) -> Option<bool> {
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         match self {
             JsonValue::Bool(b) => Some(*b),
             _ => None,
         }
     }
 
-    pub fn as_f64(&self) -> Option<f64> {
+    pub(crate) fn as_f64(&self) -> Option<f64> {
         match self {
             JsonValue::Number(n) => Some(*n),
             _ => None,
         }
     }
 
-    pub fn as_array(&self) -> Option<&[JsonValue]> {
+    pub(crate) fn as_array(&self) -> Option<&[JsonValue]> {
         match self {
             JsonValue::Array(a) => Some(a.as_slice()),
             _ => None,
@@ -1347,7 +1363,7 @@ impl JsonValue {
 }
 
 /// Parse UTF-8 JSON bytes into a `JsonValue`.
-pub fn parse_json_bytes(bytes: &[u8]) -> Result<JsonValue, String> {
+pub(crate) fn parse_json_bytes(bytes: &[u8]) -> Result<JsonValue, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("request body is not UTF-8: {e}"))?;
     let mut parser = JsonParser {
         bytes: text.as_bytes(),

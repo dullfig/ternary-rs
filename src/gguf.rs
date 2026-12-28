@@ -44,52 +44,76 @@ const TQ1_BLOCK_BYTES: usize = 54;
 // Errors
 // ---------------------------------------------------------------------------
 
-/// Errors that can occur while parsing a GGUF file.
+/// Errors surfaced while opening, parsing, or extracting configuration from a GGUF v3 file.
 #[derive(Debug, Error)]
 pub enum GgufError {
+    /// File header did not start with the little-endian `"GGUF"` magic (`0x46554747`).
     #[error("bad magic number: expected 0x46475547, got 0x{0:08X}")]
     BadMagic(u32),
 
+    /// File header declared a GGUF format version other than v3.
     #[error("unsupported GGUF version: {0} (expected {GGUF_VERSION})")]
     UnsupportedVersion(u32),
 
+    /// Header metadata entry used an unknown GGUF value type tag.
     #[error("invalid metadata value type: {0}")]
     InvalidValueType(u32),
 
+    /// A GGUF string in metadata or tensor headers contained invalid UTF-8 bytes.
     #[error("invalid UTF-8 string in GGUF metadata")]
     InvalidString(#[from] std::string::FromUtf8Error),
 
+    /// A tensor declared a GGML element type code not supported by this engine.
     #[error("unsupported tensor type code: {0}")]
     UnsupportedTensorType(u32),
 
+    /// Tensor rank or element count did not match the expected dimensions.
     #[error("tensor shape mismatch: expected {expected} elements, got {actual}")]
-    TensorShapeMismatch { expected: u64, actual: u64 },
+    TensorShapeMismatch {
+        /// Expected rank or element count.
+        expected: u64,
+        /// Actual rank or element count found in the file.
+        actual: u64,
+    },
 
+    /// Required metadata key or tensor name was absent from the GGUF header.
     #[error("missing metadata key: {0}")]
     MissingMetadata(String),
 
+    /// Metadata key existed, but its value type did not match what was expected.
     #[error("metadata type mismatch for key '{key}': expected {expected}")]
-    MetadataTypeMismatch { key: String, expected: &'static str },
+    MetadataTypeMismatch {
+        /// Metadata key that had the wrong value type.
+        key: String,
+        /// Human-readable expected GGUF value type.
+        expected: &'static str,
+    },
 
+    /// Underlying filesystem or stream I/O failure while reading the GGUF source.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
 
-pub type Result<T> = std::result::Result<T, GgufError>;
+pub(crate) type Result<T> = std::result::Result<T, GgufError>;
 
 // ---------------------------------------------------------------------------
 // GGML tensor types
 // ---------------------------------------------------------------------------
 
-/// Tensor element types supported by GGUF.
+/// Tensor element storage types supported in GGUF v3 files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GgmlType {
+    /// IEEE 754 32-bit single-precision float.
     F32 = 0,
+    /// IEEE 754 16-bit half-precision float.
     F16 = 1,
+    /// 16-bit Brain Floating Point (`bf16`).
     BF16 = 30,
+    /// `llama.cpp` base-3 packed ternary block (`256` weights + `f16` block scale, `54` bytes).
     TQ1_0 = 34,
+    /// `llama.cpp` 2-bit packed ternary block (`256` weights + `f16` block scale, `66` bytes).
     TQ2_0 = 35,
-    /// BitNet.cpp I2_S: 2-bit packed ternary + single per-tensor float scale.
+    /// `BitNet.cpp` `I2_S` 2-bit interleaved ternary matrix + single per-tensor `f32` scale tail.
     I2S = 36,
 }
 
@@ -113,25 +137,39 @@ impl TryFrom<u32> for GgmlType {
 // Metadata values
 // ---------------------------------------------------------------------------
 
-/// A typed metadata value from the GGUF header.
+/// A typed key-value metadata entry stored in a GGUF v3 header.
 #[derive(Debug, Clone)]
 pub enum MetadataValue {
+    /// Unsigned 8-bit integer.
     U8(u8),
+    /// Signed 8-bit integer.
     I8(i8),
+    /// Unsigned 16-bit integer.
     U16(u16),
+    /// Signed 16-bit integer.
     I16(i16),
+    /// Unsigned 32-bit integer.
     U32(u32),
+    /// Signed 32-bit integer.
     I32(i32),
+    /// Unsigned 64-bit integer.
     U64(u64),
+    /// Signed 64-bit integer.
     I64(i64),
+    /// 32-bit floating-point number.
     F32(f32),
+    /// 64-bit floating-point number.
     F64(f64),
+    /// Boolean flag.
     Bool(bool),
+    /// UTF-8 string value.
     String(String),
+    /// Homogeneous array of nested metadata values.
     Array(Vec<MetadataValue>),
 }
 
 impl MetadataValue {
+    /// Return the inner `u32` when this value is `MetadataValue::U32`, or `None` otherwise.
     pub fn as_u32(&self) -> Option<u32> {
         match self {
             MetadataValue::U32(v) => Some(*v),
@@ -139,6 +177,7 @@ impl MetadataValue {
         }
     }
 
+    /// Return the inner `i32` when this value is `MetadataValue::I32`, or `None` otherwise.
     pub fn as_i32(&self) -> Option<i32> {
         match self {
             MetadataValue::I32(v) => Some(*v),
@@ -146,6 +185,7 @@ impl MetadataValue {
         }
     }
 
+    /// Return the inner `u64` when this value is `MetadataValue::U64`, or `None` otherwise.
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             MetadataValue::U64(v) => Some(*v),
@@ -153,6 +193,7 @@ impl MetadataValue {
         }
     }
 
+    /// Return the inner `f32` when this value is `MetadataValue::F32`, or `None` otherwise.
     pub fn as_f32(&self) -> Option<f32> {
         match self {
             MetadataValue::F32(v) => Some(*v),
@@ -160,6 +201,7 @@ impl MetadataValue {
         }
     }
 
+    /// Borrow the inner string slice when this value is `MetadataValue::String`, or `None` otherwise.
     pub fn as_str(&self) -> Option<&str> {
         match self {
             MetadataValue::String(s) => Some(s.as_str()),
@@ -167,6 +209,7 @@ impl MetadataValue {
         }
     }
 
+    /// Return the inner `bool` when this value is `MetadataValue::Bool`, or `None` otherwise.
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             MetadataValue::Bool(v) => Some(*v),
@@ -174,6 +217,7 @@ impl MetadataValue {
         }
     }
 
+    /// Borrow the inner slice when this value is `MetadataValue::Array`, or `None` otherwise.
     pub fn as_array(&self) -> Option<&[MetadataValue]> {
         match self {
             MetadataValue::Array(v) => Some(v.as_slice()),
@@ -186,18 +230,18 @@ impl MetadataValue {
 // Tensor info
 // ---------------------------------------------------------------------------
 
-/// Metadata about a single tensor in the GGUF file.
+/// Header descriptor for one tensor in a GGUF v3 file.
 #[derive(Debug, Clone)]
 pub struct TensorInfo {
-    /// Tensor name (e.g., "blk.0.attn_q.weight").
+    /// Tensor name (e.g., `"blk.0.attn_q.weight"`).
     pub name: String,
-    /// Shape dimensions, outermost first (reversed from GGUF storage order).
+    /// Shape dimensions ordered outermost-first (`[rows, cols]`, reversed from GGUF's innermost-first order).
     pub shape: Vec<usize>,
-    /// Element type.
+    /// Element storage format in the GGUF data section.
     pub ggml_type: GgmlType,
-    /// Byte offset from start of tensor data section.
+    /// Relative byte offset from the start of the GGUF tensor data section.
     pub offset: u64,
-    /// Total number of elements.
+    /// Total element count across all dimensions.
     pub n_elements: u64,
 }
 
@@ -205,27 +249,34 @@ pub struct TensorInfo {
 // Model config
 // ---------------------------------------------------------------------------
 
-/// LLaMA-family hyperparameters extracted from GGUF metadata.
+/// LLaMA/BitNet/Falcon-3 architecture hyperparameters extracted from a GGUF v3 header.
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
+    /// Vocabulary size (`{arch}.vocab_size`, or derived from `tokenizer.ggml.tokens` / `token_embd.weight`).
     pub vocab_size: u32,
+    /// Hidden state / residual stream width (`{arch}.embedding_length`).
     pub embedding_dim: u32,
+    /// Number of stacked decoder blocks (`{arch}.block_count`).
     pub n_layers: u32,
+    /// Number of query attention heads (`{arch}.attention.head_count`).
     pub n_heads: u32,
+    /// Number of key/value attention heads for Grouped Query Attention (`{arch}.attention.head_count_kv`).
     pub n_kv_heads: u32,
-    /// Per-head query/key dimension (`{arch}.attention.key_length`, or `blk.0.attn_q.weight` rows / `n_heads`, or `embedding_dim / n_heads`).
+    /// Per-head query/key dimension (`{arch}.attention.key_length`, `blk.0.attn_q.weight` rows / `n_heads`, or `embedding_dim / n_heads`).
     pub head_dim: u32,
+    /// Maximum trained sequence context length (`{arch}.context_length`).
     pub context_length: u32,
+    /// Gated feed-forward intermediate hidden dimension (`{arch}.feed_forward_length`).
     pub intermediate_size: u32,
+    /// Rotary Position Embedding base frequency theta (`{arch}.rope.freq_base`).
     pub rope_theta: f32,
+    /// RMSNorm epsilon constant (`{arch}.attention.layer_norm_rms_epsilon`).
     pub rms_norm_eps: f32,
-    /// RoPE type: 0 = interleaved (llama.cpp NORM), 2 = halved (NeoX/HF).
-    /// -1 or absent defaults to interleaved.
+    /// RoPE pair layout code (`0` = interleaved NORM, `2` = halved NeoX/HF).
     pub rope_type: i32,
-    /// Hidden activation function name (e.g., "silu", "relu2", "gelu").
-    /// Defaults to "silu" if not specified.
+    /// Feed-forward gate activation name (`"silu"`, `"relu2"`, etc.).
     pub hidden_act: String,
-    /// Model name from `general.name` metadata (e.g., "Falcon3-7B-Instruct-1.58bit").
+    /// Optional human-readable model name from `general.name`.
     pub model_name: Option<String>,
 }
 
@@ -679,11 +730,14 @@ pub struct GgufFile {
 }
 
 impl GgufFile {
-    /// Open and parse a GGUF file from disk.
+    /// Open and parse a GGUF v3 header from a filesystem path without reading tensor weights.
     ///
-    /// This reads only the header, metadata, and tensor info — no tensor data
-    /// is loaded until `load_ternary()` or `load_float()` is called.
-    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+    /// # Arguments
+    /// * `path` - filesystem path to the `.gguf` file
+    ///
+    /// # Errors
+    /// Returns `GgufError` if the file cannot be opened or its header/metadata is malformed.
+    pub fn open<P: AsRef<Path>>(path: P) -> std::result::Result<Self, GgufError> {
         let path = path.as_ref().to_path_buf();
         let file = std::fs::File::open(&path)?;
         let reader = std::io::BufReader::new(file);
@@ -692,8 +746,14 @@ impl GgufFile {
         Ok(gguf)
     }
 
-    /// Parse GGUF from any `Read + Seek` source (enables in-memory testing).
-    pub fn open_reader<R: Read + Seek>(reader: R) -> Result<Self> {
+    /// Parse a GGUF v3 header, metadata map, and tensor directory from any `Read + Seek` stream.
+    ///
+    /// # Arguments
+    /// * `reader` - seekable byte stream positioned at the start of a GGUF v3 header
+    ///
+    /// # Errors
+    /// Returns `GgufError` if magic, version, metadata values, or tensor headers are invalid.
+    pub fn open_reader<R: Read + Seek>(reader: R) -> std::result::Result<Self, GgufError> {
         let mut r = GgufReader::new(reader);
 
         // Header
@@ -780,18 +840,24 @@ impl GgufFile {
         })
     }
 
-    /// All metadata key-value pairs.
+    /// Borrow the complete map of header metadata key-value pairs.
     pub fn metadata(&self) -> &HashMap<String, MetadataValue> {
         &self.metadata
     }
 
-    /// Get a specific metadata value by key.
+    /// Look up a single header metadata entry by exact key name, returning `None` if absent.
+    ///
+    /// # Arguments
+    /// * `key` - GGUF metadata key (e.g., `"general.architecture"`)
     pub fn get_metadata(&self, key: &str) -> Option<&MetadataValue> {
         self.metadata.get(key)
     }
 
-    /// Extract LLaMA model hyperparameters from metadata.
-    pub fn model_config(&self) -> Result<ModelConfig> {
+    /// Extract architecture hyperparameters (`ModelConfig`) from the parsed GGUF header.
+    ///
+    /// # Errors
+    /// Returns `GgufError::MissingMetadata` or `GgufError::MetadataTypeMismatch` when required keys are missing or mistyped.
+    pub fn model_config(&self) -> std::result::Result<ModelConfig, GgufError> {
         // Detect architecture prefix: "llama" or "bitnet-b1.58" etc.
         let arch = self
             .get_metadata("general.architecture")
@@ -927,21 +993,21 @@ impl GgufFile {
             .sum()
     }
 
-    /// All tensor infos.
+    /// Borrow the complete map of tensor header descriptors keyed by tensor name.
     pub fn tensors(&self) -> &HashMap<String, TensorInfo> {
         &self.tensors
     }
 
-    /// Get tensor info by name.
+    /// Look up a tensor header descriptor by tensor name, returning `None` if absent.
+    ///
+    /// # Arguments
+    /// * `name` - GGUF tensor name (e.g., `"token_embd.weight"`)
     pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
         self.tensors.get(name)
     }
 
-    /// Load a ternary tensor (TQ1_0 or TQ2_0) by name.
-    ///
-    /// Returns `(TernaryTensor, weight_scale)` ready for `BitLinear::new()`.
-    /// The tensor is reshaped to (rows, cols) from the stored shape.
-    pub fn load_ternary(&self, name: &str) -> Result<(TernaryTensor, f32)> {
+    /// Load a ternary tensor (TQ1_0, TQ2_0, or I2_S) by name.
+    pub(crate) fn load_ternary(&self, name: &str) -> Result<(TernaryTensor, f32)> {
         let info = self
             .tensors
             .get(name)
@@ -976,7 +1042,7 @@ impl GgufFile {
     }
 
     /// Load a float tensor (F32, F16, or BF16) by name.
-    pub fn load_float(&self, name: &str) -> Result<FloatTensor> {
+    pub(crate) fn load_float(&self, name: &str) -> Result<FloatTensor> {
         let info = self
             .tensors
             .get(name)
@@ -997,7 +1063,7 @@ impl GgufFile {
 
     /// Load a 2D float table (`token_embd.weight` or float `output.weight`) while
     /// preserving `GgmlType::F16` weights as raw `u16` halves instead of expanding to `f32`.
-    pub fn load_embedding_table(&self, name: &str) -> Result<EmbeddingTable> {
+    pub(crate) fn load_embedding_table(&self, name: &str) -> Result<EmbeddingTable> {
         let info = self
             .tensors
             .get(name)
@@ -1018,25 +1084,6 @@ impl GgufFile {
         Ok(table)
     }
 
-    /// Load the first `n` raw bytes of a tensor (for diagnostics).
-    pub fn load_raw_bytes(&self, name: &str, n: usize) -> Result<Vec<u8>> {
-        let info = self
-            .tensors
-            .get(name)
-            .ok_or_else(|| GgufError::MissingMetadata(name.to_string()))?;
-
-        let byte_size = tensor_byte_size(info.ggml_type, info.n_elements, self.alignment);
-        let read_len = n.min(byte_size);
-
-        let abs_offset = self.tensor_data_offset + info.offset;
-        let mut file = std::fs::File::open(&self.path)?;
-        file.seek(SeekFrom::Start(abs_offset))?;
-
-        let mut buf = vec![0u8; read_len];
-        file.read_exact(&mut buf)?;
-        Ok(buf)
-    }
-
     /// Read raw tensor bytes from the file.
     fn read_tensor_data(&self, info: &TensorInfo) -> Result<Vec<u8>> {
         let byte_size = tensor_byte_size(info.ggml_type, info.n_elements, self.alignment);
@@ -1050,14 +1097,10 @@ impl GgufFile {
         Ok(buf)
     }
 
-    /// Read raw tensor bytes (for diagnostic tools that need to try different interpretations).
-    pub fn read_tensor_data_pub(&self, info: &TensorInfo) -> Result<Vec<u8>> {
-        self.read_tensor_data(info)
-    }
-
     /// Load a ternary tensor from an in-memory reader source.
     /// Used for testing when there's no file on disk.
-    pub fn load_ternary_from_reader<R: Read + Seek>(
+    #[cfg(test)]
+    pub(crate) fn load_ternary_from_reader<R: Read + Seek>(
         &self,
         name: &str,
         mut reader: R,
@@ -1091,7 +1134,8 @@ impl GgufFile {
     }
 
     /// Load a float tensor from an in-memory reader source.
-    pub fn load_float_from_reader<R: Read + Seek>(
+    #[cfg(test)]
+    pub(crate) fn load_float_from_reader<R: Read + Seek>(
         &self,
         name: &str,
         mut reader: R,
@@ -1113,7 +1157,8 @@ impl GgufFile {
     }
 
     /// Load a precision-preserving 2D float table from an in-memory reader source.
-    pub fn load_embedding_table_from_reader<R: Read + Seek>(
+    #[cfg(test)]
+    pub(crate) fn load_embedding_table_from_reader<R: Read + Seek>(
         &self,
         name: &str,
         mut reader: R,

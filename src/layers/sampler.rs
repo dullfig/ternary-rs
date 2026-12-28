@@ -40,7 +40,7 @@ impl Default for SamplerConfig {
 }
 
 impl SamplerConfig {
-    /// Greedy (argmax) sampling.
+    /// Construct a deterministic greedy (`temperature = 0.0`, `top_k = 1`) sampling configuration.
     pub fn greedy() -> Self {
         Self {
             temperature: 0.0,
@@ -49,7 +49,11 @@ impl SamplerConfig {
         }
     }
 
-    /// Top-k sampling with temperature.
+    /// Construct a top-k sampling configuration with the given candidate count and temperature.
+    ///
+    /// # Arguments
+    /// * `k` - number of highest-logit candidates to retain (`0` disables top-k filtering)
+    /// * `temperature` - logit scaling temperature (`0.0` selects greedy argmax)
     pub fn top_k(k: usize, temperature: f32) -> Self {
         Self {
             temperature,
@@ -58,7 +62,11 @@ impl SamplerConfig {
         }
     }
 
-    /// Top-p (nucleus) sampling with temperature.
+    /// Construct a top-p (nucleus) sampling configuration with cumulative threshold `p` and `temperature`.
+    ///
+    /// # Arguments
+    /// * `p` - cumulative probability cutoff in `(0.0, 1.0]`
+    /// * `temperature` - logit scaling temperature (`0.0` selects greedy argmax)
     pub fn top_p(p: f32, temperature: f32) -> Self {
         Self {
             temperature,
@@ -68,7 +76,7 @@ impl SamplerConfig {
     }
 }
 
-/// A token sampler that converts logits into token IDs.
+/// Stateful token sampler with an internal `xorshift64` PRNG and repetition-penalty ring buffer.
 pub struct Sampler {
     config: SamplerConfig,
     /// Simple xorshift64 RNG state.
@@ -78,7 +86,11 @@ pub struct Sampler {
 }
 
 impl Sampler {
-    /// Create a sampler with the given config and RNG seed.
+    /// Create a token sampler from `config` and an initial PRNG `seed`.
+    ///
+    /// # Arguments
+    /// * `config` - temperature, top-k, top-p, and repetition-penalty settings
+    /// * `seed` - 64-bit PRNG seed (`0` is mapped to `1`)
     pub fn new(config: SamplerConfig, seed: u64) -> Self {
         Self {
             config,
@@ -87,15 +99,18 @@ impl Sampler {
         }
     }
 
-    /// Create a greedy (deterministic) sampler.
+    /// Create a deterministic greedy (argmax) sampler.
     pub fn greedy() -> Self {
         Self::new(SamplerConfig::greedy(), 1)
     }
 
-    /// Sample a token ID from the logit vector.
+    /// Sample the next token ID from a raw `[vocab_size]` logit slice and record it in the repetition window.
     ///
-    /// `logits`: raw logit scores, one per vocabulary entry.
-    /// Returns the selected token ID.
+    /// # Arguments
+    /// * `logits` - non-empty raw logit scores across the vocabulary
+    ///
+    /// # Panics
+    /// Panics if `logits` is empty.
     pub fn sample(&mut self, logits: &[f32]) -> u32 {
         assert!(!logits.is_empty(), "logits must not be empty");
 
@@ -187,7 +202,13 @@ impl Sampler {
         }
     }
 
-    /// Sample and also return the probability of the chosen token.
+    /// Sample a token ID from `logits` and also return its post-temperature softmax probability.
+    ///
+    /// # Arguments
+    /// * `logits` - non-empty raw logit scores across the vocabulary
+    ///
+    /// # Panics
+    /// Panics if `logits` is empty.
     pub fn sample_with_prob(&mut self, logits: &[f32]) -> (u32, f32) {
         assert!(!logits.is_empty());
 

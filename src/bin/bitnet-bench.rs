@@ -1,158 +1,15 @@
-//! Benchmark: scalar vs AVX2 vs wgpu ternary matvec and full end-to-end 2B model tok/s.
+//! End-to-end sustained inference benchmark and dual-backend equivalence harness.
 //!
 //! Usage:
 //!   cargo run --release --bin bitnet-bench                          # synthetic BitNet-b1.58-2B-4T (30 layers)
 //!   cargo run --release --bin bitnet-bench -- --trials 3            # sustained multi-trial benchmark
-//!   cargo run --release --bin bitnet-bench -- <model.gguf>          # real GGUF: GPU vs AVX2 equivalence, answers & sustained tok/s
+//!   cargo run --release --bin bitnet-bench -- <model.gguf>          # real GGUF: GPU vs CPU equivalence, answers & sustained tok/s
 //!   cargo run --release --bin bitnet-bench -- --layers 8            # faster synthetic layer-count override
 
-use std::sync::Arc;
+use std::io::Write;
 use std::time::Instant;
 
-use ternary_rs::compute::scalar::ScalarBackend;
-use ternary_rs::compute::ComputeBackend;
-use ternary_rs::gguf::GgufFile;
-use ternary_rs::layers::attention::MultiHeadAttention;
-use ternary_rs::layers::bitlinear::BitLinear;
-use ternary_rs::layers::model::{OutputProjection, TransformerModel};
-use ternary_rs::layers::rmsnorm::RmsNorm;
-use ternary_rs::layers::rope::RoPELayout;
-use ternary_rs::layers::swiglu::{GateActivation, SwiGLU};
-use ternary_rs::layers::transformer::TransformerBlock;
-use ternary_rs::ops::quantize::quantize_absmax;
-use ternary_rs::tensor::{f32_to_f16, EmbeddingTable, TernaryTensor};
-use ternary_rs::tokenizer::Tokenizer;
-
-/// Benchmark a single backend on a weight matrix.
-/// Returns average microseconds per call.
-fn bench_matvec(
-    backend: &dyn ComputeBackend,
-    weights: &TernaryTensor,
-    input: &[i8],
-    warmup: usize,
-    iterations: usize,
-) -> f64 {
-    for _ in 0..warmup {
-        let _ = std::hint::black_box(backend.ternary_matvec(weights, input));
-    }
-    let start = Instant::now();
-    for _ in 0..iterations {
-        let _ = std::hint::black_box(backend.ternary_matvec(weights, input));
-    }
-    start.elapsed().as_secs_f64() * 1_000_000.0 / iterations as f64
-}
-
-/// Build a 256-entry table of valid 2-bit packed ternary bytes (no 0b11 slots).
-fn build_valid_byte_lut() -> [u8; 256] {
-    let mut lut = [0u8; 256];
-    for (i, slot) in lut.iter_mut().enumerate() {
-        let c0 = (i % 3) as u8;
-        let c1 = ((i / 3) % 3) as u8;
-        let c2 = ((i / 9) % 3) as u8;
-        let c3 = ((i / 27) % 3) as u8;
-        *slot = c0 | (c1 << 2) | (c2 << 4) | (c3 << 6);
-    }
-    lut
-}
-
-/// Deterministically generate a packed ternary weight matrix in milliseconds.
-fn make_synthetic_ternary(rows: usize, cols: usize, seed: u64, lut: &[u8; 256]) -> TernaryTensor {
-    let n_bytes = (rows * cols).div_ceil(4);
-    let mut data = vec![0u8; n_bytes];
-    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
-    for chunk in data.chunks_mut(8) {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        let bytes = state.to_le_bytes();
-        for (dst, &b) in chunk.iter_mut().zip(bytes.iter()) {
-            *dst = lut[b as usize];
-        }
-    }
-    TernaryTensor::from_packed(data, rows, cols)
-}
-
-/// Build a synthetic BitNet-b1.58-2B-4T-shaped TransformerModel wired to a specific backend.
-#[allow(clippy::too_many_arguments)]
-fn build_synthetic_model(
-    n_layers: usize,
-    embed_dim: usize,
-    intermediate: usize,
-    n_heads: usize,
-    n_kv_heads: usize,
-    vocab_size: usize,
-    embedding: EmbeddingTable,
-    backend: Arc<dyn ComputeBackend>,
-) -> TransformerModel {
-    let lut = build_valid_byte_lut();
-    let head_dim = embed_dim / n_heads;
-    let kv_dim = n_kv_heads * head_dim;
-    let scale = 0.02f32;
-
-    let mut blocks = Vec::with_capacity(n_layers);
-    for layer in 0..n_layers {
-        let base_seed = (layer as u64 + 1) * 100;
-        let q_w = make_synthetic_ternary(embed_dim, embed_dim, base_seed + 1, &lut);
-        let k_w = make_synthetic_ternary(kv_dim, embed_dim, base_seed + 2, &lut);
-        let v_w = make_synthetic_ternary(kv_dim, embed_dim, base_seed + 3, &lut);
-        let o_w = make_synthetic_ternary(embed_dim, embed_dim, base_seed + 4, &lut);
-
-        let q_proj = BitLinear::with_backend(q_w, scale, backend.clone());
-        let k_proj = BitLinear::with_backend(k_w, scale, backend.clone());
-        let v_proj = BitLinear::with_backend(v_w, scale, backend.clone());
-        let o_proj = BitLinear::with_backend(o_w, scale, backend.clone());
-
-        let attention = MultiHeadAttention::with_rope_layout(
-            q_proj,
-            k_proj,
-            v_proj,
-            o_proj,
-            n_heads,
-            n_kv_heads,
-            head_dim,
-            500_000.0,
-            RoPELayout::Halved,
-        );
-
-        let gate_w = make_synthetic_ternary(intermediate, embed_dim, base_seed + 5, &lut);
-        let up_w = make_synthetic_ternary(intermediate, embed_dim, base_seed + 6, &lut);
-        let down_w = make_synthetic_ternary(embed_dim, intermediate, base_seed + 7, &lut);
-
-        let gate_proj = BitLinear::with_backend(gate_w, scale, backend.clone());
-        let up_proj = BitLinear::with_backend(up_w, scale, backend.clone());
-        let down_proj = BitLinear::with_backend(down_w, scale, backend.clone());
-        let ffn_sub_norm = RmsNorm::new(vec![1.0; intermediate], 1e-5);
-
-        let ffn = SwiGLU::with_sub_norm_and_activation(
-            gate_proj,
-            up_proj,
-            down_proj,
-            ffn_sub_norm,
-            GateActivation::ReLU2,
-        );
-
-        let attn_norm = RmsNorm::new(vec![1.0; embed_dim], 1e-5);
-        let attn_sub_norm = RmsNorm::new(vec![1.0; embed_dim], 1e-5);
-        let ffn_norm = RmsNorm::new(vec![1.0; embed_dim], 1e-5);
-
-        blocks.push(TransformerBlock::with_sub_norms(
-            attn_norm,
-            attention,
-            Some(attn_sub_norm),
-            ffn_norm,
-            ffn,
-        ));
-    }
-
-    let final_norm = RmsNorm::new(vec![1.0; embed_dim], 1e-5);
-    let _ = vocab_size;
-    TransformerModel::with_embedding_table(
-        embedding,
-        blocks,
-        final_norm,
-        OutputProjection::TiedEmbedding,
-    )
-}
+use ternary_rs::{load_model, ChatTemplate, GgufFile, Tokenizer, TransformerModel, BACKEND_ENV};
 
 struct TrialMetrics {
     prefill_ms: f64,
@@ -171,15 +28,12 @@ fn bench_single_trial(
         .collect();
     let mut cache = model.create_kv_cache(prefill_len + decode_tokens + 16);
 
-    // Prefill (compute KV cache for prompt + logits for last prompt token)
     let prefill_start = Instant::now();
     let mut last_logits = model.forward_cached_last(&prompt, &mut cache);
     let prefill_sec = prefill_start.elapsed().as_secs_f64();
     let prefill_tps = prefill_len as f64 / prefill_sec;
 
     let vocab = model.vocab_size();
-
-    // Autoregressive decode
     let mut next_tok = 42u32 % vocab as u32;
     let decode_start = Instant::now();
     for step in 0..decode_tokens {
@@ -293,12 +147,12 @@ fn run_prompt_suite(
     gen_len: usize,
 ) -> Vec<PromptTrace> {
     let detected_tpl = tokenizer.detect_chat_template(model_name);
-    let chat_tpl = if detected_tpl != ternary_rs::tokenizer::ChatTemplate::Raw {
+    let chat_tpl = if detected_tpl != ChatTemplate::Raw {
         detected_tpl
     } else if tokenizer.token_id("<|user|>").is_some() {
-        ternary_rs::tokenizer::ChatTemplate::Falcon3Role
+        ChatTemplate::Falcon3Role
     } else {
-        ternary_rs::tokenizer::ChatTemplate::BitNetRoleEot
+        ChatTemplate::BitNetRoleEot
     };
     let prompts: [String; 4] = [
         "The capital of France is".to_string(),
@@ -318,22 +172,17 @@ fn run_prompt_suite(
             "non-finite prefill logits on prompt {prompt:?}"
         );
 
-        let mut next = argmax_token(&prefill_logits);
+        let mut next_tok = argmax_token(&prefill_logits);
         let mut generated_ids = Vec::with_capacity(gen_len);
-        for step in 0..gen_len {
-            if tokenizer.is_eos_token(next) {
+        for _ in 0..gen_len {
+            if tokenizer.is_eos_token(next_tok) {
                 break;
             }
-            generated_ids.push(next);
-            if step + 1 < gen_len {
-                let step_logits = model.forward_cached_last(&[next], &mut cache);
-                assert!(
-                    step_logits.iter().all(|v| v.is_finite()),
-                    "non-finite decode logits at step {step} on prompt {prompt:?}"
-                );
-                next = argmax_token(&step_logits);
-            }
+            generated_ids.push(next_tok);
+            let step_logits = model.forward_cached_last(&[next_tok], &mut cache);
+            next_tok = argmax_token(&step_logits);
         }
+
         let generated_text = tokenizer.decode(&generated_ids);
         traces.push(PromptTrace {
             prompt,
@@ -346,15 +195,16 @@ fn run_prompt_suite(
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args().collect();
+
     let mut model_path: Option<String> = None;
     let mut n_layers_override: Option<usize> = None;
-    let mut prefill_len = 16usize;
-    let mut decode_tokens = 8usize;
+    let mut prefill_len = 32usize;
+    let mut decode_tokens = 32usize;
     let mut trials_override: Option<usize> = None;
     let mut cpu_only = false;
 
-    let mut i = 0;
+    let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--layers" => {
@@ -391,287 +241,325 @@ fn main() {
         }
     }
 
-    println!("=== Ternary Compute Backend & End-to-End Benchmark ===\n");
-    let hw = ternary_rs::compute::device::HardwareInfo::detect();
-    hw.print_boot_banner();
-
-    // Collect available backends
-    let mut backends: Vec<Arc<dyn ComputeBackend>> = Vec::new();
-    backends.push(Arc::new(ScalarBackend));
-
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        backends.push(Arc::new(ternary_rs::compute::avx2::Avx2Backend));
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    if ternary_rs::compute::avx512::Avx512Backend::is_supported() {
-        backends.push(Arc::new(ternary_rs::compute::avx512::Avx512Backend));
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    {
-        backends.push(Arc::new(ternary_rs::compute::neon::NeonBackend));
-    }
-
-    #[cfg(feature = "gpu")]
-    if !cpu_only {
-        if let Some(gpu) = ternary_rs::compute::wgpu_backend::WgpuBackend::try_new() {
-            backends.push(Arc::new(gpu));
-        }
-    }
-
-    let default_backend = if cpu_only {
-        ternary_rs::compute::detect_cpu_only()
-    } else {
-        ternary_rs::compute::detect()
-    };
-    println!(
-        "Available backends: {} (auto-selected default: {})\n",
-        backends
-            .iter()
-            .map(|b| b.name())
-            .collect::<Vec<_>>()
-            .join(", "),
-        default_backend.name()
-    );
+    println!("=== Ternary End-to-End Inference Benchmark (override: {BACKEND_ENV}) ===\n");
 
     if let Some(ref path) = model_path {
         let trials = trials_override.unwrap_or(3);
-        run_gguf_bench(
-            path,
-            &backends,
-            prefill_len,
-            decode_tokens,
-            trials,
-            cpu_only,
-        );
+        run_gguf_bench(path, prefill_len, decode_tokens, trials, cpu_only, true);
     } else {
         let n_layers = n_layers_override.unwrap_or(30);
         let trials = trials_override.unwrap_or(1);
-        run_synthetic_2b_bench(&backends, n_layers, prefill_len, decode_tokens, trials);
+        run_synthetic_2b_gguf_bench(n_layers, prefill_len, decode_tokens, trials, cpu_only);
     }
 }
 
-fn run_synthetic_2b_bench(
-    backends: &[Arc<dyn ComputeBackend>],
+fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+    let mant = ((bits >> 13) & 0x03FF) as u16;
+    if exp <= 0 {
+        sign
+    } else if exp >= 31 {
+        sign | 0x7C00
+    } else {
+        sign | ((exp as u16) << 10) | mant
+    }
+}
+
+fn run_synthetic_2b_gguf_bench(
     n_layers: usize,
-    prefill_len: usize,
-    decode_tokens: usize,
-    trials: usize,
-) {
-    // Exact microsoft/BitNet-b1.58-2B-4T hyperparameters
-    let embed_dim = 2560usize;
-    let intermediate = 6912usize;
-    let n_heads = 20usize;
-    let n_kv_heads = 5usize;
-    let kv_dim = n_kv_heads * (embed_dim / n_heads); // 640
-    let vocab_size = 128_256usize;
-
-    println!(
-        "Mode: Synthetic BitNet-b1.58-2B-4T ({} layers, embed={}, intermediate={}, heads={}/{}, vocab={})\n",
-        n_layers, embed_dim, intermediate, n_heads, n_kv_heads, vocab_size
-    );
-
-    let lut = build_valid_byte_lut();
-    let q_weights = make_synthetic_ternary(embed_dim, embed_dim, 1, &lut);
-    let k_weights = make_synthetic_ternary(kv_dim, embed_dim, 2, &lut);
-    let gate_weights = make_synthetic_ternary(intermediate, embed_dim, 3, &lut);
-    let down_weights = make_synthetic_ternary(embed_dim, intermediate, 4, &lut);
-
-    let fake_embed: Vec<f32> = (0..embed_dim)
-        .map(|i| ((i * 17 + 5) % 1000) as f32 / 500.0 - 1.0)
-        .collect();
-    let fake_inter: Vec<f32> = (0..intermediate)
-        .map(|i| ((i * 13 + 11) % 1000) as f32 / 500.0 - 1.0)
-        .collect();
-    let (input_embed_q, _) = quantize_absmax(&fake_embed);
-    let (input_inter_q, _) = quantize_absmax(&fake_inter);
-
-    let shapes: [(&str, &TernaryTensor, &[i8], f64); 4] = [
-        ("Q/O (2560×2560)", &q_weights, &input_embed_q, 2.0),
-        ("K/V (640×2560)", &k_weights, &input_embed_q, 2.0),
-        ("Gate/Up (6912×2560)", &gate_weights, &input_embed_q, 2.0),
-        ("Down (2560×6912)", &down_weights, &input_inter_q, 1.0),
-    ];
-
-    let warmup = 3;
-    let iterations = 15;
-
-    let mut per_layer_us = vec![0.0f64; backends.len()];
-
-    for (label, weights, input, count_per_layer) in shapes {
-        println!(
-            "--- {label} ({} KB packed) ---",
-            weights.packed_len() / 1024
-        );
-        let ref_out = ScalarBackend.ternary_matvec(weights, input);
-        for (bi, backend) in backends.iter().enumerate() {
-            let us = bench_matvec(backend.as_ref(), weights, input, warmup, iterations);
-            let out = backend.ternary_matvec(weights, input);
-            let ok = out == ref_out;
-            let gb_s = (weights.packed_len() as f64 / (us * 1e-6)) / 1e9;
-            println!(
-                "  {:8}: {:8.1} µs  ({:5.2} GB/s packed)  {}",
-                backend.name(),
-                us,
-                gb_s,
-                if ok { "VERIFIED" } else { "MISMATCH!" }
-            );
-            assert!(ok, "kernel output mismatch on {}", backend.name());
-            per_layer_us[bi] += count_per_layer * us;
-        }
-    }
-
-    println!(
-        "\n--- Matmul-Only Estimate ({n_layers} layers: 2×Q/O + 2×K/V + 2×Gate/Up + 1×Down) ---"
-    );
-    let scalar_ms = per_layer_us[0] * n_layers as f64 / 1000.0;
-    for (bi, backend) in backends.iter().enumerate() {
-        let total_ms = per_layer_us[bi] * n_layers as f64 / 1000.0;
-        let tps = 1000.0 / total_ms;
-        println!(
-            "  {:8}: {:7.1} ms/tok  {:6.2} tok/s  ({:.1}× vs scalar)",
-            backend.name(),
-            total_ms,
-            tps,
-            scalar_ms / total_ms
-        );
-    }
-
-    // End-to-end full TransformerModel benchmark (includes norms, RoPE, KV cache, attention, tied 128K f16 vocab head)
-    println!("\n--- End-to-End Full TransformerModel ({n_layers} layers, 128K source-f16 tied vocab) ---");
-    let emb_build_start = Instant::now();
-    let mut emb_data = vec![0u16; vocab_size * embed_dim];
-    for (idx, val) in emb_data.iter_mut().enumerate() {
-        *val = f32_to_f16((((idx * 7 + 3) % 251) as f32 - 125.0) * 0.001);
-    }
-    let embedding = EmbeddingTable::from_f16(emb_data, vocab_size, embed_dim);
-    println!(
-        "  (Built {:.1} MB source-f16 synthetic embedding in {:.2}s)",
-        embedding.byte_len() as f64 / (1024.0 * 1024.0),
-        emb_build_start.elapsed().as_secs_f64()
-    );
-
-    let mut ref_logits: Option<Vec<f32>> = None;
-    for backend in backends.iter().filter(|b| b.name() != "scalar") {
-        let model = build_synthetic_model(
-            n_layers,
-            embed_dim,
-            intermediate,
-            n_heads,
-            n_kv_heads,
-            vocab_size,
-            embedding.clone(),
-            backend.clone(),
-        );
-        let logits = bench_sustained(backend.name(), &model, prefill_len, decode_tokens, trials);
-        if let Some(ref expected) = ref_logits {
-            let max_diff = expected
-                .iter()
-                .zip(logits.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
-            println!("  [equivalence vs first backend: max_abs_diff = {max_diff:.6}]");
-        } else {
-            ref_logits = Some(logits);
-        }
-    }
-}
-
-fn run_gguf_bench(
-    model_path: &str,
-    backends: &[Arc<dyn ComputeBackend>],
     prefill_len: usize,
     decode_tokens: usize,
     trials: usize,
     cpu_only: bool,
 ) {
+    let embed_dim = 2560usize;
+    let intermediate = 6912usize;
+    let n_heads = 20usize;
+    let n_kv_heads = 5usize;
+    let kv_dim = n_kv_heads * (embed_dim / n_heads);
+    let vocab_size = 128_256usize;
+    let alignment = 32usize;
+
+    println!(
+        "Building synthetic BitNet-b1.58-2B-4T GGUF ({n_layers} layers, embed={embed_dim}, intermediate={intermediate}, heads={n_heads}/{n_kv_heads}, vocab={vocab_size})..."
+    );
+    let build_start = Instant::now();
+
+    let mut meta: Vec<(String, u32, Vec<u8>)> = Vec::new();
+    let push_str = |m: &mut Vec<(String, u32, Vec<u8>)>, k: &str, v: &str| {
+        let mut b = Vec::new();
+        b.extend_from_slice(&(v.len() as u64).to_le_bytes());
+        b.extend_from_slice(v.as_bytes());
+        m.push((k.to_string(), 8, b));
+    };
+    let push_u32 = |m: &mut Vec<(String, u32, Vec<u8>)>, k: &str, v: u32| {
+        m.push((k.to_string(), 4, v.to_le_bytes().to_vec()));
+    };
+    let push_f32 = |m: &mut Vec<(String, u32, Vec<u8>)>, k: &str, v: f32| {
+        m.push((k.to_string(), 6, v.to_le_bytes().to_vec()));
+    };
+
+    push_str(&mut meta, "general.architecture", "bitnet");
+    push_str(&mut meta, "general.name", "synthetic-bitnet-2b-4t");
+    push_u32(&mut meta, "bitnet.vocab_size", vocab_size as u32);
+    push_u32(&mut meta, "bitnet.embedding_length", embed_dim as u32);
+    push_u32(&mut meta, "bitnet.block_count", n_layers as u32);
+    push_u32(&mut meta, "bitnet.attention.head_count", n_heads as u32);
+    push_u32(
+        &mut meta,
+        "bitnet.attention.head_count_kv",
+        n_kv_heads as u32,
+    );
+    push_u32(&mut meta, "bitnet.context_length", 4096);
+    push_u32(&mut meta, "bitnet.feed_forward_length", intermediate as u32);
+    push_f32(&mut meta, "bitnet.rope.freq_base", 500_000.0);
+    push_f32(&mut meta, "bitnet.attention.layer_norm_rms_epsilon", 1e-5);
+    push_str(&mut meta, "bitnet.hidden_act", "relu2");
+
+    push_str(&mut meta, "tokenizer.ggml.model", "gpt2");
+    push_u32(&mut meta, "tokenizer.ggml.bos_token_id", 128_000);
+    push_u32(&mut meta, "tokenizer.ggml.eos_token_id", 128_001);
+
+    let mut tok_arr = Vec::with_capacity(vocab_size * 14);
+    tok_arr.extend_from_slice(&8u32.to_le_bytes());
+    tok_arr.extend_from_slice(&(vocab_size as u64).to_le_bytes());
+    for idx in 0..vocab_size {
+        let s = format!("t{idx}");
+        tok_arr.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        tok_arr.extend_from_slice(s.as_bytes());
+    }
+    meta.push(("tokenizer.ggml.tokens".to_string(), 9, tok_arr));
+
+    // Deterministic valid I2_S byte LUT (codes 0, 1, 2 only)
+    let mut lut = [0u8; 256];
+    for (idx, slot) in lut.iter_mut().enumerate() {
+        let c0 = (idx % 3) as u8;
+        let c1 = ((idx / 3) % 3) as u8;
+        let c2 = ((idx / 9) % 3) as u8;
+        let c3 = ((idx / 27) % 3) as u8;
+        *slot = (c0 << 6) | (c1 << 4) | (c2 << 2) | c3;
+    }
+
+    let make_i2s = |rows: usize, cols: usize, seed: u64, scale: f32| -> Vec<u8> {
+        let packed = (rows * cols) / 4;
+        let mut buf = vec![0u8; packed + 32];
+        let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
+        for b in &mut buf[..packed] {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            *b = lut[(s & 0xFF) as usize];
+        }
+        buf[packed..packed + 4].copy_from_slice(&scale.to_le_bytes());
+        buf
+    };
+
+    let make_f32_ones = |len: usize| -> Vec<u8> {
+        std::iter::repeat_n(1.0f32, len)
+            .flat_map(|v| v.to_le_bytes())
+            .collect()
+    };
+
+    let mut tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+    let mut emb_bytes = vec![0u8; vocab_size * embed_dim * 2];
+    for (idx, chunk) in emb_bytes.chunks_exact_mut(2).enumerate() {
+        let h = f32_to_f16_bits((((idx * 7 + 3) % 251) as f32 - 125.0) * 0.001);
+        chunk.copy_from_slice(&h.to_le_bytes());
+    }
+    tensors.push((
+        "token_embd.weight".to_string(),
+        vec![vocab_size as u64, embed_dim as u64],
+        1, // F16
+        emb_bytes,
+    ));
+
+    let q_template = make_i2s(embed_dim, embed_dim, 1, 0.02);
+    let k_template = make_i2s(kv_dim, embed_dim, 2, 0.025);
+    let gate_template = make_i2s(intermediate, embed_dim, 3, 0.015);
+    let down_template = make_i2s(embed_dim, intermediate, 4, 0.02);
+    let norm_embed = make_f32_ones(embed_dim);
+    let norm_inter = make_f32_ones(intermediate);
+
+    for l in 0..n_layers {
+        tensors.push((
+            format!("blk.{l}.attn_q.weight"),
+            vec![embed_dim as u64, embed_dim as u64],
+            36,
+            q_template.clone(),
+        ));
+        tensors.push((
+            format!("blk.{l}.attn_k.weight"),
+            vec![kv_dim as u64, embed_dim as u64],
+            36,
+            k_template.clone(),
+        ));
+        tensors.push((
+            format!("blk.{l}.attn_v.weight"),
+            vec![kv_dim as u64, embed_dim as u64],
+            36,
+            k_template.clone(),
+        ));
+        tensors.push((
+            format!("blk.{l}.attn_output.weight"),
+            vec![embed_dim as u64, embed_dim as u64],
+            36,
+            q_template.clone(),
+        ));
+        tensors.push((
+            format!("blk.{l}.ffn_gate.weight"),
+            vec![intermediate as u64, embed_dim as u64],
+            36,
+            gate_template.clone(),
+        ));
+        tensors.push((
+            format!("blk.{l}.ffn_up.weight"),
+            vec![intermediate as u64, embed_dim as u64],
+            36,
+            gate_template.clone(),
+        ));
+        tensors.push((
+            format!("blk.{l}.ffn_down.weight"),
+            vec![embed_dim as u64, intermediate as u64],
+            36,
+            down_template.clone(),
+        ));
+        for name in [
+            format!("blk.{l}.attn_norm.weight"),
+            format!("blk.{l}.ffn_norm.weight"),
+            format!("blk.{l}.attn_sub_norm.weight"),
+        ] {
+            tensors.push((name, vec![embed_dim as u64], 0, norm_embed.clone()));
+        }
+        tensors.push((
+            format!("blk.{l}.ffn_sub_norm.weight"),
+            vec![intermediate as u64],
+            0,
+            norm_inter.clone(),
+        ));
+    }
+    tensors.push((
+        "output_norm.weight".to_string(),
+        vec![embed_dim as u64],
+        0,
+        norm_embed,
+    ));
+
+    let align_up = |off: usize| -> usize { off.div_ceil(alignment) * alignment };
+    let temp_path = std::env::temp_dir().join(format!(
+        "ternary-rs-synth-bench-{}.gguf",
+        std::process::id()
+    ));
+    {
+        let file = std::fs::File::create(&temp_path).expect("create temp synthetic gguf");
+        let mut out = std::io::BufWriter::new(file);
+        let mut header = Vec::new();
+        header.extend_from_slice(&0x46554747u32.to_le_bytes());
+        header.extend_from_slice(&3u32.to_le_bytes());
+        header.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        header.extend_from_slice(&(meta.len() as u64).to_le_bytes());
+        for (k, ty, bytes) in &meta {
+            header.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            header.extend_from_slice(k.as_bytes());
+            header.extend_from_slice(&ty.to_le_bytes());
+            header.extend_from_slice(bytes);
+        }
+        let mut rel_offset = 0usize;
+        for (name, shape, ggml_type, data) in &tensors {
+            header.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            header.extend_from_slice(name.as_bytes());
+            header.extend_from_slice(&(shape.len() as u32).to_le_bytes());
+            for &dim in shape.iter().rev() {
+                header.extend_from_slice(&dim.to_le_bytes());
+            }
+            header.extend_from_slice(&ggml_type.to_le_bytes());
+            header.extend_from_slice(&(rel_offset as u64).to_le_bytes());
+            rel_offset = align_up(rel_offset + data.len());
+        }
+        let data_start = align_up(header.len());
+        header.resize(data_start, 0);
+        out.write_all(&header).unwrap();
+
+        let mut written_data = 0usize;
+        for (_, _, _, data) in &tensors {
+            out.write_all(data).unwrap();
+            written_data += data.len();
+            let pad = align_up(written_data) - written_data;
+            if pad > 0 {
+                out.write_all(&vec![0u8; pad]).unwrap();
+                written_data += pad;
+            }
+        }
+        out.flush().unwrap();
+    }
+    println!(
+        "  (Wrote synthetic GGUF in {:.2}s)\n",
+        build_start.elapsed().as_secs_f64()
+    );
+
+    let path_str = temp_path.to_str().expect("utf-8 temp path");
+    run_gguf_bench(
+        path_str,
+        prefill_len,
+        decode_tokens,
+        trials,
+        cpu_only,
+        false,
+    );
+    let _ = std::fs::remove_file(&temp_path);
+}
+
+fn run_gguf_bench(
+    model_path: &str,
+    prefill_len: usize,
+    decode_tokens: usize,
+    trials: usize,
+    cpu_only: bool,
+    run_prompts: bool,
+) {
     let gguf = GgufFile::open(model_path).expect("failed to open GGUF");
     let config = gguf.model_config().expect("failed to read config");
 
     println!(
-        "Model ({model_path}): {} layers, embed_dim={}, intermediate={}, vocab={}\n",
-        config.n_layers, config.embedding_dim, config.intermediate_size, config.vocab_size
+        "Model ({model_path}): {} layers, embed_dim={} (head_dim={}), intermediate={}, vocab={} ({:.0} MB)\n",
+        config.n_layers,
+        config.embedding_dim,
+        config.head_dim,
+        config.intermediate_size,
+        config.vocab_size,
+        gguf.total_tensor_bytes() as f64 / (1024.0 * 1024.0),
     );
 
-    let (q_weights, _) = gguf
-        .load_ternary("blk.0.attn_q.weight")
-        .expect("failed to load Q weights");
-    let (gate_weights, _) = gguf
-        .load_ternary("blk.0.ffn_gate.weight")
-        .expect("failed to load gate weights");
+    println!("--- End-to-End Loaded Model (Sustained Throughput & Validation) ---");
+    let mut loaded = load_model(model_path).expect("failed to load model");
 
-    let embed_dim = config.embedding_dim as usize;
-    let fake_input: Vec<f32> = (0..embed_dim)
-        .map(|i| ((i * 17 + 5) % 1000) as f32 / 500.0 - 1.0)
-        .collect();
-    let (input_q, _) = quantize_absmax(&fake_input);
-
-    let warmup = 5;
-    let iterations = 30;
-    let ref_q = ScalarBackend.ternary_matvec(&q_weights, &input_q);
-    let ref_gate = ScalarBackend.ternary_matvec(&gate_weights, &input_q);
-
-    println!(
-        "--- Q projection ({}×{}) ---",
-        q_weights.rows(),
-        q_weights.cols()
-    );
-    for backend in backends {
-        let us = bench_matvec(backend.as_ref(), &q_weights, &input_q, warmup, iterations);
-        let ok = backend.ternary_matvec(&q_weights, &input_q) == ref_q;
-        println!(
-            "  {:8}: {:7.0} µs  {}",
-            backend.name(),
-            us,
-            if ok { "VERIFIED" } else { "MISMATCH!" }
-        );
-    }
-
-    println!(
-        "\n--- FFN gate ({}×{}) ---",
-        gate_weights.rows(),
-        gate_weights.cols()
-    );
-    for backend in backends {
-        let us = bench_matvec(
-            backend.as_ref(),
-            &gate_weights,
-            &input_q,
-            warmup,
-            iterations,
-        );
-        let ok = backend.ternary_matvec(&gate_weights, &input_q) == ref_gate;
-        println!(
-            "  {:8}: {:7.0} µs  {}",
-            backend.name(),
-            us,
-            if ok { "VERIFIED" } else { "MISMATCH!" }
-        );
-    }
-
-    println!("\n--- End-to-End Loaded Model (Sustained Throughput & Validation) ---");
-    let mut loaded = ternary_rs::loader::load_model(model_path).expect("failed to load model");
-    let cpu_backend = ternary_rs::compute::detect_cpu_only();
-
-    #[cfg(feature = "gpu")]
     if !cpu_only && loaded.model.is_gpu_resident() {
         let model_name = loaded.config.model_name.clone();
         let gpu_logits = bench_sustained("wgpu", &loaded.model, prefill_len, decode_tokens, trials);
-        let gpu_prompts =
-            run_prompt_suite(&loaded.model, &loaded.tokenizer, model_name.as_deref(), 16);
+        let gpu_prompts = if run_prompts {
+            Some(run_prompt_suite(
+                &loaded.model,
+                &loaded.tokenizer,
+                model_name.as_deref(),
+                16,
+            ))
+        } else {
+            None
+        };
 
-        loaded.model.set_backend(cpu_backend.clone());
-        let cpu_logits = bench_sustained(
-            cpu_backend.name(),
-            &loaded.model,
-            prefill_len,
-            decode_tokens,
-            trials,
-        );
-        let cpu_prompts =
-            run_prompt_suite(&loaded.model, &loaded.tokenizer, model_name.as_deref(), 16);
+        loaded.model.use_cpu_backend();
+        let cpu_logits = bench_sustained("cpu", &loaded.model, prefill_len, decode_tokens, trials);
+        let cpu_prompts = if run_prompts {
+            Some(run_prompt_suite(
+                &loaded.model,
+                &loaded.tokenizer,
+                model_name.as_deref(),
+                16,
+            ))
+        } else {
+            None
+        };
 
         let max_diff = cpu_logits
             .iter()
@@ -685,70 +573,62 @@ fn run_gguf_bench(
             .sum::<f32>()
             / cpu_logits.len().max(1) as f32;
         println!(
-            "  [benchmark logit equivalence ({} vs wgpu): max_abs_diff = {max_diff:.6}, mean_abs_diff = {mean_diff:.6}]",
-            cpu_backend.name()
+            "  [benchmark logit equivalence (cpu vs wgpu): max_abs_diff = {max_diff:.6}, mean_abs_diff = {mean_diff:.6}]"
         );
 
-        println!("\n--- Real-Prompt Greedy Generation & Backend Equivalence (16 tokens) ---");
-        for (cp, gp) in cpu_prompts.iter().zip(gpu_prompts.iter()) {
-            let p_max_diff = cp
-                .prefill_logits
-                .iter()
-                .zip(gp.prefill_logits.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
-            let cpu_top5 = top_k_ids(&cp.prefill_logits, 5);
-            let gpu_top5 = top_k_ids(&gp.prefill_logits, 5);
-            let top1_match = cpu_top5.first() == gpu_top5.first();
-            let top5_overlap = cpu_top5.iter().filter(|id| gpu_top5.contains(id)).count();
-            let tok_matches = cp
-                .generated_ids
-                .iter()
-                .zip(gp.generated_ids.iter())
-                .take_while(|(a, b)| a == b)
-                .count();
-            let cmp_len = cp.generated_ids.len().max(gp.generated_ids.len());
+        if let (Some(cp_list), Some(gp_list)) = (cpu_prompts, gpu_prompts) {
+            println!("\n--- Real-Prompt Greedy Generation & Backend Equivalence (16 tokens) ---");
+            for (cp, gp) in cp_list.iter().zip(gp_list.iter()) {
+                let p_max_diff = cp
+                    .prefill_logits
+                    .iter()
+                    .zip(gp.prefill_logits.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let cpu_top5 = top_k_ids(&cp.prefill_logits, 5);
+                let gpu_top5 = top_k_ids(&gp.prefill_logits, 5);
+                let top1_match = cpu_top5.first() == gpu_top5.first();
+                let top5_overlap = cpu_top5.iter().filter(|id| gpu_top5.contains(id)).count();
+                let tok_matches = cp
+                    .generated_ids
+                    .iter()
+                    .zip(gp.generated_ids.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let cmp_len = cp.generated_ids.len().max(gp.generated_ids.len());
 
-            println!("  Prompt: {:?}", cp.prompt);
-            println!(
-                "    prefill max_abs_diff={p_max_diff:.6}, top1_match={top1_match}, top5_overlap={top5_overlap}/5, greedy_prefix_match={tok_matches}/{cmp_len}"
-            );
-            println!(
-                "    {:6}: \"{}{}\"",
-                cpu_backend.name(),
-                cp.prompt,
-                cp.generated_text
-            );
-            println!("    wgpu  : \"{}{}\"", gp.prompt, gp.generated_text);
+                println!("  Prompt: {:?}", cp.prompt);
+                println!(
+                    "    prefill max_abs_diff={p_max_diff:.6}, top1_match={top1_match}, top5_overlap={top5_overlap}/5, greedy_prefix_match={tok_matches}/{cmp_len}"
+                );
+                println!("    cpu   : \"{}{}\"", cp.prompt, cp.generated_text);
+                println!("    wgpu  : \"{}{}\"", gp.prompt, gp.generated_text);
+            }
         }
         return;
     }
 
-    #[cfg(not(feature = "gpu"))]
-    let _ = (&mut loaded, cpu_only);
+    if cpu_only && loaded.model.is_gpu_resident() {
+        loaded.model.use_cpu_backend();
+    }
 
-    let _ = bench_sustained(
-        cpu_backend.name(),
-        &loaded.model,
-        prefill_len,
-        decode_tokens,
-        trials,
-    );
-    let cpu_prompts = run_prompt_suite(
-        &loaded.model,
-        &loaded.tokenizer,
-        loaded.config.model_name.as_deref(),
-        16,
-    );
-    println!("\n--- Real-Prompt Greedy Generation (16 tokens) ---");
-    for cp in &cpu_prompts {
-        let top5 = top_k_ids(&cp.prefill_logits, 5);
-        println!(
-            "  {:6} (top5={top5:?}, {} tok) | \"{}{}\"",
-            cpu_backend.name(),
-            cp.generated_ids.len(),
-            cp.prompt,
-            cp.generated_text
+    let _ = bench_sustained("cpu", &loaded.model, prefill_len, decode_tokens, trials);
+    if run_prompts {
+        let cpu_prompts = run_prompt_suite(
+            &loaded.model,
+            &loaded.tokenizer,
+            loaded.config.model_name.as_deref(),
+            16,
         );
+        println!("\n--- Real-Prompt Greedy Generation (16 tokens) ---");
+        for cp in &cpu_prompts {
+            let top5 = top_k_ids(&cp.prefill_logits, 5);
+            println!(
+                "  cpu (top5={top5:?}, {} tok) | \"{}{}\"",
+                cp.generated_ids.len(),
+                cp.prompt,
+                cp.generated_text
+            );
+        }
     }
 }

@@ -16,8 +16,7 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::time::Instant;
 
-use ternary_rs::loader::load_model;
-use ternary_rs::server::{OpenAiServer, ServerConfig};
+use ternary_rs::{load_model, OpenAiServer, ServerConfig};
 
 fn print_usage_and_exit() -> ! {
     eprintln!("Usage: bitnet-serve <model.gguf> [options]");
