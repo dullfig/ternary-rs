@@ -5,9 +5,7 @@
 use std::io::{self, BufRead, Write};
 use std::time::Instant;
 
-use ternary_rs::layers::sampler::SamplerConfig;
-use ternary_rs::loader::load_model;
-use ternary_rs::tokenizer::ChatTemplate;
+use ternary_rs::{load_model, ChatTemplate, Sampler, SamplerConfig};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -210,7 +208,7 @@ fn main() {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos() as u64;
-        let mut sampler = ternary_rs::layers::sampler::Sampler::new(sampler_config, seed);
+        let mut sampler = Sampler::new(sampler_config, seed);
 
         // Sample first token from prefill
         let mut next_token = sampler.sample(&last_logits);

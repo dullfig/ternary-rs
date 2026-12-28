@@ -30,23 +30,26 @@ use crate::layers::swiglu::{GateActivation, SwiGLU};
 use crate::layers::transformer::TransformerBlock;
 use crate::tokenizer::Tokenizer;
 
-/// Environment variable overriding RoPE pair layout (`interleaved` or `halved`).
+/// Environment variable name (`"TERNARY_ROPE_LAYOUT"`) overriding RoPE pair layout (`"interleaved"` or `"halved"`).
 pub const ROPE_LAYOUT_ENV: &str = "TERNARY_ROPE_LAYOUT";
 
-/// A fully loaded model ready for inference.
+/// Bundle of a loaded `TransformerModel`, its `Tokenizer`, and extracted `ModelConfig` ready for inference.
 pub struct LoadedModel {
-    /// The transformer model.
+    /// Loaded transformer model wired to the selected GPU-resident or multi-core CPU SIMD backend.
     pub model: TransformerModel,
-    /// The tokenizer.
+    /// BPE tokenizer and chat-template formatter loaded from the GGUF header.
     pub tokenizer: Tokenizer,
-    /// Model hyperparameters.
+    /// Model architecture hyperparameters extracted from the GGUF header.
     pub config: ModelConfig,
 }
 
-/// Load a transformer model and tokenizer from a GGUF file.
+/// Load a GGUF v3 ternary transformer model and its BPE tokenizer from disk onto the fastest detected backend.
 ///
-/// This reads all tensor data into memory — for a 2B model at ternary
-/// precision, that's roughly ~400MB of weights.
+/// # Arguments
+/// * `path` - filesystem path to the `.gguf` model file
+///
+/// # Errors
+/// Returns `GgufError` if the file cannot be read, required metadata or tensor names are missing, or tensor types are unsupported.
 pub fn load_model(path: &str) -> Result<LoadedModel, GgufError> {
     // Hardware detection and boot banner
     let hw = crate::compute::device::HardwareInfo::detect();

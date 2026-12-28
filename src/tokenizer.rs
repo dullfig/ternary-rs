@@ -12,7 +12,7 @@ use crate::gguf::{GgufError, GgufFile};
 
 /// Token type flags from GGUF metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TokenType {
+pub(crate) enum TokenType {
     Normal = 1,
     Unknown = 2,
     Control = 3,
@@ -103,7 +103,13 @@ pub struct Tokenizer {
 }
 
 impl Tokenizer {
-    /// Load tokenizer from GGUF file metadata.
+    /// Construct a BPE tokenizer (`SentencePiece` or `GPT-2` / `LLaMA-3` / `Falcon-3`) from parsed GGUF header metadata.
+    ///
+    /// # Arguments
+    /// * `gguf` - parsed `GgufFile` containing `tokenizer.ggml.*` metadata keys
+    ///
+    /// # Errors
+    /// Returns `GgufError::MissingMetadata` or `GgufError::MetadataTypeMismatch` if `tokenizer.ggml.tokens` is missing or invalid.
     pub fn from_gguf(gguf: &GgufFile) -> Result<Self, GgufError> {
         // Detect tokenizer model type
         let model_type = gguf
@@ -243,7 +249,8 @@ impl Tokenizer {
     }
 
     /// Build tokenizer from raw parts (SentencePiece mode, for testing).
-    pub fn from_parts(
+    #[cfg(test)]
+    pub(crate) fn from_parts(
         vocab: Vec<String>,
         scores: Vec<f32>,
         token_types: Vec<TokenType>,
@@ -263,7 +270,8 @@ impl Tokenizer {
     }
 
     /// Build tokenizer from raw parts (GPT-2 mode, for testing).
-    pub fn from_parts_gpt2(
+    #[cfg(test)]
+    pub(crate) fn from_parts_gpt2(
         vocab: Vec<String>,
         token_types: Vec<TokenType>,
         bos_token_id: u32,
@@ -427,7 +435,10 @@ impl Tokenizer {
         self.chat_template_raw.as_deref()
     }
 
-    /// Detect the appropriate chat/prompt template from GGUF metadata and vocabulary.
+    /// Detect the appropriate chat/prompt template from GGUF `tokenizer.chat_template` metadata, vocabulary tokens, and optional model name.
+    ///
+    /// # Arguments
+    /// * `model_name` - optional model name hint (e.g., `ModelConfig::model_name`)
     pub fn detect_chat_template(&self, model_name: Option<&str>) -> ChatTemplate {
         if let Some(ref tpl) = self.chat_template_raw {
             if tpl.contains("<|start_header_id|>") {
@@ -466,13 +477,21 @@ impl Tokenizer {
         ChatTemplate::Raw
     }
 
-    /// Format a single user turn according to `template`.
+    /// Format a single user turn according to `template` and append the assistant generation prompt.
+    ///
+    /// # Arguments
+    /// * `template` - `ChatTemplate` style to apply
+    /// * `user_msg` - user prompt text
     pub fn format_chat_user_turn(&self, template: ChatTemplate, user_msg: &str) -> String {
         self.format_chat_messages(template, &[("user", user_msg)])
     }
 
     /// Format a multi-turn conversation (`(role, content)` pairs) according to `template`,
     /// appending the assistant generation prompt at the end.
+    ///
+    /// # Arguments
+    /// * `template` - `ChatTemplate` style to apply
+    /// * `messages` - ordered slice of `(role, content)` tuples (`"system"`, `"developer"`, `"user"`, `"assistant"`, `"tool"`)
     pub fn format_chat_messages(
         &self,
         template: ChatTemplate,
@@ -579,7 +598,10 @@ impl Tokenizer {
         }
     }
 
-    /// Role-boundary stop strings associated with `template`.
+    /// Return the default role-boundary stop strings associated with `template`.
+    ///
+    /// # Arguments
+    /// * `template` - active `ChatTemplate`
     pub fn default_stop_markers(template: ChatTemplate) -> &'static [&'static str] {
         match template {
             ChatTemplate::Raw => &[],
@@ -602,22 +624,36 @@ impl Tokenizer {
         }
     }
 
-    /// Get token string by ID.
+    /// Look up the raw vocabulary token string for `id`.
+    ///
+    /// # Arguments
+    /// * `id` - vocabulary token index (`< vocab_size()`)
+    ///
+    /// # Panics
+    /// Panics if `id as usize >= self.vocab_size()`.
     pub fn token(&self, id: u32) -> &str {
         &self.vocab[id as usize]
     }
 
-    /// Get token ID by string.
+    /// Look up the token ID for an exact raw vocabulary string, returning `None` if absent.
+    ///
+    /// # Arguments
+    /// * `token` - raw vocabulary entry (e.g., `"ĠParis"` or `"<|eot_id|>"`)
     pub fn token_id(&self, token: &str) -> Option<u32> {
         self.token_to_id.get(token).copied()
     }
 
     /// Get token type.
-    pub fn token_type(&self, id: u32) -> TokenType {
+    #[cfg(test)]
+    pub(crate) fn token_type(&self, id: u32) -> TokenType {
         self.token_types[id as usize]
     }
 
-    /// Encode text to token IDs, matching control/special tokens verbatim before BPE.
+    /// Encode UTF-8 `text` into BPE token IDs, matching special/control tokens verbatim before pre-tokenization.
+    ///
+    /// # Arguments
+    /// * `text` - input text or formatted chat prompt
+    /// * `add_bos` - whether to prepend `bos_token_id()` if not already present (pass `should_add_bos()` for model default)
     pub fn encode(&self, text: &str, add_bos: bool) -> Vec<u32> {
         if text.is_empty() {
             return if add_bos {
@@ -682,7 +718,10 @@ impl Tokenizer {
         }
     }
 
-    /// Decode token IDs back to text.
+    /// Decode a slice of token IDs back into a UTF-8 string, skipping BOS, EOS, and control tokens.
+    ///
+    /// # Arguments
+    /// * `tokens` - slice of vocabulary token IDs
     pub fn decode(&self, tokens: &[u32]) -> String {
         match self.mode {
             BpeMode::SentencePiece => self.decode_sentencepiece(tokens),
@@ -693,6 +732,10 @@ impl Tokenizer {
     /// Decode a single generated token ID into its raw UTF-8 bytes for incremental streaming,
     /// allowing multi-byte UTF-8 sequences split across consecutive byte-level BPE tokens to
     /// reassemble without `U+FFFD` replacement characters.
+    ///
+    /// # Arguments
+    /// * `id` - generated token ID
+    /// * `is_first_sentencepiece_tok` - strip leading SentencePiece space when `id` is the first completion token
     pub fn decode_token_bytes(&self, id: u32, is_first_sentencepiece_tok: bool) -> Vec<u8> {
         if (id as usize) >= self.vocab.len() || id == self.bos_token_id || self.is_eos_token(id) {
             return Vec::new();

@@ -125,17 +125,17 @@ ternary-rs = "0.1"
 ```
 
 ```rust
-use ternary_rs::{GgufFile, ModelConfig};
-use ternary_rs::loader::load_model;
+use ternary_rs::load_model;
 
-// Load model
-let gguf = GgufFile::open("model.gguf")?;
-let config = gguf.model_config()?;
-let loaded = load_model(&gguf, &config)?;
+// Load model and tokenizer onto the fastest detected GPU or SIMD CPU backend
+let loaded = load_model("model.gguf")?;
 
-// Run inference
-let tokens = vec![1u32, 15043, 29871]; // <s> Hello
-let logits = loaded.model.forward(&tokens, 0);
+// Tokenize and run KV-cached inference
+let tokens = loaded
+    .tokenizer
+    .encode("The capital of France is", loaded.tokenizer.should_add_bos());
+let mut cache = loaded.model.create_kv_cache(512);
+let logits = loaded.model.forward_cached_last(&tokens, &mut cache);
 ```
 
 ## Binaries

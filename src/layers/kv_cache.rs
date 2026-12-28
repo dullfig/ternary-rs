@@ -12,7 +12,7 @@
 //! are generated.
 
 /// Pre-allocated key/value cache for one transformer layer.
-pub struct KvCache {
+pub(crate) struct KvCache {
     /// Cached key projections (already RoPE'd).
     /// Shape: `[max_seq_len, n_kv_heads * head_dim]` stored flat.
     k_cache: Vec<f32>,
@@ -198,7 +198,7 @@ impl std::fmt::Debug for KvCache {
 
 /// Scratch buffers used inside a single transformer block decode step.
 #[derive(Default)]
-pub struct LayerScratch {
+pub(crate) struct LayerScratch {
     pub normed: Vec<f32>,
     pub sublayer_out: Vec<f32>,
     pub q_i8: Vec<i8>,
@@ -210,7 +210,7 @@ pub struct LayerScratch {
 
 /// Reusable workspace for zero-allocation single-token decode across all layers.
 #[derive(Default)]
-pub struct DecodeWorkspace {
+pub(crate) struct DecodeWorkspace {
     pub hidden: Vec<f32>,
     pub final_normed: Vec<f32>,
     pub scratch: LayerScratch,
@@ -270,7 +270,12 @@ pub struct ModelKvCache {
 
 impl ModelKvCache {
     /// Create caches for all layers.
-    pub fn new(n_layers: usize, n_kv_heads: usize, head_dim: usize, max_seq_len: usize) -> Self {
+    pub(crate) fn new(
+        n_layers: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_seq_len: usize,
+    ) -> Self {
         let layers = (0..n_layers)
             .map(|_| KvCache::new(n_kv_heads, head_dim, max_seq_len))
             .collect();
@@ -282,31 +287,31 @@ impl ModelKvCache {
 
     /// Split borrow of per-layer KV caches and the shared decode scratch workspace.
     #[inline]
-    pub fn layers_and_workspace_mut(&mut self) -> (&mut [KvCache], &mut DecodeWorkspace) {
+    pub(crate) fn layers_and_workspace_mut(&mut self) -> (&mut [KvCache], &mut DecodeWorkspace) {
         (&mut self.layers, &mut self.workspace)
     }
 
     /// Get the cache for a specific layer.
-    pub fn layer(&self, idx: usize) -> &KvCache {
+    pub(crate) fn layer(&self, idx: usize) -> &KvCache {
         &self.layers[idx]
     }
 
     /// Get the mutable cache for a specific layer.
-    pub fn layer_mut(&mut self, idx: usize) -> &mut KvCache {
+    pub(crate) fn layer_mut(&mut self, idx: usize) -> &mut KvCache {
         &mut self.layers[idx]
     }
 
-    /// Number of layers.
+    /// Return the number of transformer layers tracked by this cache.
     pub fn n_layers(&self) -> usize {
         self.layers.len()
     }
 
-    /// Current cached sequence length (same across all layers).
+    /// Return the number of sequence positions currently stored in the cache.
     pub fn seq_len(&self) -> usize {
         self.layers.first().map(|c| c.len()).unwrap_or(0)
     }
 
-    /// Reset all layer caches.
+    /// Reset all layer caches to length `0` while retaining allocated capacity.
     pub fn clear(&mut self) {
         for cache in &mut self.layers {
             cache.clear();
@@ -314,14 +319,20 @@ impl ModelKvCache {
     }
 
     /// Rewind all layer caches to `new_len` positions (`new_len <= self.seq_len()`),
-    /// enabling `O(1)` prefix KV-cache reuse across both CPU and GPU-resident runs.
+    /// enabling `O(1)` prefix KV-cache reuse across multi-turn prompts on both CPU and GPU.
+    ///
+    /// # Arguments
+    /// * `new_len` - target prefix length to retain (`<= seq_len()`)
+    ///
+    /// # Panics
+    /// Panics if `new_len > self.seq_len()`.
     pub fn truncate(&mut self, new_len: usize) {
         for cache in &mut self.layers {
             cache.truncate(new_len);
         }
     }
 
-    /// Maximum sequence length configured for this cache.
+    /// Return the maximum sequence capacity (`max_seq_len`) this cache was allocated for.
     pub fn max_seq_len(&self) -> usize {
         self.layers.first().map(|c| c.max_seq_len()).unwrap_or(0)
     }
@@ -334,7 +345,7 @@ impl ModelKvCache {
         }
     }
 
-    /// Total memory usage across all layers.
+    /// Return total host memory allocated by the per-layer KV buffers in bytes.
     pub fn memory_bytes(&self) -> usize {
         self.layers.iter().map(|c| c.memory_bytes()).sum()
     }
