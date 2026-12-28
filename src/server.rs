@@ -19,6 +19,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use cortex_grammar::{
+    response_format as grammar_rf, tools as grammar_tools, Guide, Matcher, Node as GrammarNode,
+    TokenIndex, ToolChoice, ToolDef, ToolGrammarSession, ToolStepOutcome, LOW_CONFIDENCE_THRESHOLD,
+};
+
 use crate::layers::kv_cache::ModelKvCache;
 use crate::layers::model::TransformerModel;
 use crate::layers::sampler::{Sampler, SamplerConfig};
@@ -66,6 +71,7 @@ impl Default for ServerConfig {
 struct EngineSession {
     model: TransformerModel,
     tokenizer: Tokenizer,
+    token_index: Result<Arc<TokenIndex>, String>,
     cache: ModelKvCache,
     /// Exact token sequence currently stored in `cache[0..cache.seq_len()]`.
     cached_tokens: Vec<u32>,
@@ -89,10 +95,17 @@ impl EngineSession {
         } else {
             "cpu-simd"
         };
+        let eos_ids = tokenizer.eos_token_ids().to_vec();
+        let token_index = TokenIndex::from_vocab_bytes(tokenizer.vocab_size(), &eos_ids, |id| {
+            tokenizer.decode_token_bytes(id, false)
+        })
+        .map(Arc::new)
+        .map_err(|e| e.to_string());
         let cache = model.create_kv_cache(cfg.max_seq_len.max(16));
         Self {
             model,
             tokenizer,
+            token_index,
             cache,
             cached_tokens: Vec::with_capacity(cfg.max_seq_len),
             chat_template,
@@ -593,24 +606,77 @@ impl OpenAiServer {
                 .and_then(|v| v.as_str())
                 .unwrap_or("user")
                 .to_string();
-            let content = extract_message_content(m.get("content"));
+            let mut content = extract_message_content(m.get("content"));
+            if role.eq_ignore_ascii_case("assistant") {
+                if let Some(tc_arr) = m.get("tool_calls").and_then(|v| v.as_array()) {
+                    let mut call_pairs: Vec<(String, String)> = Vec::with_capacity(tc_arr.len());
+                    for tc in tc_arr {
+                        let func = tc.get("function").unwrap_or(tc);
+                        let name = func
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let args = match func.get("arguments") {
+                            Some(JsonValue::String(s)) => s.clone(),
+                            Some(other) if !matches!(other, JsonValue::Null) => {
+                                other.to_json_string()
+                            }
+                            _ => "{}".to_string(),
+                        };
+                        if !name.is_empty() {
+                            call_pairs.push((name, args));
+                        }
+                    }
+                    if !call_pairs.is_empty() {
+                        let refs: Vec<(&str, &str)> = call_pairs
+                            .iter()
+                            .map(|(n, a)| (n.as_str(), a.as_str()))
+                            .collect();
+                        let opt_content = (!content.is_empty()).then_some(content.as_str());
+                        content = grammar_tools::format_assistant_tool_calls(opt_content, &refs);
+                    }
+                }
+            } else if role.eq_ignore_ascii_case("tool") {
+                let tool_call_id = m.get("tool_call_id").and_then(|v| v.as_str());
+                content = grammar_tools::format_tool_result(Some(content.as_str()), tool_call_id);
+            }
             parsed_msgs.push((role, content));
         }
 
         let params = match parse_gen_params(&json, &self.config) {
             Ok(p) => p,
-            Err(e) => {
+            Err(err) => {
                 write_json_error(
                     writer,
                     400,
                     "Bad Request",
-                    &e,
-                    "invalid_request_error",
+                    &err.message,
+                    err.error_type,
                     close,
                 )?;
                 return Ok(!close);
             }
         };
+
+        if let Some(instr) = params
+            .response_format_instruction
+            .as_deref()
+            .or(params.tools_instruction.as_deref())
+        {
+            if parsed_msgs.first().is_some_and(|(role, _)| {
+                role.eq_ignore_ascii_case("system") || role.eq_ignore_ascii_case("developer")
+            }) {
+                if parsed_msgs[0].1.trim().is_empty() {
+                    parsed_msgs[0].1 = instr.to_string();
+                } else {
+                    parsed_msgs[0].1.push_str("\n\n");
+                    parsed_msgs[0].1.push_str(instr);
+                }
+            } else {
+                parsed_msgs.insert(0, ("system".to_string(), instr.to_string()));
+            }
+        }
 
         let mut session = self.session.lock().unwrap();
         let msg_refs: Vec<(&str, &str)> = parsed_msgs
@@ -627,9 +693,14 @@ impl OpenAiServer {
         }
 
         let mut stops = params.stop_sequences.clone();
-        for &default_stop in Tokenizer::default_stop_markers(session.chat_template) {
-            if !stops.iter().any(|s| s == default_stop) {
-                stops.push(default_stop.to_string());
+        // When `response_format` grammar guidance is active, `Guide` enforces exact JSON boundary
+        // closure and EOS termination; skip heuristic role substrings like `"User: "` so valid JSON
+        // string values containing `"User: ..."` are never truncated mid-document.
+        if params.response_format_node.is_none() {
+            for &default_stop in Tokenizer::default_stop_markers(session.chat_template) {
+                if !stops.iter().any(|s| s == default_stop) {
+                    stops.push(default_stop.to_string());
+                }
             }
         }
 
@@ -687,13 +758,13 @@ impl OpenAiServer {
 
         let params = match parse_gen_params(&json, &self.config) {
             Ok(p) => p,
-            Err(e) => {
+            Err(err) => {
                 write_json_error(
                     writer,
                     400,
                     "Bad Request",
-                    &e,
-                    "invalid_request_error",
+                    &err.message,
+                    err.error_type,
                     close,
                 )?;
                 return Ok(!close);
@@ -756,16 +827,88 @@ impl OpenAiServer {
         let remaining_ctx = max_ctx - prompt_ids.len();
         let max_gen = params.max_tokens.min(remaining_ctx);
 
+        let mut guide: Option<Guide<Matcher>> =
+            if let Some(ref root_node) = params.response_format_node {
+                let idx = match session.token_index {
+                    Ok(ref idx) => Arc::clone(idx),
+                    Err(ref e) => {
+                        write_json_error(
+                            writer,
+                            400,
+                            "Bad Request",
+                            &format!("response_format: {e}"),
+                            grammar_rf::ERROR_TYPE,
+                            close,
+                        )?;
+                        return Ok(!close);
+                    }
+                };
+                match Guide::json(idx, Arc::clone(root_node), max_gen) {
+                    Ok(g) => Some(g),
+                    Err(e) => {
+                        write_json_error(
+                            writer,
+                            400,
+                            "Bad Request",
+                            &format!("response_format: {e}"),
+                            grammar_rf::ERROR_TYPE,
+                            close,
+                        )?;
+                        return Ok(!close);
+                    }
+                }
+            } else {
+                None
+            };
+
+        let active_tools = guide.is_none()
+            && kind == EndpointKind::Chat
+            && !params.tools_defs.is_empty()
+            && !matches!(params.tool_choice, ToolChoice::None);
+
+        let mut tool_session: Option<ToolGrammarSession> = if active_tools {
+            let idx = match session.token_index {
+                Ok(ref idx) => Arc::clone(idx),
+                Err(ref e) => {
+                    write_json_error(
+                        writer,
+                        400,
+                        "Bad Request",
+                        &format!("tools: {e}"),
+                        grammar_tools::ERROR_TYPE,
+                        close,
+                    )?;
+                    return Ok(!close);
+                }
+            };
+            match ToolGrammarSession::new(
+                idx,
+                &params.tools_defs,
+                params.tool_choice.clone(),
+                max_gen,
+            ) {
+                Ok(ts) => ts,
+                Err(e) => {
+                    write_json_error(
+                        writer,
+                        400,
+                        "Bad Request",
+                        &format!("tools: {e}"),
+                        grammar_tools::ERROR_TYPE,
+                        close,
+                    )?;
+                    return Ok(!close);
+                }
+            }
+        } else {
+            None
+        };
+
         let prefill_start = Instant::now();
         let (last_logits, cached_prefix_tokens) = session.prefill_with_prefix_reuse(prompt_ids);
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
 
         let mut sampler = Sampler::new(params.sampler_config.clone(), params.seed);
-        let mut next_token = if max_gen > 0 {
-            Some(sampler.sample(&last_logits))
-        } else {
-            None
-        };
 
         if params.stream {
             write_sse_headers(writer)?;
@@ -788,15 +931,40 @@ impl OpenAiServer {
         let mut emitted_len = 0usize;
         let mut completion_tokens = 0usize;
         let mut finish_reason = "length";
+        let mut cur_logits = last_logits;
 
-        if max_gen == 0 {
-            finish_reason = "length";
-        }
+        for _step_idx in 0..max_gen {
+            let mut was_tool_constraining = false;
+            let (tok, guided_done) = if let Some(ref mut g) = guide {
+                let step = g.mask_logits(&mut cur_logits);
+                let t = sampler.sample(&cur_logits);
+                let done = g.accept(t, step).unwrap_or(true);
+                (t, Some(done))
+            } else if let Some(ref mut ts) = tool_session {
+                if let Some(step) = ts.mask_logits(&mut cur_logits) {
+                    was_tool_constraining = true;
+                    let t = sampler.sample(&cur_logits);
+                    let done = matches!(
+                        ts.accept_token(t, step),
+                        Ok(ToolStepOutcome::StopTurn) | Err(_)
+                    );
+                    (t, Some(done))
+                } else {
+                    let t = sampler.sample(&cur_logits);
+                    (t, None)
+                }
+            } else {
+                let t = sampler.sample(&cur_logits);
+                (t, None)
+            };
 
-        while let Some(tok) = next_token {
-            if session.tokenizer.is_eos_token(tok) {
+            let is_eos = match guided_done {
+                Some(done) => done,
+                None => session.tokenizer.is_eos_token(tok),
+            };
+            if is_eos {
                 // Append EOS token to KV cache if room remains so the next turn can reuse it cleanly.
-                if session.cache.seq_len() < max_ctx {
+                if session.tokenizer.is_eos_token(tok) && session.cache.seq_len() < max_ctx {
                     let _ = session
                         .model
                         .forward_cached_last(&[tok], &mut session.cache);
@@ -813,25 +981,53 @@ impl OpenAiServer {
             full_text.push_str(&decoded_piece);
             completion_tokens += 1;
 
-            // Check if any stop string now appears in `full_text`.
-            if let Some(stop_pos) = find_earliest_stop(&full_text, stops) {
-                full_text.truncate(stop_pos);
-                if params.stream && stop_pos > emitted_len {
-                    let tail = &full_text[emitted_len..stop_pos];
-                    if !send_sse_delta(writer, resp_id, created, &params.model, tail, kind) {
-                        return Ok(false);
-                    }
-                    emitted_len = stop_pos;
+            if !was_tool_constraining {
+                if let Some(ref mut ts) = tool_session {
+                    let remaining_after = max_gen.saturating_sub(completion_tokens);
+                    let raw_piece = ((tok as usize) < session.tokenizer.vocab_size())
+                        .then(|| session.tokenizer.token(tok));
+                    ts.observe_step(tok, raw_piece, &full_text, remaining_after);
                 }
-                finish_reason = "stop";
-                break;
             }
 
-            // In streaming mode, flush all confirmed text except any trailing suffix that is
-            // currently a prefix of a stop string (so partial stop markers never leak).
+            let in_active_tool_json = tool_session
+                .as_ref()
+                .is_some_and(|ts| was_tool_constraining || ts.is_constraining());
+
+            // Check if any stop string now appears in `full_text` (skipped while inside a schema-constrained tool JSON block).
+            if !in_active_tool_json {
+                if let Some(stop_pos) = find_earliest_stop(&full_text, stops) {
+                    full_text.truncate(stop_pos);
+                    if params.stream && stop_pos > emitted_len {
+                        let visible_end = if tool_session.is_some() {
+                            grammar_tools::stream_safe_prose_prefix(&full_text).len()
+                        } else {
+                            stop_pos
+                        };
+                        if visible_end > emitted_len {
+                            let tail = &full_text[emitted_len..visible_end];
+                            if !send_sse_delta(writer, resp_id, created, &params.model, tail, kind)
+                            {
+                                return Ok(false);
+                            }
+                            emitted_len = visible_end;
+                        }
+                    }
+                    finish_reason = "stop";
+                    break;
+                }
+            }
+
+            // In streaming mode, flush confirmed prose while holding back partial stop markers
+            // and any `<tool_call>` / `{` / ``` prefix when `tool_session` is active.
             if params.stream {
-                let holdback = stop_prefix_holdback(&full_text, stops);
-                let safe_end = full_text.len().saturating_sub(holdback);
+                let candidate_text = if tool_session.is_some() {
+                    grammar_tools::stream_safe_prose_prefix(&full_text)
+                } else {
+                    full_text.as_str()
+                };
+                let holdback = stop_prefix_holdback(candidate_text, stops);
+                let safe_end = candidate_text.len().saturating_sub(holdback);
                 if safe_end > emitted_len {
                     let delta = &full_text[emitted_len..safe_end];
                     if !send_sse_delta(writer, resp_id, created, &params.model, delta, kind) {
@@ -853,20 +1049,36 @@ impl OpenAiServer {
                 break;
             }
 
-            let logits = session
+            cur_logits = session
                 .model
                 .forward_cached_last(&[tok], &mut session.cache);
             session.cached_tokens.push(tok);
-            next_token = Some(sampler.sample(&logits));
+        }
+
+        if let Some(ref g) = guide {
+            if g.forced_tokens() > 0 && finish_reason == "stop" {
+                finish_reason = "length";
+            }
         }
 
         let trailing = utf8_stream.finish_lossy();
         if !trailing.is_empty() {
             full_text.push_str(&trailing);
-            if let Some(stop_pos) = find_earliest_stop(&full_text, stops) {
-                full_text.truncate(stop_pos);
-                finish_reason = "stop";
+            if tool_session.is_none() {
+                if let Some(stop_pos) = find_earliest_stop(&full_text, stops) {
+                    full_text.truncate(stop_pos);
+                    finish_reason = "stop";
+                }
             }
+        }
+
+        let extracted_tool_calls = if active_tools {
+            grammar_tools::parse_tool_calls(&full_text, Some(&params.tools_defs))
+        } else {
+            None
+        };
+        if extracted_tool_calls.is_some() {
+            finish_reason = "tool_calls";
         }
 
         let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
@@ -879,7 +1091,25 @@ impl OpenAiServer {
         let total_tok_count = prompt_tok_count + completion_tokens;
 
         if params.stream {
-            if full_text.len() > emitted_len {
+            if let Some((ref leading_prose, ref calls)) = extracted_tool_calls {
+                if leading_prose.len() > emitted_len {
+                    let rem = &leading_prose[emitted_len..];
+                    if !send_sse_delta(writer, resp_id, created, &params.model, rem, kind) {
+                        return Ok(false);
+                    }
+                }
+                let delta_tc = grammar_tools::to_openai_stream_delta_json(calls);
+                let tc_chunk = format!(
+                    "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":{}}},\"finish_reason\":null}}]}}\n\n",
+                    json_escape(resp_id),
+                    created,
+                    json_escape(&params.model),
+                    delta_tc
+                );
+                if writer.write_all(tc_chunk.as_bytes()).is_err() || writer.flush().is_err() {
+                    return Ok(false);
+                }
+            } else if full_text.len() > emitted_len {
                 let rem = &full_text[emitted_len..];
                 if !send_sse_delta(writer, resp_id, created, &params.model, rem, kind) {
                     return Ok(false);
@@ -926,24 +1156,60 @@ impl OpenAiServer {
             // even for clients that read until socket close.
             Ok(false)
         } else {
-            let body = match kind {
-                EndpointKind::Chat => format!(
-                    "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"timings\":{{\"cached_prefix_tokens\":{},\"prefill_ms\":{:.2},\"decode_ms\":{:.2},\"tokens_per_second\":{:.2}}}}}",
-                    json_escape(resp_id),
-                    created,
-                    json_escape(&params.model),
-                    json_escape(&full_text),
-                    finish_reason,
-                    prompt_tok_count,
-                    completion_tokens,
-                    total_tok_count,
-                    cached_prefix_tokens,
-                    prefill_ms,
-                    decode_ms,
-                    tok_per_sec
+            let cortex_suffix = match guide {
+                Some(ref g) => format!(
+                    ",\"cortex\":{}",
+                    g.report_json_str(LOW_CONFIDENCE_THRESHOLD)
                 ),
+                None => String::new(),
+            };
+            let body = match kind {
+                EndpointKind::Chat => {
+                    if let Some((ref leading_prose, ref calls)) = extracted_tool_calls {
+                        let content_field = if leading_prose.is_empty() {
+                            "null".to_string()
+                        } else {
+                            format!("\"{}\"", json_escape(leading_prose))
+                        };
+                        let tc_json = grammar_tools::to_openai_tool_calls_json(calls);
+                        format!(
+                            "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{},\"tool_calls\":{}}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"timings\":{{\"cached_prefix_tokens\":{},\"prefill_ms\":{:.2},\"decode_ms\":{:.2},\"tokens_per_second\":{:.2}}}{}}}",
+                            json_escape(resp_id),
+                            created,
+                            json_escape(&params.model),
+                            content_field,
+                            tc_json,
+                            finish_reason,
+                            prompt_tok_count,
+                            completion_tokens,
+                            total_tok_count,
+                            cached_prefix_tokens,
+                            prefill_ms,
+                            decode_ms,
+                            tok_per_sec,
+                            cortex_suffix
+                        )
+                    } else {
+                        format!(
+                            "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"timings\":{{\"cached_prefix_tokens\":{},\"prefill_ms\":{:.2},\"decode_ms\":{:.2},\"tokens_per_second\":{:.2}}}{}}}",
+                            json_escape(resp_id),
+                            created,
+                            json_escape(&params.model),
+                            json_escape(&full_text),
+                            finish_reason,
+                            prompt_tok_count,
+                            completion_tokens,
+                            total_tok_count,
+                            cached_prefix_tokens,
+                            prefill_ms,
+                            decode_ms,
+                            tok_per_sec,
+                            cortex_suffix
+                        )
+                    }
+                }
                 EndpointKind::Completion => format!(
-                    "{{\"id\":\"{}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"text\":\"{}\",\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"timings\":{{\"cached_prefix_tokens\":{},\"prefill_ms\":{:.2},\"decode_ms\":{:.2},\"tokens_per_second\":{:.2}}}}}",
+                    "{{\"id\":\"{}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"text\":\"{}\",\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"timings\":{{\"cached_prefix_tokens\":{},\"prefill_ms\":{:.2},\"decode_ms\":{:.2},\"tokens_per_second\":{:.2}}}{}}}",
                     json_escape(resp_id),
                     created,
                     json_escape(&params.model),
@@ -955,7 +1221,8 @@ impl OpenAiServer {
                     cached_prefix_tokens,
                     prefill_ms,
                     decode_ms,
-                    tok_per_sec
+                    tok_per_sec,
+                    cortex_suffix
                 ),
             };
             write_json_response(writer, 200, "OK", &body, close)?;
@@ -1009,9 +1276,42 @@ struct GenParams {
     sampler_config: SamplerConfig,
     seed: u64,
     stop_sequences: Vec<String>,
+    response_format_node: Option<Arc<GrammarNode>>,
+    response_format_instruction: Option<String>,
+    tools_defs: Vec<ToolDef>,
+    tool_choice: ToolChoice,
+    tools_instruction: Option<String>,
 }
 
-fn parse_gen_params(json: &JsonValue, cfg: &ServerConfig) -> Result<GenParams, String> {
+struct ParamError {
+    message: String,
+    error_type: &'static str,
+}
+
+impl ParamError {
+    fn invalid_request(msg: impl Into<String>) -> Self {
+        Self {
+            message: msg.into(),
+            error_type: "invalid_request_error",
+        }
+    }
+
+    fn invalid_response_format(msg: impl Into<String>) -> Self {
+        Self {
+            message: msg.into(),
+            error_type: grammar_rf::ERROR_TYPE,
+        }
+    }
+
+    fn invalid_tools(msg: impl Into<String>) -> Self {
+        Self {
+            message: msg.into(),
+            error_type: grammar_tools::ERROR_TYPE,
+        }
+    }
+}
+
+fn parse_gen_params(json: &JsonValue, cfg: &ServerConfig) -> Result<GenParams, ParamError> {
     let model = json
         .get("model")
         .and_then(|v| v.as_str())
@@ -1037,7 +1337,9 @@ fn parse_gen_params(json: &JsonValue, cfg: &ServerConfig) -> Result<GenParams, S
         .map(|t| t as f32)
         .unwrap_or(0.7);
     if !temperature.is_finite() || temperature < 0.0 {
-        return Err("`temperature` must be a non-negative finite number".into());
+        return Err(ParamError::invalid_request(
+            "`temperature` must be a non-negative finite number",
+        ));
     }
 
     let top_p = json
@@ -1098,6 +1400,66 @@ fn parse_gen_params(json: &JsonValue, cfg: &ServerConfig) -> Result<GenParams, S
         }
     }
 
+    let (response_format_node, response_format_instruction) =
+        if let Some(rf_val) = json.get("response_format") {
+            if matches!(rf_val, JsonValue::Null) {
+                (None, None)
+            } else {
+                let rf_json = rf_val.to_json_string();
+                let parsed_node = grammar_rf::parse_str(Some(&rf_json))
+                    .map_err(ParamError::invalid_response_format)?;
+                let instr = if parsed_node.is_some() {
+                    grammar_rf::instruction_str(&rf_json)
+                        .map_err(ParamError::invalid_response_format)?
+                } else {
+                    None
+                };
+                (parsed_node, instr)
+            }
+        } else {
+            (None, None)
+        };
+
+    let tools_defs = if let Some(t_val) = json.get("tools") {
+        if matches!(t_val, JsonValue::Null) {
+            Vec::new()
+        } else {
+            let raw = t_val.to_json_string();
+            grammar_tools::parse_tools_json_str(Some(&raw)).map_err(ParamError::invalid_tools)?
+        }
+    } else {
+        Vec::new()
+    };
+
+    let tool_choice = if let Some(tc_val) = json.get("tool_choice") {
+        if matches!(tc_val, JsonValue::Null) {
+            ToolChoice::Auto
+        } else {
+            let raw = tc_val.to_json_string();
+            ToolChoice::from_json_str(Some(&raw), &tools_defs).map_err(ParamError::invalid_tools)?
+        }
+    } else {
+        ToolChoice::Auto
+    };
+
+    if response_format_node.is_some()
+        && matches!(tool_choice, ToolChoice::Required | ToolChoice::Function(_))
+    {
+        return Err(ParamError::invalid_request(
+            "cannot combine forced `tool_choice` with structured `response_format`",
+        ));
+    }
+
+    let tools_instruction = if response_format_node.is_none()
+        && !tools_defs.is_empty()
+        && !matches!(tool_choice, ToolChoice::None)
+    {
+        let s = grammar_tools::system_instruction_with_choice(&tools_defs, &tool_choice);
+        (!s.is_empty()).then_some(s)
+    } else {
+        None
+    };
+
     Ok(GenParams {
         model,
         stream,
@@ -1111,6 +1473,11 @@ fn parse_gen_params(json: &JsonValue, cfg: &ServerConfig) -> Result<GenParams, S
         },
         seed,
         stop_sequences,
+        response_format_node,
+        response_format_instruction,
+        tools_defs,
+        tool_choice,
+        tools_instruction,
     })
 }
 
@@ -1528,6 +1895,67 @@ impl JsonValue {
             _ => None,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn as_object(&self) -> Option<&[(String, JsonValue)]> {
+        match self {
+            JsonValue::Object(o) => Some(o.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Serialize `JsonValue` back to compact RFC 8259 JSON text.
+    pub(crate) fn to_json_string(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+
+    fn write_json(&self, out: &mut String) {
+        match self {
+            JsonValue::Null => out.push_str("null"),
+            JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            JsonValue::Number(n) => {
+                if n.is_finite() {
+                    if n.fract() == 0.0 && *n >= (i64::MIN as f64) && *n <= (i64::MAX as f64) {
+                        out.push_str(&(*n as i64).to_string());
+                    } else {
+                        out.push_str(&n.to_string());
+                    }
+                } else {
+                    out.push_str("null");
+                }
+            }
+            JsonValue::String(s) => {
+                out.push('"');
+                out.push_str(&json_escape(s));
+                out.push('"');
+            }
+            JsonValue::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.write_json(out);
+                }
+                out.push(']');
+            }
+            JsonValue::Object(entries) => {
+                out.push('{');
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push('"');
+                    out.push_str(&json_escape(k));
+                    out.push_str("\":");
+                    v.write_json(out);
+                }
+                out.push('}');
+            }
+        }
+    }
 }
 
 /// Parse UTF-8 JSON bytes into a `JsonValue`.
@@ -1779,7 +2207,9 @@ mod tests {
     use crate::tokenizer::TokenType;
 
     fn build_tiny_test_server(api_key: Option<&str>) -> (Arc<OpenAiServer>, ServerHandle) {
-        let vocab_size = 64usize;
+        // 256 byte-level GPT-2 tokens (`0..256`) + 8 control/word tokens (`256..264`)
+        // so `cortex_grammar::TokenIndex::from_vocab` verifies full `0x00..=0xFF` byte coverage.
+        let vocab_size = 264usize;
         let embed_dim = 128usize;
         let inter = 128usize;
         let backend = compute::detect();
@@ -1832,26 +2262,29 @@ mod tests {
             OutputProjection::TiedEmbedding,
         );
 
-        let mut vocab: Vec<String> = (0..vocab_size).map(|i| format!("w{i}")).collect();
-        let mut types = vec![TokenType::Normal; vocab_size];
-        vocab[0] = "\u{0120}".to_string(); // space
-        vocab[1] = "\u{010A}".to_string(); // newline
-        vocab[2] = "H".to_string();
-        vocab[3] = "i".to_string();
-        vocab[11] = "<|endoftext|>".to_string();
-        types[11] = TokenType::Control;
-        vocab[12] = "<|user|>".to_string();
-        types[12] = TokenType::Control;
-        vocab[13] = "<|assistant|>".to_string();
-        types[13] = TokenType::Control;
-        vocab[14] = "<|system|>".to_string();
-        types[14] = TokenType::Control;
+        let mut vocab: Vec<String> = (0..256u16)
+            .map(|b| crate::tokenizer::gpt2_byte_to_char(b as u8).to_string())
+            .collect();
+        let mut types = vec![TokenType::Normal; 256];
+        for (tok_str, ttype) in [
+            ("<|endoftext|>", TokenType::Control), // 256 (BOS == EOS, Falcon3 style)
+            ("<|user|>", TokenType::Control),      // 257
+            ("<|assistant|>", TokenType::Control), // 258
+            ("<|system|>", TokenType::Control),    // 259
+            ("Paris", TokenType::Normal),          // 260
+            ("Lyon", TokenType::Normal),           // 261
+            ("true", TokenType::Normal),           // 262
+            ("false", TokenType::Normal),          // 263
+        ] {
+            vocab.push(tok_str.to_string());
+            types.push(ttype);
+        }
 
-        let tok = Tokenizer::from_parts_gpt2(vocab, types, 11, 11, &[]).unwrap();
+        let tok = Tokenizer::from_parts_gpt2(vocab, types, 256, 256, &[]).unwrap();
 
         let cfg = ServerConfig {
             model_id: "falcon3-7b-instruct-1.58bit".to_string(),
-            max_seq_len: 256,
+            max_seq_len: 1024,
             default_max_tokens: 8,
             api_key: api_key.map(|s| s.to_string()),
             force_raw_template: false,
@@ -2044,9 +2477,10 @@ mod tests {
         assert_eq!(cap_json.get("version").unwrap().as_str(), Some("1.1.0"));
         let feats = cap_json.get("features").unwrap();
         assert_eq!(feats.get("streaming").unwrap().as_bool(), Some(true));
+        assert_eq!(feats.get("tools").unwrap().as_bool(), Some(true));
+        assert_eq!(feats.get("response_format").unwrap().as_bool(), Some(true));
         assert_eq!(feats.get("tokenize").unwrap().as_bool(), Some(true));
         assert_eq!(feats.get("prefix_cache").unwrap().as_bool(), Some(true));
-        assert_eq!(feats.get("tools").unwrap().as_bool(), Some(false));
 
         // 2. GET /health
         let health_resp = send_raw_http(
@@ -2066,7 +2500,7 @@ mod tests {
         let models_json =
             parse_json_bytes(models_resp.split("\r\n\r\n").nth(1).unwrap().as_bytes()).unwrap();
         let m0 = &models_json.get("data").unwrap().as_array().unwrap()[0];
-        assert_eq!(m0.get("context_length").unwrap().as_f64(), Some(256.0));
+        assert_eq!(m0.get("context_length").unwrap().as_f64(), Some(1024.0));
         assert_eq!(
             m0.get("trained_context_length").unwrap().as_f64(),
             Some(32768.0)
@@ -2109,7 +2543,7 @@ mod tests {
         assert_eq!(tok_json.get("count").unwrap().as_f64(), Some(3.0));
         assert_eq!(tok_json.get("tokens").unwrap().as_array().unwrap().len(), 3);
 
-        let too_long_text = "Hi".repeat(260);
+        let too_long_text = "Hi".repeat(1040);
         let too_long_body = format!("{{\"text\":\"{too_long_text}\",\"add_bos\":true}}");
         let too_long_req = format!(
             "POST /v1/tokenize HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -2134,6 +2568,322 @@ mod tests {
         assert!(sse_resp.contains("\"finish_reason\":"));
         assert!(sse_resp.contains("\"usage\":{\"prompt_tokens\":"));
         assert!(sse_resp.ends_with("data: [DONE]\n\n"));
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn constrained_response_format_json_object_and_json_schema_http_and_sse_contract() {
+        let (_srv, handle) = build_tiny_test_server(None);
+        let addr = handle.local_addr();
+
+        // 1. Invalid `response_format` type -> HTTP 400 with `type: "invalid_response_format"`
+        let bad_rf =
+            r#"{"messages":[{"role":"user","content":"Hi"}],"response_format":{"type":"xml"}}"#;
+        let bad_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            bad_rf.len(),
+            bad_rf
+        );
+        let bad_resp = send_raw_http(addr, &bad_req);
+        assert!(
+            bad_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "{bad_resp}"
+        );
+        assert!(
+            bad_resp.contains("\"type\":\"invalid_response_format\""),
+            "{bad_resp}"
+        );
+
+        // 2. Budget too small for required JSON Schema -> HTTP 400 `invalid_response_format`
+        let tight_rf = r#"{"messages":[{"role":"user","content":"Hi"}],"max_tokens":1,"response_format":{"type":"json_object"}}"#;
+        let tight_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            tight_rf.len(),
+            tight_rf
+        );
+        let tight_resp = send_raw_http(addr, &tight_req);
+        assert!(
+            tight_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "{tight_resp}"
+        );
+        assert!(
+            tight_resp.contains("\"type\":\"invalid_response_format\""),
+            "{tight_resp}"
+        );
+
+        // 3. Non-streaming `json_object` on random test weights -> mathematically valid JSON object!
+        let obj_body = r#"{"messages":[{"role":"user","content":"Return an object"}],"temperature":0.7,"seed":42,"max_tokens":24,"response_format":{"type":"json_object"}}"#;
+        let obj_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            obj_body.len(),
+            obj_body
+        );
+        let obj_resp = send_raw_http(addr, &obj_req);
+        assert!(obj_resp.starts_with("HTTP/1.1 200 OK"), "{obj_resp}");
+        let obj_doc =
+            parse_json_bytes(obj_resp.split("\r\n\r\n").nth(1).unwrap().as_bytes()).unwrap();
+        let obj_content = obj_doc.get("choices").unwrap().as_array().unwrap()[0]
+            .get("message")
+            .unwrap()
+            .get("content")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        let parsed_obj = parse_json_bytes(obj_content.as_bytes())
+            .unwrap_or_else(|e| panic!("expected valid JSON object, got {obj_content:?}: {e}"));
+        assert!(
+            parsed_obj.as_object().is_some(),
+            "expected JSON object: {parsed_obj:?}"
+        );
+        assert!(obj_doc
+            .get("cortex")
+            .unwrap()
+            .get("structured")
+            .unwrap()
+            .as_object()
+            .is_some());
+
+        // 4. Non-streaming `json_schema` -> strictly matches enum + boolean + required fields!
+        let schema_body = r#"{
+            "messages":[{"role":"system","content":"Be concise."},{"role":"user","content":"Capital?"}],
+            "temperature":0.0,
+            "max_tokens":32,
+            "response_format":{
+                "type":"json_schema",
+                "json_schema":{
+                    "name":"capital_answer",
+                    "schema":{
+                        "type":"object",
+                        "properties":{
+                            "city":{"type":"string","enum":["Paris","Lyon"]},
+                            "ok":{"type":"boolean"}
+                        },
+                        "required":["city","ok"],
+                        "additionalProperties":false
+                    }
+                }
+            }
+        }"#;
+        let schema_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            schema_body.len(),
+            schema_body
+        );
+        let schema_resp = send_raw_http(addr, &schema_req);
+        assert!(schema_resp.starts_with("HTTP/1.1 200 OK"), "{schema_resp}");
+        let schema_doc =
+            parse_json_bytes(schema_resp.split("\r\n\r\n").nth(1).unwrap().as_bytes()).unwrap();
+        let schema_content = schema_doc.get("choices").unwrap().as_array().unwrap()[0]
+            .get("message")
+            .unwrap()
+            .get("content")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        let parsed_schema = parse_json_bytes(schema_content.as_bytes())
+            .unwrap_or_else(|e| panic!("expected valid schema JSON, got {schema_content:?}: {e}"));
+        let city = parsed_schema.get("city").unwrap().as_str().unwrap();
+        assert!(matches!(city, "Paris" | "Lyon"), "unexpected city: {city}");
+        assert!(parsed_schema.get("ok").unwrap().as_bool().is_some());
+        assert_eq!(parsed_schema.as_object().unwrap().len(), 2);
+
+        // 5. Streaming SSE `json_schema` (`stream: true`) -> reassembled deltas form valid schema JSON!
+        let sse_schema_body = schema_body.replacen(
+            "\"max_tokens\":32,",
+            "\"max_tokens\":32,\"stream\":true,",
+            1,
+        );
+        let sse_schema_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            sse_schema_body.len(),
+            sse_schema_body
+        );
+        let sse_schema_resp = send_raw_http(addr, &sse_schema_req);
+        assert!(
+            sse_schema_resp.starts_with("HTTP/1.1 200 OK"),
+            "{sse_schema_resp}"
+        );
+        assert!(sse_schema_resp.ends_with("data: [DONE]\n\n"));
+        let sse_payload = sse_schema_resp.split("\r\n\r\n").nth(1).unwrap();
+        let mut streamed_text = String::new();
+        for line in sse_payload.lines() {
+            if let Some(data) = line.strip_prefix("data: ") {
+                if data == "[DONE]" {
+                    break;
+                }
+                let chunk = parse_json_bytes(data.as_bytes()).unwrap();
+                if let Some(piece) = chunk
+                    .get("choices")
+                    .and_then(|c| c.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|c0| c0.get("delta"))
+                    .and_then(|d| d.get("content"))
+                    .and_then(|s| s.as_str())
+                {
+                    streamed_text.push_str(piece);
+                }
+            }
+        }
+        let parsed_sse_schema = parse_json_bytes(streamed_text.as_bytes()).unwrap_or_else(|e| {
+            panic!("expected valid streamed schema JSON, got {streamed_text:?}: {e}")
+        });
+        assert!(matches!(
+            parsed_sse_schema.get("city").and_then(|v| v.as_str()),
+            Some("Paris" | "Lyon")
+        ));
+        assert!(parsed_sse_schema
+            .get("ok")
+            .and_then(|v| v.as_bool())
+            .is_some());
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn cortex_grammar_token_index_builds_cleanly_on_real_bitnet_and_falcon3_vocabularies() {
+        for candidate in [
+            r"F:\gguf models\ggml-model-i2_s.gguf",
+            r"F:\gguf models\falcon3-7b-instruct-i2_s.gguf",
+        ] {
+            let p = Path::new(candidate);
+            if !p.exists() {
+                continue;
+            }
+            let gguf = crate::gguf::GgufFile::open(p).expect("open real GGUF header");
+            let tok = Tokenizer::from_gguf(&gguf).expect("load real GGUF tokenizer");
+            let eos_ids = tok.eos_token_ids().to_vec();
+            let idx = TokenIndex::from_vocab_bytes(tok.vocab_size(), &eos_ids, |id| {
+                tok.decode_token_bytes(id, false)
+            })
+            .unwrap_or_else(|e| panic!("TokenIndex::from_vocab_bytes failed on {candidate}: {e}"));
+            assert_eq!(idx.vocab_size(), tok.vocab_size());
+            for &eos in &eos_ids {
+                assert!(idx.is_eos(eos));
+                assert!(idx.token_bytes(eos).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn openai_tools_schema_constrained_non_streaming_sse_and_multiturn_history_contract() {
+        let (_srv, handle) = build_tiny_test_server(None);
+        let addr = handle.local_addr();
+
+        // 1. Unknown `tool_choice` function name -> HTTP 400 `invalid_tools`
+        let bad_tools = r#"{
+            "messages":[{"role":"user","content":"Weather?"}],
+            "tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{}}}}],
+            "tool_choice":{"type":"function","function":{"name":"missing_fn"}}
+        }"#;
+        let bad_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            bad_tools.len(),
+            bad_tools
+        );
+        let bad_resp = send_raw_http(addr, &bad_req);
+        assert!(
+            bad_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "{bad_resp}"
+        );
+        assert!(
+            bad_resp.contains("\"type\":\"invalid_tools\""),
+            "{bad_resp}"
+        );
+
+        // 2. Non-streaming `tool_choice: "required"` -> 100% schema-valid `tool_calls` + `finish_reason: "tool_calls"`
+        let req_body = r#"{
+            "messages":[{"role":"user","content":"Weather in Paris?"}],
+            "temperature":0.6,
+            "seed":7,
+            "max_tokens":96,
+            "tools":[{
+                "type":"function",
+                "function":{
+                    "name":"get_weather",
+                    "description":"Get city weather",
+                    "parameters":{
+                        "type":"object",
+                        "properties":{
+                            "city":{"type":"string","enum":["Paris","Lyon"]},
+                            "metric":{"type":"boolean"}
+                        },
+                        "required":["city","metric"],
+                        "additionalProperties":false
+                    }
+                }
+            }],
+            "tool_choice":"required"
+        }"#;
+        let http_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            req_body.len(),
+            req_body
+        );
+        let resp = send_raw_http(addr, &http_req);
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        let doc = parse_json_bytes(resp.split("\r\n\r\n").nth(1).unwrap().as_bytes()).unwrap();
+        let choice0 = &doc.get("choices").unwrap().as_array().unwrap()[0];
+        assert_eq!(
+            choice0.get("finish_reason").unwrap().as_str(),
+            Some("tool_calls")
+        );
+        let msg = choice0.get("message").unwrap();
+        assert_eq!(msg.get("content"), Some(&JsonValue::Null));
+        let tcs = msg.get("tool_calls").unwrap().as_array().unwrap();
+        assert_eq!(tcs.len(), 1);
+        assert_eq!(tcs[0].get("type").unwrap().as_str(), Some("function"));
+        let fn_obj = tcs[0].get("function").unwrap();
+        assert_eq!(fn_obj.get("name").unwrap().as_str(), Some("get_weather"));
+        let args_str = fn_obj.get("arguments").unwrap().as_str().unwrap();
+        let args_json = parse_json_bytes(args_str.as_bytes())
+            .unwrap_or_else(|e| panic!("expected valid tool arguments JSON {args_str:?}: {e}"));
+        assert!(matches!(
+            args_json.get("city").and_then(|v| v.as_str()),
+            Some("Paris" | "Lyon")
+        ));
+        assert!(args_json.get("metric").and_then(|v| v.as_bool()).is_some());
+
+        // 3. Streaming SSE (`stream: true`) with explicit function `tool_choice` -> emits `delta.tool_calls`
+        let sse_body = req_body.replacen(
+            "\"tool_choice\":\"required\"",
+            "\"stream\":true,\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}",
+            1,
+        );
+        let sse_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        );
+        let sse_resp = send_raw_http(addr, &sse_req);
+        assert!(sse_resp.starts_with("HTTP/1.1 200 OK"), "{sse_resp}");
+        assert!(sse_resp.contains("\"delta\":{\"tool_calls\":["));
+        assert!(sse_resp.contains("\"finish_reason\":\"tool_calls\""));
+        assert!(sse_resp.ends_with("data: [DONE]\n\n"));
+
+        // 4. Multi-turn follow-up carrying `assistant.tool_calls` + `role: "tool"` result
+        let followup_body = format!(
+            r#"{{
+                "messages":[
+                    {{"role":"user","content":"Weather in Paris?"}},
+                    {{"role":"assistant","content":null,"tool_calls":[{{"id":"call_0","type":"function","function":{{"name":"get_weather","arguments":"{}"}}}}]}},
+                    {{"role":"tool","tool_call_id":"call_0","content":"{{\"temp_c\":19}}"}}
+                ],
+                "max_tokens":4,
+                "tool_choice":"none"
+            }}"#,
+            json_escape(args_str)
+        );
+        let followup_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            followup_body.len(),
+            followup_body
+        );
+        let followup_resp = send_raw_http(addr, &followup_req);
+        assert!(
+            followup_resp.starts_with("HTTP/1.1 200 OK"),
+            "{followup_resp}"
+        );
 
         handle.shutdown();
     }
