@@ -21,7 +21,7 @@ fn print_usage_and_exit() -> ! {
     );
     eprintln!("  --bind, --host <addr>      Bind address (default: 127.0.0.1)");
     eprintln!("  --port, -p <port>          Bind port (default: 8080)");
-    eprintln!("  --max-seq-len, --ctx-size, -c <tokens>  KV cache context window (default: min(model_ctx, 4096))");
+    eprintln!("  --max-seq-len, --ctx-size, -c <tokens>  KV cache context window (default: min(model_ctx, 16384))");
     eprintln!("  --max-tokens <n>           Default max_tokens when omitted (default: 512)");
     eprintln!("  --model-id, --alias <id>   Model ID reported by /v1/models");
     eprintln!(
@@ -202,7 +202,7 @@ fn main() {
         });
 
     let max_seq_len = ctx_override
-        .unwrap_or_else(|| (loaded.config.context_length as usize).clamp(512, 4096))
+        .unwrap_or_else(|| (loaded.config.context_length as usize).clamp(512, 16384))
         .max(64);
 
     let cfg = ServerConfig {

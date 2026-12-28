@@ -69,7 +69,7 @@ Pure-Rust 1.58-bit inference engine. Ternary weights {-1, 0, +1}, zero multiplic
 
 ## Testing
 
-302 tests covering: bit packing roundtrips, I2S correctness, LUT-vs-I2S equivalence (exhaustive 9-combo), sub-byte alignment, quantization fidelity, layer forward passes, compression ratio, f16/bf16 conversion (exhaustive 65,536-pattern F16C/scalar equivalence, normals/subnormals/inf/NaN), GGUF header/metadata/tensor parsing (including Falcon-3 `vocab_size` derivation and `head_dim = 256`), source-f16 embedding preservation, end-to-end BitNet `I2_S` + `F16` and Falcon-3 untied-`F16` `load_model` GPU/CPU equivalence, control-token/chat-template and 3-stage `falcon3` BPE pre-tokenization, OpenAI HTTP/SSE endpoints (`/v1/capabilities`, `/v1/models`, `/v1/tokenize`, `/v1/chat/completions`, `/health`), FIPS 180-4 SHA-256, MultiSlice `--probe-json` mutual exclusion, and multi-turn KV-cache prefix reuse, TQ1_0 base-3 decode, TQ2_0 remap, RoPE properties (identity at pos 0, magnitude preservation, relative position, frequency hierarchy), softmax stability, GQA head grouping, causal masking, SiLU activation, SwiGLU gating, residual connections, full model forward pass with tied/untied embeddings, AVX-512 and ARM64 NEON lane/overflow simulators, and GPU/CPU cached equivalence.
+303 tests covering: bit packing roundtrips, I2S correctness, LUT-vs-I2S equivalence (exhaustive 9-combo), sub-byte alignment, quantization fidelity, layer forward passes, compression ratio, f16/bf16 conversion (exhaustive 65,536-pattern F16C/scalar equivalence, normals/subnormals/inf/NaN), GGUF header/metadata/tensor parsing (including Falcon-3 `vocab_size` derivation and `head_dim = 256`), source-f16 embedding preservation, end-to-end BitNet `I2_S` + `F16` and Falcon-3 untied-`F16` `load_model` GPU/CPU equivalence, control-token/chat-template, `TokenType::UserDefined` literal newline decoding, and 3-stage `falcon3` BPE pre-tokenization, OpenAI HTTP/SSE endpoints (`/v1/capabilities`, `/v1/models`, `/v1/tokenize`, `/v1/chat/completions`, `/health`), FIPS 180-4 SHA-256, MultiSlice `--probe-json` mutual exclusion, and multi-turn KV-cache prefix reuse, TQ1_0 base-3 decode, TQ2_0 remap, RoPE properties (identity at pos 0, magnitude preservation, relative position, frequency hierarchy), softmax stability, GQA head grouping, causal masking, SiLU activation, SwiGLU gating, residual connections, full model forward pass with tied/untied embeddings, AVX-512 and ARM64 NEON lane/overflow simulators, and GPU/CPU cached equivalence.
 
 ## Roadmap
 
@@ -87,7 +87,7 @@ Pure-Rust 1.58-bit inference engine. Ternary weights {-1, 0, +1}, zero multiplic
 - [x] Source-f16 embedding and float output storage preservation
 - [x] Real-GGUF numerical/quality validation and sustained backend benchmarking (`microsoft/BitNet-b1.58-2B-4T-gguf`)
 - [x] AVX-512 (`avx512f` + `avx512bw`) and ARM64 NEON kernels via `std::arch` (compile + lane-simulator verified; native silicon benchmarks open)
-- [~] Falcon3-7B-Instruct 1.58-bit GGUF support and validation (loader, 128 MiB GPU `f16` head chunking, `head_dim = 256`, and 3-stage `falcon3` tokenizer verified; real-GGUF benchmark pending download)
+- [x] Falcon3-7B-Instruct 1.58-bit GGUF support and validation (`tiiuae/Falcon3-7B-Instruct-1.58bit-GGUF`: 174–183 tok/s prefill, 74.3–81.4 tok/s decode on RTX 2080 SUPER)
 - [x] Zero-dependency OpenAI-compatible HTTP/1.1 & SSE server (`bitnet-serve`) + MultiSlice `--probe-json` & `/v1/capabilities` contract
 - [ ] Engine trait matching SharedEngine interface
 

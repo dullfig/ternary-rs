@@ -1,6 +1,6 @@
 # ternary-rs — implementation status
 
-Last verified: 2026-12-27, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (Vulkan) with real `microsoft/BitNet-b1.58-2B-4T-gguf` (`ggml-model-i2_s.gguf`).
+Last verified: 2026-12-28, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (Vulkan) with real `microsoft/BitNet-b1.58-2B-4T-gguf` (`1.19 GB`) and real `tiiuae/Falcon3-7B-Instruct-1.58bit-GGUF` (`3.28 GB`).
 
 ## Built
 
@@ -10,7 +10,9 @@ Last verified: 2026-12-27, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
   tokenizer (including verbatim `<|eot_id|>` / `<|begin_of_text|>` /
   `<|endoftext|>` / `<|user|>` / `<|assistant|>` control-token matching,
   multi-EOS stop IDs, `should_add_bos()` suppression when `bos == eos`,
-  3-stage `falcon3` pre-tokenization, and `tokenizer.chat_template` detection
+  3-stage `falcon3` pre-tokenization, raw UTF-8 decoding of
+  `TokenType::UserDefined` added tokens such as Falcon-3's literal `"\n"` ID 12,
+  and `tokenizer.chat_template` detection
   for BitNet `User: ...<|eot_id|>Assistant: `, LLaMA-3, Falcon-3, and ChatML),
   sampler, and `load_model()` wiring into the full transformer.
 - F32 activations at layer boundaries; i8 is used only for quantized ternary
@@ -67,8 +69,8 @@ Last verified: 2026-12-27, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
 
 ## Verification
 
-- `cargo test --release -- --test-threads=1`: **302 passed**.
-- `cargo test --no-default-features --release --lib`: **290 passed**.
+- `cargo test --release -- --test-threads=1`: **303 passed**.
+- `cargo test --no-default-features --release --lib`: **291 passed**.
 - `cargo clippy --lib --bins -- -D warnings`: clean, with and without GPU.
 - `RUSTDOCFLAGS="-D warnings -D missing_docs" cargo doc --no-deps --lib`: clean.
 - End-to-end `load_model()` integration tests build both a BitNet-b1.58 GGUF v3
@@ -89,6 +91,14 @@ Last verified: 2026-12-27, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
   scalar, 100% top-1 and 5/5 top-5 prompt agreement, and coherent factual greedy
   completions (including `"User: What is the capital of France?<|eot_id|>Assistant: "`
   → `"The capital of France is Paris."` + `<|eot_id|>` stop, 7/7 exact token match).
+- Real `tiiuae/Falcon3-7B-Instruct-1.58bit-GGUF` (`falcon3-7b-instruct-i2_s.gguf`,
+  `3,278,680,768` bytes, SHA256 `612ab67d4c5f...35c6`) verified end-to-end across
+  resident Vulkan (`2,355 MB` resident GPU weights, chunked `768 MiB` `f16`
+  `output.weight`, `head_dim = 256`, `fit: "green"`, `16,384` recommended context)
+  and multi-core AVX2: 100% top-1 and 5/5 top-5 prompt agreement across all 4
+  validation prompts, clean multi-line and LaTeX completions (`"\boxed{4}"`), and
+  7/7 exact greedy token match on `"<|user|>\nWhat is the capital of France?\n<|assistant|>\n"`
+  → `"The capital of France is Paris."` + `<|endoftext|>` stop (`11`).
 
 ## Measured performance
 
@@ -109,6 +119,25 @@ Real-prompt greedy verification (16-token cap, AVX2 vs. Vulkan):
 - `"The sum of 2 and 2 is"` → `top1_match = true`, `5/5` top-5 overlap (`"... 4."`).
 - `"User: What is the capital of France?<|eot_id|>Assistant: "` → `top1_match = true`, `5/5` top-5 overlap, `7/7` identical greedy tokens (`"The capital of France is Paris."` followed immediately by `<|eot_id|>` `128009`).
 
+### Real `tiiuae/Falcon3-7B-Instruct-1.58bit-GGUF` (`falcon3-7b-instruct-i2_s.gguf`, 2,355 MB resident GPU weights)
+
+28 layers, 3072 embedding, 23040 intermediate (`SiLU`, no sub-norms), 12 query /
+4 KV heads (`head_dim = 256`), 131080 untied `f16` `output.weight` (chunked
+across `<= 128 MiB` GPU bindings; `token_embd.weight` stays in host RAM as `f16`),
+32768 trained context (`21,353` max 1-slot VRAM context on 8 GB RTX 2080 SUPER).
+Release build, 3-trial sustained medians on i7-9700K + RTX 2080 SUPER:
+
+| Real-GGUF workload (3 trials, median) | Multi-core AVX2 | Resident wgpu/Vulkan |
+|---|---:|---:|
+| **32-tok prefill / 64-tok decode** | 601.1 ms (`53.2` tok/s) / 88.2 ms (`11.34` tok/s) | **183.7 ms (`174.2` tok/s, best `178.3`)** / **12.8 ms (`78.24` tok/s, isolated best `81.39`)** |
+| **128-tok prefill / 64-tok decode** | 2831.3 ms (`45.2` tok/s) / 89.0 ms (`11.23` tok/s) | **701.2 ms (`182.5` tok/s, best `183.1`)** / **13.5 ms (`74.30` tok/s, best `74.45`)** |
+
+Real-prompt greedy verification (16-token cap, AVX2 vs. Vulkan):
+- `"The capital of France is"` → top-1 `" Paris"` (`score = 14.0720`), `5/5` top-5 overlap, `16/16` exact greedy token match (`"The capital of France is Paris.\n\n\nProblem:Passage: The 1998"`).
+- `"In computer science, a binary search algorithm"` → `top1_match = true`, `5/5` top-5 overlap (`"...is a method for finding a specific value / a value of interest within a sorted list of items."`).
+- `"The sum of 2 and 2 is"` → `top1_match = true`, `5/5` top-5 overlap (`"The sum of 2 and 2 is 4.\n\nThus, the [final] answer is \boxed{4}."`).
+- `"<|user|>\nWhat is the capital of France?\n<|assistant|>\n"` → `top1_match = true`, `5/5` top-5 overlap, `7/7` identical greedy tokens (`"The capital of France is Paris."` followed immediately by `<|endoftext|>` `11`).
+
 ### Synthetic 2B attribution history
 
 On the synthetic 2B benchmark (same 30-layer shape):
@@ -124,12 +153,10 @@ not used as a proxy for model-level backend selection.
 
 ## Next, in measured-impact order
 
-1. Validate and benchmark real `tiiuae/Falcon3-7B-Instruct-1.58bit-GGUF`
-   (`ggml-model-i2_s.gguf`, 3.28 GB) across resident Vulkan and multi-core AVX2.
-2. Integrate `device-probe` for measured GPU capabilities/device selection and
+1. Integrate `device-probe` for measured GPU capabilities/device selection and
    `vram-heap` for budgeted static weights, KV storage, and reusable workspaces.
    Their wgpu version must match ours; adoption alone is not a speedup claim.
-3. Benchmark `Avx512Backend` and `NeonBackend` directly on AVX-512 (`avx512f` +
+2. Benchmark `Avx512Backend` and `NeonBackend` directly on AVX-512 (`avx512f` +
    `avx512bw`) and ARM64 (`aarch64`) hardware when available.
 
 ## Guardrails
