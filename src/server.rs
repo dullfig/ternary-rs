@@ -155,6 +155,7 @@ struct ModelFileMetadata {
 /// Shared server state across accepted HTTP connections.
 pub struct OpenAiServer {
     session: Mutex<EngineSession>,
+    chat_template: ChatTemplate,
     config: ServerConfig,
     created_unix: u64,
     started_at: Instant,
@@ -172,8 +173,10 @@ impl OpenAiServer {
         let created_unix = unix_timestamp_secs();
         let default_trained_ctx = config.max_seq_len as u32;
         let session = EngineSession::new(model, tokenizer, &config);
+        let chat_template = session.chat_template;
         Arc::new(Self {
             session: Mutex::new(session),
+            chat_template,
             config,
             created_unix,
             started_at: Instant::now(),
@@ -238,7 +241,7 @@ impl OpenAiServer {
 
     /// Return the active `ChatTemplate` used to format `/v1/chat/completions` conversations.
     pub fn chat_template(&self) -> ChatTemplate {
-        self.session.lock().unwrap().chat_template
+        self.chat_template
     }
 
     /// Run a blocking HTTP/1.1 accept loop on `listener` until an unrecoverable socket error occurs.
@@ -634,17 +637,25 @@ impl OpenAiServer {
                             .map(|(n, a)| (n.as_str(), a.as_str()))
                             .collect();
                         let opt_content = (!content.is_empty()).then_some(content.as_str());
-                        content = grammar_tools::format_assistant_tool_calls(opt_content, &refs);
+                        content = format_assistant_tool_calls_for_template(
+                            self.chat_template,
+                            opt_content,
+                            &refs,
+                        );
                     }
                 }
             } else if role.eq_ignore_ascii_case("tool") {
                 let tool_call_id = m.get("tool_call_id").and_then(|v| v.as_str());
-                content = grammar_tools::format_tool_result(Some(content.as_str()), tool_call_id);
+                content = format_tool_result_for_template(
+                    self.chat_template,
+                    Some(content.as_str()),
+                    tool_call_id,
+                );
             }
             parsed_msgs.push((role, content));
         }
 
-        let params = match parse_gen_params(&json, &self.config) {
+        let params = match parse_gen_params(&json, &self.config, self.chat_template) {
             Ok(p) => p,
             Err(err) => {
                 write_json_error(
@@ -756,7 +767,7 @@ impl OpenAiServer {
             }
         };
 
-        let params = match parse_gen_params(&json, &self.config) {
+        let params = match parse_gen_params(&json, &self.config, ChatTemplate::Raw) {
             Ok(p) => p,
             Err(err) => {
                 write_json_error(
@@ -904,12 +915,6 @@ impl OpenAiServer {
             None
         };
 
-        let prefill_start = Instant::now();
-        let (last_logits, cached_prefix_tokens) = session.prefill_with_prefix_reuse(prompt_ids);
-        let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
-
-        let mut sampler = Sampler::new(params.sampler_config.clone(), params.seed);
-
         if params.stream {
             write_sse_headers(writer)?;
             if kind == EndpointKind::Chat {
@@ -924,6 +929,12 @@ impl OpenAiServer {
                 }
             }
         }
+
+        let prefill_start = Instant::now();
+        let (last_logits, cached_prefix_tokens) = session.prefill_with_prefix_reuse(prompt_ids);
+        let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+
+        let mut sampler = Sampler::new(params.sampler_config.clone(), params.seed);
 
         let decode_start = Instant::now();
         let mut utf8_stream = Utf8StreamBuffer::default();
@@ -1311,7 +1322,11 @@ impl ParamError {
     }
 }
 
-fn parse_gen_params(json: &JsonValue, cfg: &ServerConfig) -> Result<GenParams, ParamError> {
+fn parse_gen_params(
+    json: &JsonValue,
+    cfg: &ServerConfig,
+    chat_template: ChatTemplate,
+) -> Result<GenParams, ParamError> {
     let model = json
         .get("model")
         .and_then(|v| v.as_str())
@@ -1454,8 +1469,7 @@ fn parse_gen_params(json: &JsonValue, cfg: &ServerConfig) -> Result<GenParams, P
         && !tools_defs.is_empty()
         && !matches!(tool_choice, ToolChoice::None)
     {
-        let s = grammar_tools::system_instruction_with_choice(&tools_defs, &tool_choice);
-        (!s.is_empty()).then_some(s)
+        build_tools_instruction(&tools_defs, &tool_choice, chat_template)
     } else {
         None
     };
@@ -1479,6 +1493,135 @@ fn parse_gen_params(json: &JsonValue, cfg: &ServerConfig) -> Result<GenParams, P
         tool_choice,
         tools_instruction,
     })
+}
+
+fn build_tools_instruction(
+    tools: &[ToolDef],
+    choice: &ToolChoice,
+    chat_template: ChatTemplate,
+) -> Option<String> {
+    if tools.is_empty() || matches!(choice, ToolChoice::None) {
+        return None;
+    }
+    match chat_template {
+        ChatTemplate::Falcon3Role => build_falcon3_tools_instruction(tools, choice),
+        _ => {
+            let s = grammar_tools::system_instruction_with_choice(tools, choice);
+            (!s.is_empty()).then_some(s)
+        }
+    }
+}
+
+/// Build the Falcon-3 native `<tools>[...]</tools>` + `<tool_call>[...]</tool_call>` system prompt
+/// aligned with `tiiuae/Falcon3-*-Instruct`'s fine-tuned `tokenizer.chat_template`, while keeping
+/// non-tool conversational replies as plain prose so `ToolGrammarSession` (`min: 1` call array)
+/// only activates when a tool call is genuinely emitted.
+fn build_falcon3_tools_instruction(tools: &[ToolDef], choice: &ToolChoice) -> Option<String> {
+    if tools.is_empty() || matches!(choice, ToolChoice::None) {
+        return None;
+    }
+    let mut tool_entries = Vec::with_capacity(tools.len());
+    for tool in tools {
+        if let ToolChoice::Function(ref target) = choice {
+            if &tool.name != target {
+                continue;
+            }
+        }
+        tool_entries.push(format!(
+            "{{\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"description\":\"{}\",\"parameters\":{}}}}}",
+            json_escape(&tool.name),
+            json_escape(&tool.description),
+            tool.parameters
+        ));
+    }
+    if tool_entries.is_empty() {
+        return None;
+    }
+
+    let mut out = String::new();
+    out.push_str(
+        "You are an expert in composing functions. You are given a conversation and a set of possible functions.\n\
+         You have access to the following tools:\n<tools>[",
+    );
+    out.push_str(&tool_entries.join(","));
+    out.push_str("]</tools>\n\n");
+
+    match choice {
+        ToolChoice::Required => {
+            out.push_str(
+                "You MUST call one or more of the tools above now. Respond directly with a JSON array of tool calls and NO other text:\n\
+                 [{\"name\": \"function_name1\", \"arguments\": {\"argument1\": \"value1\"}}]",
+            );
+        }
+        ToolChoice::Function(ref name) => {
+            out.push_str(&format!(
+                "You MUST call the `{name}` tool now. Respond directly with a JSON array and NO other text:\n\
+                 [{{\"name\": \"{name}\", \"arguments\": {{\"argument1\": \"value1\"}}}}]"
+            ));
+        }
+        ToolChoice::Auto => {
+            out.push_str(
+                "When one or more function/tool calls are needed to fulfill the latest user message (including requests inside XML tags such as <capsule>), \
+                 your output MUST strictly adhere to the following format with NO other text (never echo the user prompt or <capsule> envelope):\n\
+                 <tool_call>[\n{\"name\": \"function_name1\", \"arguments\": {\"argument1\": \"value1\", \"argument2\": \"value2\"}}\n]</tool_call>\n\
+                 Only call tools whose inputs are already available; if a later step depends on the output of an earlier tool (such as fetching a URL before summarizing or sending its contents), \
+                 call ONLY the first tool now and wait for its <tool_response> in the next turn.\n\
+                 If no function/tool call is needed right now (for example, an initial greeting or a plain conversational reply), respond directly in plain text without <tool_call>.",
+            );
+        }
+        ToolChoice::None => {}
+    }
+    Some(out)
+}
+
+fn format_assistant_tool_calls_for_template(
+    chat_template: ChatTemplate,
+    content: Option<&str>,
+    calls: &[(&str, &str)],
+) -> String {
+    if chat_template != ChatTemplate::Falcon3Role {
+        return grammar_tools::format_assistant_tool_calls(content, calls);
+    }
+    let mut items = Vec::with_capacity(calls.len());
+    for &(name, args_raw) in calls {
+        let trimmed = args_raw.trim();
+        let args_json = if trimmed.is_empty() {
+            "{}".to_string()
+        } else if parse_json_bytes(trimmed.as_bytes())
+            .ok()
+            .is_some_and(|v| matches!(v, JsonValue::Object(_)))
+        {
+            trimmed.to_string()
+        } else {
+            format!("{{\"value\":\"{}\"}}", json_escape(args_raw))
+        };
+        items.push(format!(
+            "{{\"name\":\"{}\",\"arguments\":{}}}",
+            json_escape(name),
+            args_json
+        ));
+    }
+    let mut out = content.unwrap_or_default().trim().to_string();
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str("<tool_call>[");
+    out.push_str(&items.join(","));
+    out.push_str("]</tool_call>");
+    out
+}
+
+fn format_tool_result_for_template(
+    chat_template: ChatTemplate,
+    content: Option<&str>,
+    tool_call_id: Option<&str>,
+) -> String {
+    let base = grammar_tools::format_tool_result(content, tool_call_id);
+    if chat_template == ChatTemplate::Falcon3Role {
+        format!("<tool_response>\n{base}\n</tool_response>")
+    } else {
+        base
+    }
 }
 
 fn extract_message_content(val: Option<&JsonValue>) -> String {
@@ -2298,10 +2441,12 @@ mod tests {
     }
 
     fn send_raw_http(addr: SocketAddr, raw_req: &str) -> String {
+        send_raw_http_timeout(addr, raw_req, Duration::from_secs(10))
+    }
+
+    fn send_raw_http_timeout(addr: SocketAddr, raw_req: &str, timeout: Duration) -> String {
         let mut stream = TcpStream::connect(addr).expect("connect to test server");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
+        stream.set_read_timeout(Some(timeout)).unwrap();
         stream.write_all(raw_req.as_bytes()).unwrap();
         stream.flush().unwrap();
         let mut resp = String::new();
@@ -2883,6 +3028,311 @@ mod tests {
         assert!(
             followup_resp.starts_with("HTTP/1.1 200 OK"),
             "{followup_resp}"
+        );
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn falcon3_native_tools_prompt_and_history_formatting() {
+        let tools_raw = r#"[{"type":"function","function":{"name":"WebFetch","description":"Fetch URL","parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"],"additionalProperties":false}}},{"type":"function","function":{"name":"send_capsule","description":"Send capsule","parameters":{"type":"object","properties":{"to":{"type":"string"}},"required":["to"]}}}]"#;
+        let defs = grammar_tools::parse_tools_json_str(Some(tools_raw)).unwrap();
+
+        // 1. Falcon3Role Auto uses `<tools>[...]</tools>` + `<tool_call>[...]</tool_call>`
+        let f3_auto =
+            build_tools_instruction(&defs, &ToolChoice::Auto, ChatTemplate::Falcon3Role).unwrap();
+        assert!(
+            f3_auto.contains("<tools>[{\"type\":\"function\",\"function\":{\"name\":\"WebFetch\"")
+        );
+        assert!(f3_auto.contains("]</tools>"));
+        assert!(f3_auto.contains("<tool_call>[\n"));
+        assert!(f3_auto.contains("]</tool_call>"));
+        assert!(!f3_auto.contains("Available tools:\n"));
+
+        // 2. Falcon3Role Function filters `<tools>[...]</tools>` to target tool and requests direct JSON array
+        let f3_fn = build_tools_instruction(
+            &defs,
+            &ToolChoice::Function("WebFetch".to_string()),
+            ChatTemplate::Falcon3Role,
+        )
+        .unwrap();
+        assert!(f3_fn.contains("\"name\":\"WebFetch\""));
+        assert!(!f3_fn.contains("\"name\":\"send_capsule\""));
+        assert!(f3_fn.contains("[{\"name\": \"WebFetch\""));
+
+        // 3. Non-Falcon templates continue using Cortex's generic ChatML/BitNet instruction
+        let generic =
+            build_tools_instruction(&defs, &ToolChoice::Auto, ChatTemplate::BitNetRoleEot).unwrap();
+        assert!(generic.contains("Available tools:\n"));
+
+        // 4. Falcon3Role assistant tool_calls history formats as `<tool_call>[...]</tool_call>` array
+        let hist = format_assistant_tool_calls_for_template(
+            ChatTemplate::Falcon3Role,
+            Some("Fetching feed."),
+            &[("WebFetch", "{\"url\":\"https://example.com\"}")],
+        );
+        assert_eq!(
+            hist,
+            "Fetching feed.\n<tool_call>[{\"name\":\"WebFetch\",\"arguments\":{\"url\":\"https://example.com\"}}]</tool_call>"
+        );
+
+        // 5. Falcon3Role tool results wrap inside `<tool_response>...</tool_response>`
+        let tr = format_tool_result_for_template(
+            ChatTemplate::Falcon3Role,
+            Some("{\"ok\":true}"),
+            Some("call_0"),
+        );
+        assert!(tr.starts_with("<tool_response>\n{\"ok\":true}"));
+        assert!(tr.ends_with("</tool_response>"));
+    }
+
+    #[test]
+    #[ignore]
+    fn repro_falcon3_2turn_webfetch() {
+        let model_path = r"F:\gguf models\falcon3-7b-instruct-i2_s.gguf";
+        if !Path::new(model_path).exists() {
+            return;
+        }
+        let loaded = crate::loader::load_model(model_path).expect("load falcon3-7b");
+        let tools_json = r#"[
+            {
+                "type":"function",
+                "function":{
+                    "name":"WebFetch",
+                    "description":"Fetch the contents of an HTTP or HTTPS URL and return the response text.",
+                    "parameters":{
+                        "type":"object",
+                        "properties":{
+                            "url":{"type":"string","description":"The HTTP/HTTPS URL to fetch"}
+                        },
+                        "required":["url"],
+                        "additionalProperties":false
+                    }
+                }
+            },
+            {
+                "type":"function",
+                "function":{
+                    "name":"send_capsule",
+                    "description":"Send a capsule message to another agent on the team.",
+                    "parameters":{
+                        "type":"object",
+                        "properties":{
+                            "to":{"type":"string","description":"Recipient agent name (e.g. boss)"},
+                            "subject":{"type":"string","description":"Short subject line"},
+                            "note":{"type":"string","description":"Message body"},
+                            "reply_to":{"type":"string","description":"Optional capsule id being replied to"}
+                        },
+                        "required":["to","subject","note"],
+                        "additionalProperties":false
+                    }
+                }
+            },
+            {
+                "type":"function",
+                "function":{
+                    "name":"check_mail",
+                    "description":"Check incoming mail capsules in your inbox.",
+                    "parameters":{"type":"object","properties":{},"additionalProperties":false}
+                }
+            },
+            {
+                "type":"function",
+                "function":{
+                    "name":"who_covers",
+                    "description":"Look up which agent covers a topic or file.",
+                    "parameters":{"type":"object","properties":{"topic":{"type":"string"}},"required":["topic"],"additionalProperties":false}
+                }
+            },
+            {
+                "type":"function",
+                "function":{
+                    "name":"features",
+                    "description":"Read the project feature list.",
+                    "parameters":{"type":"object","properties":{"owner":{"type":"string"}},"additionalProperties":false}
+                }
+            },
+            {
+                "type":"function",
+                "function":{
+                    "name":"standup",
+                    "description":"Read recent team standup notes.",
+                    "parameters":{"type":"object","properties":{},"additionalProperties":false}
+                }
+            },
+            {
+                "type":"function",
+                "function":{
+                    "name":"team_status",
+                    "description":"Check current status of agents on the team.",
+                    "parameters":{"type":"object","properties":{},"additionalProperties":false}
+                }
+            },
+            {
+                "type":"function",
+                "function":{
+                    "name":"open_link",
+                    "description":"Open a capsule reasoning link.",
+                    "parameters":{"type":"object","properties":{"ref":{"type":"string"}},"required":["ref"],"additionalProperties":false}
+                }
+            }
+        ]"#;
+
+        let cfg = ServerConfig {
+            model_id: "Falcon3-7B-Instruct-1.58bit".to_string(),
+            max_seq_len: 8192,
+            default_max_tokens: 160,
+            api_key: None,
+            force_raw_template: false,
+            model_name_hint: loaded.config.model_name.clone(),
+        };
+        let srv = OpenAiServer::new(loaded.model, loaded.tokenizer, cfg);
+        assert_eq!(srv.chat_template(), ChatTemplate::Falcon3Role);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let handle = srv.spawn(listener).unwrap();
+        let addr = handle.local_addr();
+
+        // Realistic Loom job card system prompt including `<capsule>` envelope docs!
+        let sys = "## Your job\nYou cover: Researcher: fetches web pages and feeds with WebFetch and reports findings to boss.\nLead: boss\n\n## Messaging\n- Talk to other agents only with the send_capsule tool, and only to the names listed above.\n- Incoming capsules arrive wrapped in <capsule> envelopes. A message with no envelope is from your operator.\n- When boss sends a <capsule> asking you to fetch a URL, call WebFetch on that URL first, then send the summary to boss with send_capsule.";
+        let u1 = "Introduce yourself briefly in one or two sentences and confirm you are ready.";
+
+        // Turn 1 (`stream: true`, default temperature 0.7, seed 42)
+        let turn1_body = format!(
+            "{{\"messages\":[{{\"role\":\"system\",\"content\":\"{}\"}},{{\"role\":\"user\",\"content\":\"{}\"}}],\"tools\":{},\"stream\":true,\"temperature\":0.0,\"max_tokens\":80}}",
+            json_escape(sys),
+            json_escape(u1),
+            tools_json
+        );
+        let req1 = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            turn1_body.len(),
+            turn1_body
+        );
+        let sse1 = send_raw_http_timeout(addr, &req1, Duration::from_secs(90));
+        assert!(
+            sse1.contains("\"finish_reason\":\"stop\""),
+            "Turn 1 should stop cleanly as prose: {sse1}"
+        );
+        assert!(
+            !sse1.contains("\"tool_calls\""),
+            "Turn 1 should not emit tool_calls: {sse1}"
+        );
+
+        // Reconstruct Turn 1 assistant text from SSE delta chunks
+        let mut a1 = String::new();
+        for line in sse1.lines() {
+            if let Some(payload) = line.strip_prefix("data: ") {
+                if payload == "[DONE]" {
+                    continue;
+                }
+                if let Ok(chunk) = parse_json_bytes(payload.as_bytes()) {
+                    if let Some(choices) = chunk.get("choices").and_then(|v| v.as_array()) {
+                        if let Some(first) = choices.first() {
+                            if let Some(piece) = first
+                                .get("delta")
+                                .and_then(|d| d.get("content"))
+                                .and_then(|c| c.as_str())
+                            {
+                                a1.push_str(piece);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(!a1.trim().is_empty());
+
+        // Turn 2 (`stream: true`, `temperature: 0.0`) — `<capsule>` asking for WebFetch + send_capsule
+        let u2 = "<capsule id=\"c-001\" from=\"boss\" relation=\"lead\" via=\"hierarchy\" subject=\"BBC Latin America RSS\" sent=\"2026-12-28T22:10:00Z\">\n  <note>Please fetch https://feeds.bbci.co.uk/news/world/latin_america/rss.xml using WebFetch and then send_capsule the top 3 headlines to boss.</note>\n</capsule>";
+        let turn2_sse_body = format!(
+            "{{\"messages\":[{{\"role\":\"system\",\"content\":\"{}\"}},{{\"role\":\"user\",\"content\":\"{}\"}},{{\"role\":\"assistant\",\"content\":\"{}\"}},{{\"role\":\"user\",\"content\":\"{}\"}}],\"tools\":{},\"stream\":true,\"temperature\":0.0,\"max_tokens\":128}}",
+            json_escape(sys),
+            json_escape(u1),
+            json_escape(&a1),
+            json_escape(u2),
+            tools_json
+        );
+        let req2_sse = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            turn2_sse_body.len(),
+            turn2_sse_body
+        );
+        let sse2 = send_raw_http_timeout(addr, &req2_sse, Duration::from_secs(90));
+        assert!(
+            sse2.contains("\"finish_reason\":\"tool_calls\""),
+            "Turn 2 SSE must emit tool_calls: {sse2}"
+        );
+        assert!(
+            sse2.contains("WebFetch"),
+            "Turn 2 SSE must call WebFetch: {sse2}"
+        );
+        assert!(
+            sse2.contains("https://feeds.bbci.co.uk/news/world/latin_america/rss.xml"),
+            "{sse2}"
+        );
+
+        // Turn 2 (`stream: true`, default omitted `temperature` = 0.7, `seed: 42`)
+        let turn2_temp07_body = format!(
+            "{{\"messages\":[{{\"role\":\"system\",\"content\":\"{}\"}},{{\"role\":\"user\",\"content\":\"{}\"}},{{\"role\":\"assistant\",\"content\":\"{}\"}},{{\"role\":\"user\",\"content\":\"{}\"}}],\"tools\":{},\"stream\":true,\"seed\":42,\"max_tokens\":128}}",
+            json_escape(sys),
+            json_escape(u1),
+            json_escape(&a1),
+            json_escape(u2),
+            tools_json
+        );
+        let req2_temp07 = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            turn2_temp07_body.len(),
+            turn2_temp07_body
+        );
+        let sse2_temp07 = send_raw_http_timeout(addr, &req2_temp07, Duration::from_secs(90));
+        assert!(
+            sse2_temp07.contains("\"finish_reason\":\"tool_calls\""),
+            "Turn 2 at temp=0.7 must emit tool_calls: {sse2_temp07}"
+        );
+        assert!(sse2_temp07.contains("WebFetch"), "{sse2_temp07}");
+
+        // Turn 3 (`stream: true`, `temperature: 0.0`) — pass `assistant.tool_calls` + `role: "tool"` RSS result -> verify `send_capsule` to `boss`!
+        let rss_result = "<rss><channel><item><title>Headline 1: Regional summit opens</title></item><item><title>Headline 2: Trade deal signed</title></item><item><title>Headline 3: Solar grid expansion</title></item></channel></rss>";
+        let turn3_body = format!(
+            r#"{{
+                "messages":[
+                    {{"role":"system","content":"{}"}},
+                    {{"role":"user","content":"{}"}},
+                    {{"role":"assistant","content":"{}"}},
+                    {{"role":"user","content":"{}"}},
+                    {{"role":"assistant","content":null,"tool_calls":[{{"id":"call_0","type":"function","function":{{"name":"WebFetch","arguments":"{{\"url\":\"https://feeds.bbci.co.uk/news/world/latin_america/rss.xml\"}}"}}}}]}},
+                    {{"role":"tool","tool_call_id":"call_0","content":"{}"}}
+                ],
+                "tools":{},
+                "stream":true,
+                "temperature":0.0,
+                "max_tokens":160
+            }}"#,
+            json_escape(sys),
+            json_escape(u1),
+            json_escape(&a1),
+            json_escape(u2),
+            json_escape(rss_result),
+            tools_json
+        );
+        let req3 = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            turn3_body.len(),
+            turn3_body
+        );
+        let sse3 = send_raw_http_timeout(addr, &req3, Duration::from_secs(90));
+        assert!(
+            sse3.contains("\"finish_reason\":\"tool_calls\""),
+            "Turn 3 must call send_capsule: {sse3}"
+        );
+        assert!(
+            sse3.contains("send_capsule"),
+            "Turn 3 must invoke send_capsule: {sse3}"
+        );
+        assert!(
+            sse3.contains("boss"),
+            "Turn 3 send_capsule must target boss: {sse3}"
         );
 
         handle.shutdown();
