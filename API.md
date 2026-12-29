@@ -1,4 +1,4 @@
-# Ternary-rs API (v1.1.0)
+# Ternary-rs API (v2.0.0)
 
 ## Overview
 Pure-Rust 1.58-bit ternary LLM inference engine (`BitNet b1.58`, `Falcon-3 1.58-bit`) and OpenAI-compatible HTTP/1.1 & SSE server. The crate root (`src/lib.rs`) is the sole public API surface of `ternary-rs`. All SIMD (`AVX-512`, `AVX2`, `ARM64 NEON`), `wgpu`/WGSL compute shaders, packed tensor storage, and individual neural-network layers are private modules behind these exports.
@@ -106,9 +106,9 @@ let mut sampler = Sampler::new(SamplerConfig::top_k(40, 0.8), 42);
 
 ### `SamplerConfig`
 **Signature:** `pub use layers::sampler::SamplerConfig;`
-**Purpose:** Sampling hyperparameters controlling token selection in `Sampler` and `TransformerModel::generate`. Convenience constructors `SamplerConfig::greedy()`, `top_k(k, temp)`, and `top_p(p, temp)` return a configured value.
+**Purpose:** Sampling hyperparameters controlling token selection in `Sampler` and `TransformerModel::generate`. Fields: `temperature` (logit scaling factor; `0.0` selects deterministic greedy argmax), `top_k` (candidate count cap; `0` disables top-k filtering), `top_p` (nucleus cumulative probability threshold in `(0.0, 1.0]`; `1.0` disables), `repetition_penalty` (divisor/multiplier applied to recent token logits; `1.0` disables), and `repetition_window` (number of recent tokens tracked for repetition penalty; `0` disables).
 **Parameters:** `top_k(k, temp)` and `top_p(p, temp)` take the cap or threshold and the temperature, as named.
-**Returns:** A configured `SamplerConfig`.
+**Returns:** Convenience constructors `SamplerConfig::greedy()`, `top_k(k, temp)`, and `top_p(p, temp)` return a configured `SamplerConfig`.
 **Errors:** none; holds plain sampling configuration values.
 **Example:**
 ```rust
@@ -239,8 +239,8 @@ let prompt = tok.format_chat_user_turn(tpl, "What is 2+2?");
 
 ### `Tokenizer.format_chat_messages`
 **Signature:** `pub fn format_chat_messages( &self, template: ChatTemplate, messages: &[(&str, &str)], ) -> String`
-**Purpose:** Format a multi-turn conversation according to `template`, appending the assistant generation prompt at the end.
-**Parameters:** `template` - the `ChatTemplate` style to apply; `messages` - ordered `(role, content)` tuples (`"system"`, `"developer"`, `"user"`, `"assistant"`, `"tool"`).
+**Purpose:** Format a multi-turn conversation (`(role, content)` pairs) according to `template`, appending the assistant generation prompt at the end.
+**Parameters:** `template` - the `ChatTemplate` style to apply; `messages` - ordered slice of `(role, content)` tuples (`"system"`, `"developer"`, `"user"`, `"assistant"`, `"tool"`).
 **Returns:** The formatted prompt as a `String`.
 **Errors:** none
 **Example:**
@@ -286,7 +286,7 @@ let eot = tok.token_id("<|eot_id|>");
 
 ### `Tokenizer.encode`
 **Signature:** `pub fn encode(&self, text: &str, add_bos: bool) -> Vec<u32>`
-**Purpose:** Encode UTF-8 text into BPE token IDs, matching special/control tokens verbatim before pre-tokenization.
+**Purpose:** Encode UTF-8 `text` into BPE token IDs, matching special/control tokens verbatim before pre-tokenization.
 **Parameters:** `text` - input text or formatted chat prompt; `add_bos` - whether to prepend `bos_token_id()` if not already present (pass `should_add_bos()` for the model default).
 **Returns:** The token IDs as `Vec<u32>`.
 **Errors:** none
@@ -308,8 +308,8 @@ let text = tok.decode(&ids);
 
 ### `Tokenizer.decode_token_bytes`
 **Signature:** `pub fn decode_token_bytes(&self, id: u32, is_first_sentencepiece_tok: bool) -> Vec<u8>`
-**Purpose:** Decode a single generated token ID into its raw UTF-8 bytes for incremental streaming, so multi-byte UTF-8 sequences split across consecutive byte-level BPE tokens reassemble without `U+FFFD` replacement characters.
-**Parameters:** `id` - generated token ID; `is_first_sentencepiece_tok` - strip the leading SentencePiece space when `id` is the first completion token.
+**Purpose:** Decode a single generated token ID into its raw UTF-8 bytes for incremental streaming, allowing multi-byte UTF-8 sequences split across consecutive byte-level BPE tokens to reassemble without `U+FFFD` replacement characters.
+**Parameters:** `id` - generated token ID; `is_first_sentencepiece_tok` - strip leading SentencePiece space when `id` is the first completion token.
 **Returns:** The raw bytes as `Vec<u8>`.
 **Errors:** none
 **Example:**
@@ -466,7 +466,7 @@ let tpl = server.chat_template();
 
 ### `OpenAiServer.serve_blocking`
 **Signature:** `pub fn serve_blocking(self: &Arc<Self>, listener: TcpListener) -> io::Result<()>`
-**Purpose:** Run a blocking HTTP/1.1 accept loop until an unrecoverable socket error occurs.
+**Purpose:** Run a blocking HTTP/1.1 accept loop on `listener` until an unrecoverable socket error occurs.
 **Parameters:** `listener` - bound `TcpListener` accepting client connections.
 **Returns:** `Ok(())` as the loop's result type; the loop does not return normally.
 **Errors:** Returns `std::io::Error` if `listener.incoming()` yields an accept failure.
@@ -477,7 +477,7 @@ server.serve_blocking(std::net::TcpListener::bind("127.0.0.1:8080")?)?;
 
 ### `OpenAiServer.spawn`
 **Signature:** `pub fn spawn(self: &Arc<Self>, listener: TcpListener) -> io::Result<ServerHandle>`
-**Purpose:** Spawn the HTTP/1.1 accept loop on a background thread bound to `listener`.
+**Purpose:** Spawn the HTTP/1.1 accept loop on a background thread bound to `listener`, returning a `ServerHandle`.
 **Parameters:** `listener` - bound `TcpListener` (may be bound to port `0` for an ephemeral port).
 **Returns:** A `ServerHandle` for the background server.
 **Errors:** Returns `std::io::Error` if reading `local_addr()` or configuring non-blocking accept mode fails.
@@ -770,7 +770,7 @@ let kv = loaded.config.n_kv_heads;
 
 ### `ModelConfig.head_dim`
 **Signature:** `pub head_dim: u32`
-**Purpose:** Per-head query/key dimension (`{arch}.attention.key_length`, derived from `blk.0.attn_q.weight`, or `embedding_dim / n_heads`).
+**Purpose:** Per-head query/key dimension (`{arch}.attention.key_length`, `blk.0.attn_q.weight` rows / `n_heads`, or `embedding_dim / n_heads`).
 **Parameters:** none
 **Returns:** nothing
 **Errors:** none
@@ -1230,6 +1230,28 @@ GgmlType::TQ2_0
 GgmlType::I2S
 ```
 
+### `GgmlType.Q2_0`
+**Signature:** `Q2_0 = 42`
+**Purpose:** `llama.cpp` / PrismML `Q2_0` 2-bit block-scaled ternary (`64` weights + `f16` scale = `18` bytes, or legacy `128`-weight `34`-byte block).
+**Parameters:** none
+**Returns:** nothing
+**Errors:** none
+**Example:**
+```rust
+GgmlType::Q2_0
+```
+
+### `GgmlType.PQ2_0`
+**Signature:** `PQ2_0 = 142`
+**Purpose:** PrismML `PQ2_0` 2-bit block-scaled ternary (`128` weights + `f16` scale = `34` bytes, `2.125` bpw).
+**Parameters:** none
+**Returns:** nothing
+**Errors:** none
+**Example:**
+```rust
+GgmlType::PQ2_0
+```
+
 ### `GgufError`
 **Signature:** `pub enum GgufError`
 **Purpose:** Errors surfaced while opening, parsing, or extracting configuration from a GGUF v3 file.
@@ -1297,7 +1319,7 @@ if let Err(GgufError::UnsupportedTensorType(code)) = load_model(path) { /* unsup
 ```
 
 ### `GgufError.TensorShapeMismatch`
-**Signature:** `TensorShapeMismatch { /// Expected rank or element count. expected: u64, /// Actual rank or element count found in the file. actual: u64, }`
+**Signature:** `TensorShapeMismatch { expected: u64, actual: u64, }`
 **Purpose:** Tensor rank or element count did not match the expected dimensions.
 **Parameters:** none
 **Returns:** nothing
@@ -1319,7 +1341,7 @@ if let Err(GgufError::MissingMetadata(key)) = load_model(path) { eprintln!("miss
 ```
 
 ### `GgufError.MetadataTypeMismatch`
-**Signature:** `MetadataTypeMismatch { /// Metadata key that had the wrong value type. key: String, /// Human-readable expected GGUF value type. expected: &'static str, }`
+**Signature:** `MetadataTypeMismatch { key: String, expected: &'static str, }`
 **Purpose:** Metadata key existed, but its value type did not match what was expected.
 **Parameters:** none
 **Returns:** nothing
@@ -1353,7 +1375,7 @@ std::env::set_var(BACKEND_ENV, "cpu");
 
 ### `ROPE_LAYOUT_ENV`
 **Signature:** `pub const ROPE_LAYOUT_ENV: &str = "TERNARY_ROPE_LAYOUT";`
-**Purpose:** Environment variable overriding RoPE pair layout (`"interleaved"` or `"halved"`).
+**Purpose:** Environment variable name (`"TERNARY_ROPE_LAYOUT"`) overriding RoPE pair layout (`"interleaved"` or `"halved"`).
 **Parameters:** none
 **Returns:** nothing
 **Errors:** none
@@ -1363,10 +1385,10 @@ std::env::set_var(ROPE_LAYOUT_ENV, "halved");
 ```
 
 ## Changes since the last version
-v1.1.0 (adds)
+v2.0.0 (docs only)
 
-- Added: `OpenAiServer.set_model_metadata`, `OpenAiServer.compute_file_sha256`, `OpenAiServer.probe_json`.
-- Changed: none.
+- Added: `GgmlType.Q2_0`, `GgmlType.PQ2_0`.
+- Changed: Updated documentation for `SamplerConfig`, `ModelConfig.head_dim`, and `ROPE_LAYOUT_ENV`, and refreshed signatures for `GgufError.TensorShapeMismatch` and `GgufError.MetadataTypeMismatch`.
 - Removed: none.
 
 ## Not part of the API
