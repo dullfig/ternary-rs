@@ -40,6 +40,18 @@ const TQ1_BLOCK_ELEMENTS: usize = 256;
 /// TQ1_0 block byte size: 48 base-3 + 4 tail + 2 scale.
 const TQ1_BLOCK_BYTES: usize = 54;
 
+/// Q2_0 (`g64`) block size: 64 elements per block.
+const Q2_0_G64_BLOCK_ELEMENTS: usize = 64;
+
+/// Q2_0 (`g64`) block byte size: 2 scale bytes (`f16` `d`) + 16 data bytes (`qs[16]`).
+const Q2_0_G64_BLOCK_BYTES: usize = 18;
+
+/// PQ2_0 (`g128`) block size: 128 elements per block.
+const PQ2_0_G128_BLOCK_ELEMENTS: usize = 128;
+
+/// PQ2_0 (`g128`) block byte size: 2 scale bytes (`f16` `d`) + 32 data bytes (`qs[32]`).
+const PQ2_0_G128_BLOCK_BYTES: usize = 34;
+
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
@@ -115,6 +127,10 @@ pub enum GgmlType {
     TQ2_0 = 35,
     /// `BitNet.cpp` `I2_S` 2-bit interleaved ternary matrix + single per-tensor `f32` scale tail.
     I2S = 36,
+    /// `llama.cpp` / PrismML `Q2_0` 2-bit block-scaled ternary (`64` weights + `f16` scale = `18` bytes, or legacy `128`-weight `34`-byte block).
+    Q2_0 = 42,
+    /// PrismML `PQ2_0` 2-bit block-scaled ternary (`128` weights + `f16` scale = `34` bytes, `2.125` bpw).
+    PQ2_0 = 142,
 }
 
 impl TryFrom<u32> for GgmlType {
@@ -128,6 +144,8 @@ impl TryFrom<u32> for GgmlType {
             34 => Ok(GgmlType::TQ1_0),
             35 => Ok(GgmlType::TQ2_0),
             36 => Ok(GgmlType::I2S),
+            42 => Ok(GgmlType::Q2_0),
+            142 => Ok(GgmlType::PQ2_0),
             _ => Err(GgufError::UnsupportedTensorType(v)),
         }
     }
@@ -446,27 +464,83 @@ fn unpack_tq2_0_block(block: &[u8]) -> ([Ternary; TQ2_BLOCK_ELEMENTS], f32) {
     (values, scale)
 }
 
-/// Unpack TQ2_0 tensor data into a `TernaryTensor` and averaged weight scale.
+/// Unpack TQ2_0 tensor data into a `TernaryTensor`, preserving exact per-256-block `f16` scales
+/// (or collapsing to a uniform `f32` scalar when all blocks share identical `f16` scale bits).
 fn unpack_tq2_0(data: &[u8], rows: usize, cols: usize) -> (TernaryTensor, f32) {
     let n = rows * cols;
     let n_blocks = n.div_ceil(TQ2_BLOCK_ELEMENTS);
 
     let mut all_values = Vec::with_capacity(n);
-    let mut scale_sum = 0.0f64;
+    let mut flat_scales = Vec::with_capacity(n_blocks);
 
     for block_idx in 0..n_blocks {
         let start = block_idx * TQ2_BLOCK_BYTES;
         let block = &data[start..start + TQ2_BLOCK_BYTES];
-        let (values, scale) = unpack_tq2_0_block(block);
+        let (values, _scale) = unpack_tq2_0_block(block);
+        let scale_bits = u16::from_le_bytes([block[64], block[65]]);
 
         let remaining = n - block_idx * TQ2_BLOCK_ELEMENTS;
         let count = remaining.min(TQ2_BLOCK_ELEMENTS);
         all_values.extend_from_slice(&values[..count]);
-        scale_sum += scale.abs() as f64;
+        flat_scales.push(scale_bits);
     }
 
-    let avg_scale = (scale_sum / n_blocks as f64) as f32;
-    (TernaryTensor::pack(&all_values, rows, cols), avg_scale)
+    let tensor = TernaryTensor::pack(&all_values, rows, cols);
+    finalize_block_scaled_tensor(tensor, TQ2_BLOCK_ELEMENTS, flat_scales)
+}
+
+/// Unpack PrismML `PQ2_0` (`g128`: `2` `f16` scale bytes + `32` sequential 2-bit bytes = `34` bytes)
+/// or `Q2_0` (`g64`: `2` `f16` scale bytes + `16` sequential 2-bit bytes = `18` bytes; or legacy `g128`)
+/// without intermediate `Vec<Ternary>` expansion.
+fn unpack_q2_block_scaled(
+    data: &[u8],
+    rows: usize,
+    cols: usize,
+    block_elems: usize,
+) -> (TernaryTensor, f32) {
+    debug_assert!(matches!(block_elems, 64 | 128));
+    let n = rows * cols;
+    let qs_bytes = block_elems / 4;
+    let block_bytes = 2 + qs_bytes;
+    let n_blocks = n.div_ceil(block_elems);
+    let total_packed_bytes = n.div_ceil(4);
+
+    let mut seq_packed = vec![0u8; total_packed_bytes];
+    let mut flat_scales = Vec::with_capacity(n_blocks);
+
+    for block_idx in 0..n_blocks {
+        let start = block_idx * block_bytes;
+        let block = &data[start..start + block_bytes];
+        let d_bits = u16::from_le_bytes([block[0], block[1]]);
+        flat_scales.push(d_bits);
+
+        let dst_start = block_idx * qs_bytes;
+        let copy_len = (total_packed_bytes - dst_start).min(qs_bytes);
+        seq_packed[dst_start..dst_start + copy_len].copy_from_slice(&block[2..2 + copy_len]);
+    }
+
+    let tensor = TernaryTensor::from_packed(seq_packed, rows, cols);
+    finalize_block_scaled_tensor(tensor, block_elems, flat_scales)
+}
+
+#[inline]
+fn finalize_block_scaled_tensor(
+    tensor: TernaryTensor,
+    block_elems: usize,
+    flat_scales: Vec<u16>,
+) -> (TernaryTensor, f32) {
+    if flat_scales.is_empty() {
+        return (tensor, 1.0);
+    }
+    let first = flat_scales[0];
+    if flat_scales.iter().all(|&b| b == first) {
+        (tensor, f16_to_f32(first))
+    } else {
+        (
+            tensor.with_flat_block_scales_f16(block_elems, flat_scales),
+            1.0,
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -612,27 +686,28 @@ fn unpack_tq1_0_block(block: &[u8]) -> ([Ternary; TQ1_BLOCK_ELEMENTS], f32) {
     (values, scale)
 }
 
-/// Unpack TQ1_0 tensor data into a `TernaryTensor` and averaged weight scale.
+/// Unpack TQ1_0 tensor data into a `TernaryTensor`, preserving exact per-256-block `f16` scales.
 fn unpack_tq1_0(data: &[u8], rows: usize, cols: usize) -> (TernaryTensor, f32) {
     let n = rows * cols;
     let n_blocks = n.div_ceil(TQ1_BLOCK_ELEMENTS);
 
     let mut all_values = Vec::with_capacity(n);
-    let mut scale_sum = 0.0f64;
+    let mut flat_scales = Vec::with_capacity(n_blocks);
 
     for block_idx in 0..n_blocks {
         let start = block_idx * TQ1_BLOCK_BYTES;
         let block = &data[start..start + TQ1_BLOCK_BYTES];
-        let (values, scale) = unpack_tq1_0_block(block);
+        let (values, _scale) = unpack_tq1_0_block(block);
+        let scale_bits = u16::from_le_bytes([block[52], block[53]]);
 
         let remaining = n - block_idx * TQ1_BLOCK_ELEMENTS;
         let count = remaining.min(TQ1_BLOCK_ELEMENTS);
         all_values.extend_from_slice(&values[..count]);
-        scale_sum += scale.abs() as f64;
+        flat_scales.push(scale_bits);
     }
 
-    let avg_scale = (scale_sum / n_blocks as f64) as f32;
-    (TernaryTensor::pack(&all_values, rows, cols), avg_scale)
+    let tensor = TernaryTensor::pack(&all_values, rows, cols);
+    finalize_block_scaled_tensor(tensor, TQ1_BLOCK_ELEMENTS, flat_scales)
 }
 
 // ---------------------------------------------------------------------------
@@ -987,10 +1062,58 @@ impl GgufFile {
 
     /// Total raw byte footprint of all tensors declared in the GGUF header.
     pub fn total_tensor_bytes(&self) -> u64 {
+        let file_len = if self.path.as_os_str().is_empty() {
+            None
+        } else {
+            std::fs::metadata(&self.path).ok().map(|m| m.len())
+        };
         self.tensors
             .values()
-            .map(|info| tensor_byte_size(info.ggml_type, info.n_elements, self.alignment) as u64)
+            .map(|info| self.resolved_tensor_layout(info, file_len).0 as u64)
             .sum()
+    }
+
+    /// Resolve `(byte_size, q2_block_elems)` for `info`, automatically detecting legacy
+    /// `g128` (`34` bytes / `128` weights) tensors stored under `GgmlType::Q2_0` (`42`)
+    /// when the available byte span to the next tensor (or `total_stream_len`) is smaller
+    /// than `g64` (`18` bytes / `64` weights) and matches `g128`.
+    pub(crate) fn resolved_tensor_layout(
+        &self,
+        info: &TensorInfo,
+        total_stream_len: Option<u64>,
+    ) -> (usize, usize) {
+        if info.ggml_type == GgmlType::PQ2_0 {
+            let bytes = (info.n_elements as usize).div_ceil(PQ2_0_G128_BLOCK_ELEMENTS)
+                * PQ2_0_G128_BLOCK_BYTES;
+            return (bytes, PQ2_0_G128_BLOCK_ELEMENTS);
+        }
+        if info.ggml_type == GgmlType::Q2_0 {
+            let g64_bytes =
+                (info.n_elements as usize).div_ceil(Q2_0_G64_BLOCK_ELEMENTS) * Q2_0_G64_BLOCK_BYTES;
+            let g128_bytes = (info.n_elements as usize).div_ceil(PQ2_0_G128_BLOCK_ELEMENTS)
+                * PQ2_0_G128_BLOCK_BYTES;
+            let next_off = self
+                .tensors
+                .values()
+                .filter(|t| t.offset > info.offset)
+                .map(|t| t.offset)
+                .min();
+            let avail_span = match next_off {
+                Some(next) => Some(next - info.offset),
+                None => total_stream_len
+                    .and_then(|len| len.checked_sub(self.tensor_data_offset + info.offset)),
+            };
+            if let Some(avail) = avail_span {
+                if (avail as usize) < g64_bytes && (avail as usize) >= g128_bytes {
+                    return (g128_bytes, PQ2_0_G128_BLOCK_ELEMENTS);
+                }
+            }
+            return (g64_bytes, Q2_0_G64_BLOCK_ELEMENTS);
+        }
+        (
+            tensor_byte_size(info.ggml_type, info.n_elements, self.alignment),
+            0,
+        )
     }
 
     /// Borrow the complete map of tensor header descriptors keyed by tensor name.
@@ -1006,14 +1129,14 @@ impl GgufFile {
         self.tensors.get(name)
     }
 
-    /// Load a ternary tensor (TQ1_0, TQ2_0, or I2_S) by name.
+    /// Load a ternary tensor (`TQ1_0`, `TQ2_0`, `I2_S`, `Q2_0`, or `PQ2_0`) by name.
     pub(crate) fn load_ternary(&self, name: &str) -> Result<(TernaryTensor, f32)> {
         let info = self
             .tensors
             .get(name)
             .ok_or_else(|| GgufError::MissingMetadata(name.to_string()))?;
 
-        let data = self.read_tensor_data(info)?;
+        let (data, q2_block_elems) = self.read_tensor_data_with_layout(info)?;
         let (rows, cols) = if info.shape.len() == 2 {
             (info.shape[0], info.shape[1])
         } else {
@@ -1024,6 +1147,8 @@ impl GgufFile {
             GgmlType::TQ2_0 => unpack_tq2_0(&data, rows, cols),
             GgmlType::TQ1_0 => unpack_tq1_0(&data, rows, cols),
             GgmlType::I2S => unpack_i2s(&data, rows, cols),
+            GgmlType::Q2_0 => unpack_q2_block_scaled(&data, rows, cols, q2_block_elems),
+            GgmlType::PQ2_0 => unpack_q2_block_scaled(&data, rows, cols, PQ2_0_G128_BLOCK_ELEMENTS),
             other => {
                 return Err(GgufError::UnsupportedTensorType(other as u32));
             }
@@ -1061,13 +1186,28 @@ impl GgufFile {
         Ok(FloatTensor::new(float_data, info.shape.clone()))
     }
 
-    /// Load a 2D float table (`token_embd.weight` or float `output.weight`) while
-    /// preserving `GgmlType::F16` weights as raw `u16` halves instead of expanding to `f32`.
+    /// Load a 2D embedding or output table (`token_embd.weight` or `output.weight`),
+    /// preserving `F16` weights as raw `u16` halves and ternary weights (`PQ2_0`, `Q2_0`,
+    /// `TQ1_0`, `TQ2_0`, `I2_S`) as compressed 2-bit `TernaryTensor` storage.
     pub(crate) fn load_embedding_table(&self, name: &str) -> Result<EmbeddingTable> {
         let info = self
             .tensors
             .get(name)
             .ok_or_else(|| GgufError::MissingMetadata(name.to_string()))?;
+
+        if matches!(
+            info.ggml_type,
+            GgmlType::TQ1_0 | GgmlType::TQ2_0 | GgmlType::I2S | GgmlType::Q2_0 | GgmlType::PQ2_0
+        ) {
+            if info.shape.len() != 2 {
+                return Err(GgufError::TensorShapeMismatch {
+                    expected: 2,
+                    actual: info.shape.len() as u64,
+                });
+            }
+            let (tern, scale) = self.load_ternary(name)?;
+            return Ok(EmbeddingTable::from_ternary(tern, scale));
+        }
 
         let data = self.read_tensor_data(info)?;
         let table = load_embedding_table_data(&data, info.ggml_type, &info.shape, info.n_elements)?;
@@ -1084,17 +1224,23 @@ impl GgufFile {
         Ok(table)
     }
 
-    /// Read raw tensor bytes from the file.
-    fn read_tensor_data(&self, info: &TensorInfo) -> Result<Vec<u8>> {
-        let byte_size = tensor_byte_size(info.ggml_type, info.n_elements, self.alignment);
+    /// Read raw tensor bytes from the file along with resolved `Q2_0` block size (`64` or `128`).
+    fn read_tensor_data_with_layout(&self, info: &TensorInfo) -> Result<(Vec<u8>, usize)> {
+        let mut file = std::fs::File::open(&self.path)?;
+        let file_len = file.metadata().ok().map(|m| m.len());
+        let (byte_size, q2_block_elems) = self.resolved_tensor_layout(info, file_len);
 
         let abs_offset = self.tensor_data_offset + info.offset;
-        let mut file = std::fs::File::open(&self.path)?;
         file.seek(SeekFrom::Start(abs_offset))?;
 
         let mut buf = vec![0u8; byte_size];
         file.read_exact(&mut buf)?;
-        Ok(buf)
+        Ok((buf, q2_block_elems))
+    }
+
+    /// Read raw tensor bytes from the file.
+    fn read_tensor_data(&self, info: &TensorInfo) -> Result<Vec<u8>> {
+        Ok(self.read_tensor_data_with_layout(info)?.0)
     }
 
     /// Load a ternary tensor from an in-memory reader source.
@@ -1110,7 +1256,8 @@ impl GgufFile {
             .get(name)
             .ok_or_else(|| GgufError::MissingMetadata(name.to_string()))?;
 
-        let byte_size = tensor_byte_size(info.ggml_type, info.n_elements, self.alignment);
+        let stream_len = reader.seek(SeekFrom::End(0)).ok();
+        let (byte_size, q2_block_elems) = self.resolved_tensor_layout(info, stream_len);
         let abs_offset = self.tensor_data_offset + info.offset;
         reader.seek(SeekFrom::Start(abs_offset))?;
 
@@ -1127,6 +1274,8 @@ impl GgufFile {
             GgmlType::TQ2_0 => unpack_tq2_0(&buf, rows, cols),
             GgmlType::TQ1_0 => unpack_tq1_0(&buf, rows, cols),
             GgmlType::I2S => unpack_i2s(&buf, rows, cols),
+            GgmlType::Q2_0 => unpack_q2_block_scaled(&buf, rows, cols, q2_block_elems),
+            GgmlType::PQ2_0 => unpack_q2_block_scaled(&buf, rows, cols, PQ2_0_G128_BLOCK_ELEMENTS),
             other => return Err(GgufError::UnsupportedTensorType(other as u32)),
         };
 
@@ -1156,7 +1305,7 @@ impl GgufFile {
         Ok(FloatTensor::new(float_data, info.shape.clone()))
     }
 
-    /// Load a precision-preserving 2D float table from an in-memory reader source.
+    /// Load a precision-preserving 2D float or ternary table from an in-memory reader source.
     #[cfg(test)]
     pub(crate) fn load_embedding_table_from_reader<R: Read + Seek>(
         &self,
@@ -1167,6 +1316,20 @@ impl GgufFile {
             .tensors
             .get(name)
             .ok_or_else(|| GgufError::MissingMetadata(name.to_string()))?;
+
+        if matches!(
+            info.ggml_type,
+            GgmlType::TQ1_0 | GgmlType::TQ2_0 | GgmlType::I2S | GgmlType::Q2_0 | GgmlType::PQ2_0
+        ) {
+            if info.shape.len() != 2 {
+                return Err(GgufError::TensorShapeMismatch {
+                    expected: 2,
+                    actual: info.shape.len() as u64,
+                });
+            }
+            let (tern, scale) = self.load_ternary_from_reader(name, reader)?;
+            return Ok(EmbeddingTable::from_ternary(tern, scale));
+        }
 
         let byte_size = tensor_byte_size(info.ggml_type, info.n_elements, self.alignment);
         let abs_offset = self.tensor_data_offset + info.offset;
@@ -1218,6 +1381,14 @@ fn tensor_byte_size(ggml_type: GgmlType, n_elements: u64, _alignment: usize) -> 
         GgmlType::I2S => {
             // packed 2-bit data + 4-byte float scale
             n.div_ceil(4) + 4
+        }
+        GgmlType::Q2_0 => {
+            let n_blocks = n.div_ceil(Q2_0_G64_BLOCK_ELEMENTS);
+            n_blocks * Q2_0_G64_BLOCK_BYTES
+        }
+        GgmlType::PQ2_0 => {
+            let n_blocks = n.div_ceil(PQ2_0_G128_BLOCK_ELEMENTS);
+            n_blocks * PQ2_0_G128_BLOCK_BYTES
         }
     }
 }
@@ -1999,5 +2170,124 @@ mod tests {
             .load_embedding_table_from_reader("output_norm.weight", Cursor::new(data))
             .unwrap_err();
         assert!(matches!(err, GgufError::TensorShapeMismatch { .. }));
+    }
+
+    #[test]
+    fn pq2_0_and_q2_0_g64_and_legacy_g128_unpack_and_ternary_embedding_table() {
+        assert_eq!(GgmlType::try_from(42).unwrap(), GgmlType::Q2_0);
+        assert_eq!(GgmlType::try_from(142).unwrap(), GgmlType::PQ2_0);
+
+        // 1. Build a 2x128 PQ2_0 (`142`, g128) matrix with two distinct f16 scales: 0.25 and 1.5
+        let rows = 2usize;
+        let cols = 128usize;
+        let scales_pq2 = [0.25f32, 1.5f32];
+        let mut pq2_bytes = Vec::with_capacity(rows * PQ2_0_G128_BLOCK_BYTES);
+        for r in 0..rows {
+            let d_bits = crate::tensor::f32_to_f16(scales_pq2[r]);
+            pq2_bytes.extend_from_slice(&d_bits.to_le_bytes());
+            for j_byte in 0..32usize {
+                let mut packed = 0u8;
+                for slot in 0..4usize {
+                    let c = j_byte * 4 + slot;
+                    let code: u8 = ((r * 7 + c * 3) % 3) as u8; // 0->-1, 1->0, 2->+1
+                    packed |= code << (slot * 2);
+                }
+                pq2_bytes.push(packed);
+            }
+        }
+
+        // 2. Build a 2x128 Q2_0 (`42`, g64) matrix with 4 distinct sub-block scales: 0.5, 1.25, 0.75, 2.0
+        let scales_q2 = [0.5f32, 1.25f32, 0.75f32, 2.0f32];
+        let mut q2_g64_bytes = Vec::with_capacity(4 * Q2_0_G64_BLOCK_BYTES);
+        for sb in 0..4usize {
+            let r = sb / 2;
+            let sb_in_r = sb % 2;
+            let d_bits = crate::tensor::f32_to_f16(scales_q2[sb]);
+            q2_g64_bytes.extend_from_slice(&d_bits.to_le_bytes());
+            for j_byte in 0..16usize {
+                let mut packed = 0u8;
+                for slot in 0..4usize {
+                    let c = sb_in_r * 64 + j_byte * 4 + slot;
+                    let code: u8 = ((r * 11 + c * 5 + 1) % 3) as u8;
+                    packed |= code << (slot * 2);
+                }
+                q2_g64_bytes.push(packed);
+            }
+        }
+
+        // 3. Build a legacy Q2_0 (`42`, but g128 34-byte blocks) 16x128 tensor (`16 * 34 = 544` bytes < `32 * 18 = 576` bytes) at EOF
+        let leg_rows = 16usize;
+        let mut legacy_q2_g128_bytes = Vec::with_capacity(leg_rows * PQ2_0_G128_BLOCK_BYTES);
+        for r in 0..leg_rows {
+            let d_bits = crate::tensor::f32_to_f16(scales_pq2[r % 2]);
+            legacy_q2_g128_bytes.extend_from_slice(&d_bits.to_le_bytes());
+            legacy_q2_g128_bytes.extend_from_slice(&[0x55u8; 32]);
+        }
+
+        let mut b = GgufBuilder::new();
+        b.add_tensor(
+            "token_embd.weight",
+            &[rows as u64, cols as u64],
+            GgmlType::PQ2_0 as u32,
+            pq2_bytes,
+        );
+        b.add_tensor(
+            "blk.0.attn_q.weight",
+            &[rows as u64, cols as u64],
+            GgmlType::Q2_0 as u32,
+            q2_g64_bytes,
+        );
+        b.add_tensor(
+            "legacy_q2_g128.weight",
+            &[leg_rows as u64, cols as u64],
+            GgmlType::Q2_0 as u32,
+            legacy_q2_g128_bytes,
+        );
+        let data = b.build();
+
+        let gguf = GgufFile::open_reader(Cursor::new(data.clone())).unwrap();
+
+        // Verify PQ2_0 ternary `EmbeddingTable` row lookup matches `(code - 1) * d` exactly
+        let emb_table = gguf
+            .load_embedding_table_from_reader("token_embd.weight", Cursor::new(data.clone()))
+            .unwrap();
+        assert!(emb_table.is_ternary());
+        assert_eq!(emb_table.shape(), [rows, cols]);
+        for r in 0..rows {
+            let row_vals = emb_table.row_to_f32(r);
+            let d = f16_to_f32(crate::tensor::f32_to_f16(scales_pq2[r]));
+            for c in 0..cols {
+                let code = ((r * 7 + c * 3) % 3) as i32;
+                let expected = ((code - 1) as f32) * d;
+                assert!(
+                    (row_vals[c] - expected).abs() < 1e-6,
+                    "PQ2_0 emb mismatch at ({r},{c}): got {}, expected {expected}",
+                    row_vals[c]
+                );
+            }
+        }
+
+        // Verify Q2_0 (`g64`) preserves all 4 distinct 64-weight sub-block scales
+        let (q2_t, q2_global_s) = gguf
+            .load_ternary_from_reader("blk.0.attn_q.weight", Cursor::new(data.clone()))
+            .unwrap();
+        assert_eq!(q2_global_s, 1.0);
+        assert!(q2_t.has_block_scales());
+        let sub_sc = q2_t.subblock64_scales_f16().unwrap();
+        assert_eq!(sub_sc.len(), 4);
+        for sb in 0..4 {
+            assert_eq!(sub_sc[sb], crate::tensor::f32_to_f16(scales_q2[sb]));
+        }
+
+        // Verify legacy Q2_0 (`42` with 34-byte g128 blocks at EOF) auto-detects g128 without EOF failure
+        let (leg_t, leg_s) = gguf
+            .load_ternary_from_reader("legacy_q2_g128.weight", Cursor::new(data))
+            .unwrap();
+        assert_eq!(leg_s, 1.0);
+        let leg_sub = leg_t.subblock64_scales_f16().unwrap();
+        assert_eq!(leg_sub[0], crate::tensor::f32_to_f16(scales_pq2[0]));
+        assert_eq!(leg_sub[1], crate::tensor::f32_to_f16(scales_pq2[0]));
+        assert_eq!(leg_sub[2], crate::tensor::f32_to_f16(scales_pq2[1]));
+        assert_eq!(leg_sub[3], crate::tensor::f32_to_f16(scales_pq2[1]));
     }
 }

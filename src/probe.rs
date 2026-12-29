@@ -225,6 +225,8 @@ fn probe_single_gguf(path: &Path, on_gpu: bool, usable_budget_bytes: u64) -> Str
         Some(GgmlType::I2S) => "I2_S",
         Some(GgmlType::TQ1_0) => "TQ1_0",
         Some(GgmlType::TQ2_0) => "TQ2_0",
+        Some(GgmlType::Q2_0) => "Q2_0",
+        Some(GgmlType::PQ2_0) => "PQ2_0",
         Some(other) => {
             let reason = format!(
                 "dense float GGUF ({other:?} linear weights); handled by dense GGUF engine"
@@ -316,6 +318,9 @@ fn probe_single_gguf(path: &Path, on_gpu: bool, usable_budget_bytes: u64) -> Str
             GgmlType::I2S => info.n_elements.div_ceil(4) + 4,
             GgmlType::TQ1_0 => info.n_elements.div_ceil(256) * 54,
             GgmlType::TQ2_0 => info.n_elements.div_ceil(256) * 66,
+            GgmlType::Q2_0 | GgmlType::PQ2_0 => {
+                gguf.resolved_tensor_layout(info, Some(file_size_bytes)).0 as u64
+            }
         };
         gpu_weight_bytes += bytes;
     }

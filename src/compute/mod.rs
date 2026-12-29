@@ -34,7 +34,8 @@ pub trait ComputeBackend: Send + Sync + std::fmt::Debug {
     /// Returns: i32 accumulator per output feature.
     fn ternary_matvec(&self, weights: &TernaryTensor, input: &[i8]) -> Vec<i32>;
 
-    /// Zero-allocation scaled ternary matvec: `output[i] = (W · x)[i] as f32 * combined_scale`.
+    /// Zero-allocation scaled ternary matvec: `output[i] = (W · x)[i] as f32 * combined_scale`
+    /// (applying per-block `f16` scales when `weights.has_block_scales()` is `true`).
     fn ternary_matvec_scaled_into(
         &self,
         weights: &TernaryTensor,
@@ -43,6 +44,15 @@ pub trait ComputeBackend: Send + Sync + std::fmt::Debug {
         output: &mut [f32],
     ) {
         assert_eq!(output.len(), weights.rows(), "output dimension mismatch");
+        if weights.has_block_scales() {
+            crate::ops::matmul::ternary_matvec_block_scaled_scalar(
+                weights,
+                input,
+                combined_scale,
+                output,
+            );
+            return;
+        }
         let y_int = self.ternary_matvec(weights, input);
         for (dst, &acc) in output.iter_mut().zip(y_int.iter()) {
             *dst = acc as f32 * combined_scale;

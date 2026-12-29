@@ -135,6 +135,13 @@ impl MultiHeadAttention {
         self.o_proj.set_backend(backend);
     }
 
+    /// Borrow the active compute backend configured on `q_proj`, if any.
+    pub(crate) fn configured_backend(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::compute::ComputeBackend>> {
+        self.q_proj.configured_backend()
+    }
+
     /// Set the sub-normalization applied before the O projection (BitNet b1.58).
     pub fn set_o_sub_norm(&mut self, norm: RmsNorm) {
         self.o_sub_norm = Some(norm);

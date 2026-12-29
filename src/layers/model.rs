@@ -495,6 +495,20 @@ impl TransformerModel {
             "block embed_dim must match embedding dim"
         );
 
+        // When `output.weight` is tied to a ternary `token_embd.weight` (`PQ2_0` / `Q2_0` / `TQ*` / `I2_S`),
+        // promote `TiedEmbedding` directly into a ternary `BitLinear` output projection so both CPU SIMD
+        // and chunked VRAM-resident GPU kernels execute it in compressed 2-bit ternary form.
+        let output_proj = match (&output_proj, embedding.as_ternary()) {
+            (OutputProjection::TiedEmbedding, Some((tern_w, tern_s))) => {
+                let proj = match blocks[0].attention().configured_backend() {
+                    Some(b) => BitLinear::with_backend((**tern_w).clone(), tern_s, b),
+                    None => BitLinear::new((**tern_w).clone(), tern_s),
+                };
+                OutputProjection::Linear(proj)
+            }
+            _ => output_proj,
+        };
+
         // Validate output projection dimensions up front before any GPU upload.
         match &output_proj {
             OutputProjection::Linear(ref proj) => {

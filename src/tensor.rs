@@ -11,6 +11,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// Monotonic ID generator so GPU backends can cache immutable packed weights in VRAM.
 fn next_tensor_id() -> u64 {
@@ -122,6 +123,12 @@ pub struct TernaryTensor {
     cols: usize,
     /// Whether `data` uses 128-weight SIMD-interleaved 32-byte blocks.
     interleaved_128: bool,
+    /// Optional per-subblock IEEE 754 `f16` (`u16` bits) weight scales (`PQ2_0`, `Q2_0`, `TQ2_0`, `TQ1_0`).
+    /// When `interleaved_128` is `true`, always normalized to `scale_block_size == 64`
+    /// (`rows * (cols / 64)` elements, i.e., `[d_lo64, d_hi64]` per 128-weight block).
+    block_scales_f16: Option<Vec<u16>>,
+    /// Number of weights covered by each entry in `block_scales_f16` (`0` when `block_scales_f16.is_none()`).
+    scale_block_size: usize,
 }
 
 impl TernaryTensor {
@@ -172,6 +179,8 @@ impl TernaryTensor {
             rows,
             cols,
             interleaved_128,
+            block_scales_f16: None,
+            scale_block_size: 0,
         }
     }
 
@@ -188,6 +197,8 @@ impl TernaryTensor {
             rows,
             cols,
             interleaved_128,
+            block_scales_f16: None,
+            scale_block_size: 0,
         }
     }
 
@@ -333,6 +344,8 @@ impl TernaryTensor {
                 rows,
                 cols,
                 interleaved_128: true,
+                block_scales_f16: None,
+                scale_block_size: 0,
             }
         } else {
             sanitize_packed_bytes_in_place(&mut data);
@@ -342,6 +355,8 @@ impl TernaryTensor {
                 rows,
                 cols,
                 interleaved_128: false,
+                block_scales_f16: None,
+                scale_block_size: 0,
             }
         }
     }
@@ -364,6 +379,87 @@ impl TernaryTensor {
             rows,
             cols,
             interleaved_128: true,
+            block_scales_f16: None,
+            scale_block_size: 0,
+        }
+    }
+
+    /// Attach flat GGUF per-block IEEE 754 `f16` (`u16` bits) scales (`block_elems` in `{64, 128, 256}`).
+    ///
+    /// When `self.is_interleaved_128()` is `true`, scales are normalized once into 64-weight
+    /// sub-block pairs (`rows * (cols / 64)` halves = `[d_lo64, d_hi64]` per 128-weight block)
+    /// so AVX2, AVX-512, NEON, and WGSL shaders share a single branch-free scale layout across
+    /// `Q2_0` (`g64`), `PQ2_0` (`g128`), and `TQ1_0`/`TQ2_0` (`g256`).
+    pub fn with_flat_block_scales_f16(mut self, block_elems: usize, flat_scales: Vec<u16>) -> Self {
+        assert!(
+            matches!(block_elems, 64 | 128 | 256),
+            "unsupported ternary scale block size: {block_elems}"
+        );
+        let total_elems = self.rows * self.cols;
+        let expected_flat = total_elems.div_ceil(block_elems);
+        assert!(
+            flat_scales.len() >= expected_flat,
+            "flat_scales length ({}) < expected ({expected_flat})",
+            flat_scales.len()
+        );
+        self.id = next_tensor_id();
+        if self.interleaved_128 {
+            let subblocks_per_row = self.cols / 64;
+            let mut norm = Vec::with_capacity(self.rows * subblocks_per_row);
+            for r in 0..self.rows {
+                let row_elem_base = r * self.cols;
+                for sb in 0..subblocks_per_row {
+                    let flat_elem = row_elem_base + sb * 64;
+                    norm.push(flat_scales[flat_elem / block_elems]);
+                }
+            }
+            self.block_scales_f16 = Some(norm);
+            self.scale_block_size = 64;
+        } else {
+            let mut trimmed = flat_scales;
+            trimmed.truncate(expected_flat);
+            self.block_scales_f16 = Some(trimmed);
+            self.scale_block_size = block_elems;
+        }
+        self
+    }
+
+    /// Whether this tensor carries per-block `f16` weight scales rather than a single matrix scalar.
+    #[inline]
+    pub fn has_block_scales(&self) -> bool {
+        self.block_scales_f16.is_some()
+    }
+
+    /// Raw per-block `f16` (`u16` bits) scale buffer, if present.
+    #[inline]
+    pub fn block_scales_f16(&self) -> Option<&[u16]> {
+        self.block_scales_f16.as_deref()
+    }
+
+    /// Normalized 64-element sub-block `f16` scales (`rows * (cols / 64)` entries, i.e.,
+    /// `[d_lo64, d_hi64]` per 128-weight block) when `is_interleaved_128()` and block-scaled.
+    #[inline]
+    pub fn subblock64_scales_f16(&self) -> Option<&[u16]> {
+        if self.interleaved_128 && self.scale_block_size == 64 {
+            self.block_scales_f16.as_deref()
+        } else {
+            None
+        }
+    }
+
+    /// Effective `f32` weight scale at `(row, col)` multiplied by `global_scale`.
+    #[inline]
+    pub fn weight_scale_at(&self, row: usize, col: usize, global_scale: f32) -> f32 {
+        match &self.block_scales_f16 {
+            Some(sc) if self.interleaved_128 && self.scale_block_size == 64 => {
+                let sb_per_row = self.cols / 64;
+                f16_to_f32(sc[row * sb_per_row + (col / 64)]) * global_scale
+            }
+            Some(sc) => {
+                let flat_idx = row * self.cols + col;
+                f16_to_f32(sc[flat_idx / self.scale_block_size]) * global_scale
+            }
+            None => global_scale,
         }
     }
 }
@@ -661,6 +757,10 @@ pub struct EmbeddingTable {
 enum EmbeddingStorage {
     F32(Vec<f32>),
     F16(Vec<u16>),
+    Ternary {
+        weights: Arc<TernaryTensor>,
+        scale: f32,
+    },
 }
 
 impl EmbeddingTable {
@@ -708,6 +808,20 @@ impl EmbeddingTable {
         Self::from_f32(tensor.into_data(), rows, cols)
     }
 
+    /// Construct a compressed ternary-backed `[rows, cols]` embedding table (`PQ2_0`, `Q2_0`, `TQ1_0`, `TQ2_0`, or `I2_S`).
+    pub fn from_ternary(weights: TernaryTensor, scale: f32) -> Self {
+        let rows = weights.rows();
+        let cols = weights.cols();
+        Self {
+            storage: EmbeddingStorage::Ternary {
+                weights: Arc::new(weights),
+                scale,
+            },
+            rows,
+            cols,
+        }
+    }
+
     #[inline]
     pub fn rows(&self) -> usize {
         self.rows
@@ -739,12 +853,30 @@ impl EmbeddingTable {
         matches!(self.storage, EmbeddingStorage::F16(_))
     }
 
+    /// Whether this table stores 2-bit packed ternary weights (`PQ2_0` / `Q2_0` / `TQ1_0` / `TQ2_0` / `I2_S`).
+    #[inline]
+    pub fn is_ternary(&self) -> bool {
+        matches!(self.storage, EmbeddingStorage::Ternary { .. })
+    }
+
+    /// Borrow the underlying packed `TernaryTensor` and global scale if stored in ternary format.
+    #[inline]
+    pub fn as_ternary(&self) -> Option<(&Arc<TernaryTensor>, f32)> {
+        match &self.storage {
+            EmbeddingStorage::Ternary { weights, scale } => Some((weights, *scale)),
+            _ => None,
+        }
+    }
+
     /// Resident host memory footprint of the weight buffer in bytes.
     #[inline]
     pub fn byte_len(&self) -> usize {
         match &self.storage {
             EmbeddingStorage::F32(v) => v.len() * std::mem::size_of::<f32>(),
             EmbeddingStorage::F16(v) => v.len() * std::mem::size_of::<u16>(),
+            EmbeddingStorage::Ternary { weights, .. } => {
+                weights.packed_len() + weights.block_scales_f16().map_or(0, std::mem::size_of_val)
+            }
         }
     }
 
@@ -753,7 +885,7 @@ impl EmbeddingTable {
     pub fn as_f32_slice(&self) -> Option<&[f32]> {
         match &self.storage {
             EmbeddingStorage::F32(v) => Some(v.as_slice()),
-            EmbeddingStorage::F16(_) => None,
+            _ => None,
         }
     }
 
@@ -761,8 +893,8 @@ impl EmbeddingTable {
     #[inline]
     pub fn as_f16_slice(&self) -> Option<&[u16]> {
         match &self.storage {
-            EmbeddingStorage::F32(_) => None,
             EmbeddingStorage::F16(v) => Some(v.as_slice()),
+            _ => None,
         }
     }
 
@@ -786,6 +918,38 @@ impl EmbeddingTable {
         match &self.storage {
             EmbeddingStorage::F32(data) => dst.copy_from_slice(&data[start..end]),
             EmbeddingStorage::F16(data) => convert_f16_slice_to_f32(&data[start..end], dst),
+            EmbeddingStorage::Ternary { weights, scale } => {
+                if weights.is_interleaved_128() {
+                    let n_blocks = self.cols / INTERLEAVE_WIDTH;
+                    let row_byte_base = row * n_blocks * INTERLEAVE_BYTES;
+                    let packed = weights.packed_data();
+                    let sub_scales = weights.subblock64_scales_f16();
+                    for b in 0..n_blocks {
+                        let (s_lo, s_hi) = match sub_scales {
+                            Some(sc) => {
+                                let idx = (row * n_blocks + b) * 2;
+                                (f16_to_f32(sc[idx]) * scale, f16_to_f32(sc[idx + 1]) * scale)
+                            }
+                            None => (*scale, *scale),
+                        };
+                        let blk_bytes = &packed[row_byte_base + b * INTERLEAVE_BYTES
+                            ..row_byte_base + (b + 1) * INTERLEAVE_BYTES];
+                        let out_blk = &mut dst[b * INTERLEAVE_WIDTH..(b + 1) * INTERLEAVE_WIDTH];
+                        for lane in 0..INTERLEAVE_BYTES {
+                            let byte = blk_bytes[lane];
+                            out_blk[lane] = (((byte >> 6) & 3) as i32 - 1) as f32 * s_lo;
+                            out_blk[lane + 32] = (((byte >> 4) & 3) as i32 - 1) as f32 * s_lo;
+                            out_blk[lane + 64] = (((byte >> 2) & 3) as i32 - 1) as f32 * s_hi;
+                            out_blk[lane + 96] = ((byte & 3) as i32 - 1) as f32 * s_hi;
+                        }
+                    }
+                } else {
+                    for (c, out) in dst.iter_mut().enumerate() {
+                        *out = (weights.get(row, c).value() as f32)
+                            * weights.weight_scale_at(row, c, *scale);
+                    }
+                }
+            }
         }
     }
 
@@ -805,7 +969,13 @@ impl From<FloatTensor> for EmbeddingTable {
 
 impl fmt::Debug for EmbeddingTable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let dtype = if self.is_f16() { "f16" } else { "f32" };
+        let dtype = if self.is_ternary() {
+            "ternary"
+        } else if self.is_f16() {
+            "f16"
+        } else {
+            "f32"
+        };
         write!(f, "EmbeddingTable([{}, {}], {dtype})", self.rows, self.cols)
     }
 }

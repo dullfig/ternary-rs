@@ -185,10 +185,10 @@ struct MatmulParams {
     cols: u32,
     accumulate_mode: u32,
     residual_scale: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
-    _pad3: f32,
+    has_block_scales: u32,
+    row_offset: u32,
+    out_stride: u32,
+    _pad0: u32,
 }
 
 @group(0) @binding(0) var<storage, read> weights: array<u32>;
@@ -198,36 +198,42 @@ struct MatmulParams {
 @group(0) @binding(4) var<uniform> params: MatmulParams;
 @group(0) @binding(5) var<uniform> step: StepParams;
 @group(0) @binding(6) var<storage, read> row_weight_scales: array<f32>;
+@group(0) @binding(7) var<storage, read> block_scales: array<u32>;
 
-var<workgroup> shared_dec: array<i32, 256>;
+var<workgroup> shared_dec: array<f32, 256>;
 
-fn dot16_decode(w_u32: u32, a0_u32: u32, a1_u32: u32, a2_u32: u32, a3_u32: u32) -> i32 {
+fn dot16_decode_pair(w_u32: u32, a0_u32: u32, a1_u32: u32, a2_u32: u32, a3_u32: u32) -> vec2<i32> {
     let a0 = bitcast<i32>(a0_u32);
     let a1 = bitcast<i32>(a1_u32);
     let a2 = bitcast<i32>(a2_u32);
     let a3 = bitcast<i32>(a3_u32);
 
-    var s: i32 = 0;
-    s += (i32((w_u32 >> 6u)  & 3u) - 1) * extractBits(a0, 0u, 8u);
-    s += (i32((w_u32 >> 4u)  & 3u) - 1) * extractBits(a1, 0u, 8u);
-    s += (i32((w_u32 >> 2u)  & 3u) - 1) * extractBits(a2, 0u, 8u);
-    s += (i32((w_u32 >> 0u)  & 3u) - 1) * extractBits(a3, 0u, 8u);
+    var s_lo: i32 = 0;
+    s_lo += (i32((w_u32 >> 6u)  & 3u) - 1) * extractBits(a0, 0u, 8u);
+    s_lo += (i32((w_u32 >> 4u)  & 3u) - 1) * extractBits(a1, 0u, 8u);
+    s_lo += (i32((w_u32 >> 14u) & 3u) - 1) * extractBits(a0, 8u, 8u);
+    s_lo += (i32((w_u32 >> 12u) & 3u) - 1) * extractBits(a1, 8u, 8u);
+    s_lo += (i32((w_u32 >> 22u) & 3u) - 1) * extractBits(a0, 16u, 8u);
+    s_lo += (i32((w_u32 >> 20u) & 3u) - 1) * extractBits(a1, 16u, 8u);
+    s_lo += (i32((w_u32 >> 30u) & 3u) - 1) * extractBits(a0, 24u, 8u);
+    s_lo += (i32((w_u32 >> 28u) & 3u) - 1) * extractBits(a1, 24u, 8u);
 
-    s += (i32((w_u32 >> 14u) & 3u) - 1) * extractBits(a0, 8u, 8u);
-    s += (i32((w_u32 >> 12u) & 3u) - 1) * extractBits(a1, 8u, 8u);
-    s += (i32((w_u32 >> 10u) & 3u) - 1) * extractBits(a2, 8u, 8u);
-    s += (i32((w_u32 >> 8u)  & 3u) - 1) * extractBits(a3, 8u, 8u);
+    var s_hi: i32 = 0;
+    s_hi += (i32((w_u32 >> 2u)  & 3u) - 1) * extractBits(a2, 0u, 8u);
+    s_hi += (i32((w_u32 >> 0u)  & 3u) - 1) * extractBits(a3, 0u, 8u);
+    s_hi += (i32((w_u32 >> 10u) & 3u) - 1) * extractBits(a2, 8u, 8u);
+    s_hi += (i32((w_u32 >> 8u)  & 3u) - 1) * extractBits(a3, 8u, 8u);
+    s_hi += (i32((w_u32 >> 18u) & 3u) - 1) * extractBits(a2, 16u, 8u);
+    s_hi += (i32((w_u32 >> 16u) & 3u) - 1) * extractBits(a3, 16u, 8u);
+    s_hi += (i32((w_u32 >> 26u) & 3u) - 1) * extractBits(a2, 24u, 8u);
+    s_hi += (i32((w_u32 >> 24u) & 3u) - 1) * extractBits(a3, 24u, 8u);
 
-    s += (i32((w_u32 >> 22u) & 3u) - 1) * extractBits(a0, 16u, 8u);
-    s += (i32((w_u32 >> 20u) & 3u) - 1) * extractBits(a1, 16u, 8u);
-    s += (i32((w_u32 >> 18u) & 3u) - 1) * extractBits(a2, 16u, 8u);
-    s += (i32((w_u32 >> 16u) & 3u) - 1) * extractBits(a3, 16u, 8u);
+    return vec2<i32>(s_lo, s_hi);
+}
 
-    s += (i32((w_u32 >> 30u) & 3u) - 1) * extractBits(a0, 24u, 8u);
-    s += (i32((w_u32 >> 28u) & 3u) - 1) * extractBits(a1, 24u, 8u);
-    s += (i32((w_u32 >> 26u) & 3u) - 1) * extractBits(a2, 24u, 8u);
-    s += (i32((w_u32 >> 24u) & 3u) - 1) * extractBits(a3, 24u, 8u);
-    return s;
+fn dot16_decode(w_u32: u32, a0_u32: u32, a1_u32: u32, a2_u32: u32, a3_u32: u32) -> i32 {
+    let p = dot16_decode_pair(w_u32, a0_u32, a1_u32, a2_u32, a3_u32);
+    return p.x + p.y;
 }
 
 @compute @workgroup_size(256)
@@ -242,25 +248,50 @@ fn ternary_matvec_decode(
     let row_u32s = params.cols >> 4u;
     let _unused_batch = step.batch_size;
 
-    var acc: i32 = 0;
+    var lane_sum: f32 = 0.0;
     if (valid_row) {
         let w_row_base = row * row_u32s;
-        var u_col = lane_id;
-        while (u_col < row_u32s) {
-            let w_u32 = weights[w_row_base + u_col];
-            let off = ((u_col >> 3u) << 5u) + (u_col & 7u);
-            acc += dot16_decode(
-                w_u32,
-                activations[off],
-                activations[off + 8u],
-                activations[off + 16u],
-                activations[off + 24u],
-            );
-            u_col += 32u;
+        if (params.has_block_scales == 0u) {
+            var acc: i32 = 0;
+            var u_col = lane_id;
+            while (u_col < row_u32s) {
+                let w_u32 = weights[w_row_base + u_col];
+                let off = ((u_col >> 3u) << 5u) + (u_col & 7u);
+                acc += dot16_decode(
+                    w_u32,
+                    activations[off],
+                    activations[off + 8u],
+                    activations[off + 16u],
+                    activations[off + 24u],
+                );
+                u_col += 32u;
+            }
+            lane_sum = f32(acc);
+        } else {
+            let n_blocks = params.cols >> 7u;
+            let sc_row_base = row * n_blocks;
+            var facc: f32 = 0.0;
+            var u_col = lane_id;
+            while (u_col < row_u32s) {
+                let w_u32 = weights[w_row_base + u_col];
+                let blk = u_col >> 3u;
+                let off = (blk << 5u) + (u_col & 7u);
+                let sc = unpack2x16float(block_scales[sc_row_base + blk]);
+                let p = dot16_decode_pair(
+                    w_u32,
+                    activations[off],
+                    activations[off + 8u],
+                    activations[off + 16u],
+                    activations[off + 24u],
+                );
+                facc += f32(p.x) * sc.x + f32(p.y) * sc.y;
+                u_col += 32u;
+            }
+            lane_sum = facc;
         }
     }
 
-    shared_dec[lid] = acc;
+    shared_dec[lid] = lane_sum;
     workgroupBarrier();
 
     if (lane_id < 16u) { shared_dec[lid] += shared_dec[lid + 16u]; }
@@ -275,8 +306,9 @@ fn ternary_matvec_decode(
     workgroupBarrier();
 
     if (lane_id == 0u && valid_row) {
-        let val = f32(shared_dec[lid]) * (act_scales[0u] * row_weight_scales[row >> 2u]);
-        output[row] = select(val, output[row] + params.residual_scale * val, params.accumulate_mode == 1u);
+        let val = shared_dec[lid] * (act_scales[0u] * row_weight_scales[row >> 2u]);
+        let dst_idx = params.row_offset + row;
+        output[dst_idx] = select(val, output[dst_idx] + params.residual_scale * val, params.accumulate_mode == 1u);
     }
 }
 "#;
@@ -297,10 +329,10 @@ struct MatmulParams {
     // 2 = write [0..step.active_out_tokens] (output head)
     accumulate_mode: u32,
     residual_scale: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
-    _pad3: f32,
+    has_block_scales: u32,
+    row_offset: u32,
+    out_stride: u32,
+    _pad0: u32,
 }
 
 @group(0) @binding(0) var<storage, read> weights: array<u32>;
@@ -312,9 +344,10 @@ struct MatmulParams {
 // One f32 scale per four output rows. Replicated when building a single projection,
 // or packed from sibling scales for fused QKV and Gate+Up projections.
 @group(0) @binding(6) var<storage, read> row_weight_scales: array<f32>;
+@group(0) @binding(7) var<storage, read> block_scales: array<u32>;
 
-// 8 batch tokens × 128 threads = 1024 i32 slots (4 KB shared memory).
-var<workgroup> shared_acc: array<i32, 1024>;
+// 8 batch tokens × 128 threads = 1024 slots (4 KB shared memory; exact for integers < 2^24 and f32 block scales).
+var<workgroup> shared_acc: array<f32, 1024>;
 
 struct UnpackedW16 {
     b0: vec4<i32>,
@@ -352,30 +385,34 @@ fn unpack_w16(w_u32: u32) -> UnpackedW16 {
     );
 }
 
-fn dot16_with_unpacked(w: UnpackedW16, act_idx: u32) -> i32 {
+fn dot16_with_unpacked_pair(w: UnpackedW16, act_idx: u32) -> vec2<i32> {
     let a0 = bitcast<i32>(activations[act_idx]);
     let a1 = bitcast<i32>(activations[act_idx + 8u]);
     let a2 = bitcast<i32>(activations[act_idx + 16u]);
     let a3 = bitcast<i32>(activations[act_idx + 24u]);
 
-    var s: i32 = 0;
-    s += w.b0.x * extractBits(a0, 0u, 8u)
-       + w.b0.y * extractBits(a1, 0u, 8u)
-       + w.b0.z * extractBits(a2, 0u, 8u)
-       + w.b0.w * extractBits(a3, 0u, 8u);
-    s += w.b1.x * extractBits(a0, 8u, 8u)
-       + w.b1.y * extractBits(a1, 8u, 8u)
-       + w.b1.z * extractBits(a2, 8u, 8u)
-       + w.b1.w * extractBits(a3, 8u, 8u);
-    s += w.b2.x * extractBits(a0, 16u, 8u)
-       + w.b2.y * extractBits(a1, 16u, 8u)
-       + w.b2.z * extractBits(a2, 16u, 8u)
-       + w.b2.w * extractBits(a3, 16u, 8u);
-    s += w.b3.x * extractBits(a0, 24u, 8u)
-       + w.b3.y * extractBits(a1, 24u, 8u)
-       + w.b3.z * extractBits(a2, 24u, 8u)
-       + w.b3.w * extractBits(a3, 24u, 8u);
-    return s;
+    var s_lo: i32 = 0;
+    s_lo += w.b0.x * extractBits(a0, 0u, 8u) + w.b0.y * extractBits(a1, 0u, 8u);
+    s_lo += w.b1.x * extractBits(a0, 8u, 8u) + w.b1.y * extractBits(a1, 8u, 8u);
+    s_lo += w.b2.x * extractBits(a0, 16u, 8u) + w.b2.y * extractBits(a1, 16u, 8u);
+    s_lo += w.b3.x * extractBits(a0, 24u, 8u) + w.b3.y * extractBits(a1, 24u, 8u);
+
+    var s_hi: i32 = 0;
+    s_hi += w.b0.z * extractBits(a2, 0u, 8u) + w.b0.w * extractBits(a3, 0u, 8u);
+    s_hi += w.b1.z * extractBits(a2, 8u, 8u) + w.b1.w * extractBits(a3, 8u, 8u);
+    s_hi += w.b2.z * extractBits(a2, 16u, 8u) + w.b2.w * extractBits(a3, 16u, 8u);
+    s_hi += w.b3.z * extractBits(a2, 24u, 8u) + w.b3.w * extractBits(a3, 24u, 8u);
+    return vec2<i32>(s_lo, s_hi);
+}
+
+fn dot16_with_unpacked(w: UnpackedW16, act_idx: u32) -> i32 {
+    let p = dot16_with_unpacked_pair(w, act_idx);
+    return p.x + p.y;
+}
+
+fn dot16_scaled(w: UnpackedW16, act_idx: u32, sc: vec2<f32>) -> f32 {
+    let p = dot16_with_unpacked_pair(w, act_idx);
+    return f32(p.x) * sc.x + f32(p.y) * sc.y;
 }
 
 fn dot16_interleaved(w_u32: u32, a0_u32: u32, a1_u32: u32, a2_u32: u32, a3_u32: u32) -> i32 {
@@ -424,82 +461,121 @@ fn ternary_matmul(
     let row_u32s = params.cols >> 4u;
     let act_stride = params.cols >> 2u;
 
-    var acc0: i32 = 0;
-    var acc1: i32 = 0;
-    var acc2: i32 = 0;
-    var acc3: i32 = 0;
-    var acc4: i32 = 0;
-    var acc5: i32 = 0;
-    var acc6: i32 = 0;
-    var acc7: i32 = 0;
+    var facc0: f32 = 0.0;
+    var facc1: f32 = 0.0;
+    var facc2: f32 = 0.0;
+    var facc3: f32 = 0.0;
+    var facc4: f32 = 0.0;
+    var facc5: f32 = 0.0;
+    var facc6: f32 = 0.0;
+    var facc7: f32 = 0.0;
 
     if (valid_row && nt > 0u) {
         let w_row_base = row * row_u32s;
-        if (nt == 1u) {
-            let b0 = t_base * act_stride;
-            var u_col = lane_id;
-            while (u_col < row_u32s) {
-                let w_u32 = weights[w_row_base + u_col];
-                let off = b0 + ((u_col >> 3u) << 5u) + (u_col & 7u);
-                acc0 += dot16_interleaved(
-                    w_u32,
-                    activations[off],
-                    activations[off + 8u],
-                    activations[off + 16u],
-                    activations[off + 24u],
-                );
-                u_col += 32u;
+        if (params.has_block_scales == 0u) {
+            var acc0: i32 = 0;
+            var acc1: i32 = 0;
+            var acc2: i32 = 0;
+            var acc3: i32 = 0;
+            var acc4: i32 = 0;
+            var acc5: i32 = 0;
+            var acc6: i32 = 0;
+            var acc7: i32 = 0;
+
+            if (nt == 1u) {
+                let b0 = t_base * act_stride;
+                var u_col = lane_id;
+                while (u_col < row_u32s) {
+                    let w_u32 = weights[w_row_base + u_col];
+                    let off = b0 + ((u_col >> 3u) << 5u) + (u_col & 7u);
+                    acc0 += dot16_interleaved(
+                        w_u32,
+                        activations[off],
+                        activations[off + 8u],
+                        activations[off + 16u],
+                        activations[off + 24u],
+                    );
+                    u_col += 32u;
+                }
+            } else if (nt == 8u) {
+                let b0 = t_base * act_stride;
+                let b1 = b0 + act_stride;
+                let b2 = b1 + act_stride;
+                let b3 = b2 + act_stride;
+                let b4 = b3 + act_stride;
+                let b5 = b4 + act_stride;
+                let b6 = b5 + act_stride;
+                let b7 = b6 + act_stride;
+                var u_col = lane_id;
+                while (u_col < row_u32s) {
+                    let uw = unpack_w16(weights[w_row_base + u_col]);
+                    let sub = ((u_col >> 3u) << 5u) + (u_col & 7u);
+                    acc0 += dot16_with_unpacked(uw, b0 + sub);
+                    acc1 += dot16_with_unpacked(uw, b1 + sub);
+                    acc2 += dot16_with_unpacked(uw, b2 + sub);
+                    acc3 += dot16_with_unpacked(uw, b3 + sub);
+                    acc4 += dot16_with_unpacked(uw, b4 + sub);
+                    acc5 += dot16_with_unpacked(uw, b5 + sub);
+                    acc6 += dot16_with_unpacked(uw, b6 + sub);
+                    acc7 += dot16_with_unpacked(uw, b7 + sub);
+                    u_col += 32u;
+                }
+            } else {
+                let b0 = t_base * act_stride;
+                var u_col = lane_id;
+                while (u_col < row_u32s) {
+                    let uw = unpack_w16(weights[w_row_base + u_col]);
+                    let sub = ((u_col >> 3u) << 5u) + (u_col & 7u);
+                    acc0 += dot16_with_unpacked(uw, b0 + sub);
+                    acc1 += dot16_with_unpacked(uw, b0 + act_stride + sub);
+                    if (nt > 2u) { acc2 += dot16_with_unpacked(uw, b0 + 2u * act_stride + sub); }
+                    if (nt > 3u) { acc3 += dot16_with_unpacked(uw, b0 + 3u * act_stride + sub); }
+                    if (nt > 4u) { acc4 += dot16_with_unpacked(uw, b0 + 4u * act_stride + sub); }
+                    if (nt > 5u) { acc5 += dot16_with_unpacked(uw, b0 + 5u * act_stride + sub); }
+                    if (nt > 6u) { acc6 += dot16_with_unpacked(uw, b0 + 6u * act_stride + sub); }
+                    u_col += 32u;
+                }
             }
-        } else if (nt == 8u) {
-            // Branch-free full 8-token tile: unpack each 16-weight word once and reuse 8×.
-            let b0 = t_base * act_stride;
-            let b1 = b0 + act_stride;
-            let b2 = b1 + act_stride;
-            let b3 = b2 + act_stride;
-            let b4 = b3 + act_stride;
-            let b5 = b4 + act_stride;
-            let b6 = b5 + act_stride;
-            let b7 = b6 + act_stride;
-            var u_col = lane_id;
-            while (u_col < row_u32s) {
-                let uw = unpack_w16(weights[w_row_base + u_col]);
-                let sub = ((u_col >> 3u) << 5u) + (u_col & 7u);
-                acc0 += dot16_with_unpacked(uw, b0 + sub);
-                acc1 += dot16_with_unpacked(uw, b1 + sub);
-                acc2 += dot16_with_unpacked(uw, b2 + sub);
-                acc3 += dot16_with_unpacked(uw, b3 + sub);
-                acc4 += dot16_with_unpacked(uw, b4 + sub);
-                acc5 += dot16_with_unpacked(uw, b5 + sub);
-                acc6 += dot16_with_unpacked(uw, b6 + sub);
-                acc7 += dot16_with_unpacked(uw, b7 + sub);
-                u_col += 32u;
-            }
+
+            facc0 = f32(acc0);
+            facc1 = f32(acc1);
+            facc2 = f32(acc2);
+            facc3 = f32(acc3);
+            facc4 = f32(acc4);
+            facc5 = f32(acc5);
+            facc6 = f32(acc6);
+            facc7 = f32(acc7);
         } else {
+            let n_blocks = params.cols >> 7u;
+            let sc_row_base = row * n_blocks;
             let b0 = t_base * act_stride;
             var u_col = lane_id;
             while (u_col < row_u32s) {
                 let uw = unpack_w16(weights[w_row_base + u_col]);
-                let sub = ((u_col >> 3u) << 5u) + (u_col & 7u);
-                acc0 += dot16_with_unpacked(uw, b0 + sub);
-                acc1 += dot16_with_unpacked(uw, b0 + act_stride + sub);
-                if (nt > 2u) { acc2 += dot16_with_unpacked(uw, b0 + 2u * act_stride + sub); }
-                if (nt > 3u) { acc3 += dot16_with_unpacked(uw, b0 + 3u * act_stride + sub); }
-                if (nt > 4u) { acc4 += dot16_with_unpacked(uw, b0 + 4u * act_stride + sub); }
-                if (nt > 5u) { acc5 += dot16_with_unpacked(uw, b0 + 5u * act_stride + sub); }
-                if (nt > 6u) { acc6 += dot16_with_unpacked(uw, b0 + 6u * act_stride + sub); }
+                let blk = u_col >> 3u;
+                let sc = unpack2x16float(block_scales[sc_row_base + blk]);
+                let sub = (blk << 5u) + (u_col & 7u);
+                facc0 += dot16_scaled(uw, b0 + sub, sc);
+                if (nt > 1u) { facc1 += dot16_scaled(uw, b0 + act_stride + sub, sc); }
+                if (nt > 2u) { facc2 += dot16_scaled(uw, b0 + 2u * act_stride + sub, sc); }
+                if (nt > 3u) { facc3 += dot16_scaled(uw, b0 + 3u * act_stride + sub, sc); }
+                if (nt > 4u) { facc4 += dot16_scaled(uw, b0 + 4u * act_stride + sub, sc); }
+                if (nt > 5u) { facc5 += dot16_scaled(uw, b0 + 5u * act_stride + sub, sc); }
+                if (nt > 6u) { facc6 += dot16_scaled(uw, b0 + 6u * act_stride + sub, sc); }
+                if (nt > 7u) { facc7 += dot16_scaled(uw, b0 + 7u * act_stride + sub, sc); }
                 u_col += 32u;
             }
         }
     }
 
-    shared_acc[lid] = acc0;
-    if (nt > 1u) { shared_acc[128u + lid] = acc1; }
-    if (nt > 2u) { shared_acc[256u + lid] = acc2; }
-    if (nt > 3u) { shared_acc[384u + lid] = acc3; }
-    if (nt > 4u) { shared_acc[512u + lid] = acc4; }
-    if (nt > 5u) { shared_acc[640u + lid] = acc5; }
-    if (nt > 6u) { shared_acc[768u + lid] = acc6; }
-    if (nt > 7u) { shared_acc[896u + lid] = acc7; }
+    shared_acc[lid] = facc0;
+    if (nt > 1u) { shared_acc[128u + lid] = facc1; }
+    if (nt > 2u) { shared_acc[256u + lid] = facc2; }
+    if (nt > 3u) { shared_acc[384u + lid] = facc3; }
+    if (nt > 4u) { shared_acc[512u + lid] = facc4; }
+    if (nt > 5u) { shared_acc[640u + lid] = facc5; }
+    if (nt > 6u) { shared_acc[768u + lid] = facc6; }
+    if (nt > 7u) { shared_acc[896u + lid] = facc7; }
     workgroupBarrier();
 
     for (var s = 16u; s > 0u; s >>= 1u) {
@@ -520,8 +596,8 @@ fn ternary_matmul(
 
         for (var k = 0u; k < nt; k += 1u) {
             let tok = t_base + k;
-            let idx = tok * params.rows + row;
-            let val = f32(shared_acc[k * 128u + lid]) * (act_scales[tok] * ws);
+            let idx = tok * params.out_stride + params.row_offset + row;
+            let val = shared_acc[k * 128u + lid] * (act_scales[tok] * ws);
             output[idx] = select(val, output[idx] + rs * val, is_res);
         }
     }
@@ -937,10 +1013,10 @@ struct MatmulParams {
     cols: u32,
     accumulate_mode: u32,
     residual_scale: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
-    _pad3: f32,
+    has_block_scales: u32,
+    row_offset: u32,
+    out_stride: u32,
+    _pad0: u32,
 }
 
 #[repr(C)]
@@ -1018,22 +1094,46 @@ fn pack_f32_matrix_to_f16_u32(data: &[f32], rows: usize, cols: usize) -> Vec<u32
     out
 }
 
-/// Pack sibling projections row-by-row and replicate each scale for its output rows.
+/// Pack pairs of `u16` (`f16` bits `[d_lo64, d_hi64]`) into `u32` words for WGSL `unpack2x16float`.
+fn pack_subblock64_scales_u32(sub_scales: &[u16]) -> Vec<u32> {
+    assert!(sub_scales.len().is_multiple_of(2));
+    sub_scales
+        .chunks_exact(2)
+        .map(|pair| (pair[0] as u32) | ((pair[1] as u32) << 16))
+        .collect()
+}
+
+/// Pack sibling projections row-by-row, preserving per-row scalars and optional per-64-subblock `f16` scales.
 /// A single dispatch can then share activation reads across the fused matrix.
-fn pack_fused_projections(projections: &[&BitLinear]) -> (Vec<u8>, Vec<f32>, usize) {
+fn pack_fused_projections(
+    projections: &[&BitLinear],
+) -> (Vec<u8>, Vec<f32>, Option<Vec<u32>>, usize) {
     let mut packed = Vec::new();
     let mut row_scales = Vec::new();
     let mut total_rows = 0usize;
+    let any_block_scaled = projections.iter().any(|p| p.weights().has_block_scales());
+    let cols = projections[0].in_features();
+    let n_blocks = cols / INTERLEAVE_WIDTH;
+    let mut fused_block_scales = any_block_scaled.then(Vec::new);
+
     for proj in projections {
         let rows = proj.out_features();
-        assert_eq!(proj.in_features(), projections[0].in_features());
+        assert_eq!(proj.in_features(), cols);
         assert!(proj.weights().is_interleaved_128());
         assert!(rows.is_multiple_of(4));
         packed.extend_from_slice(proj.weights().packed_data());
         row_scales.resize(row_scales.len() + rows.div_ceil(4), proj.weight_scale());
+        if let Some(ref mut bsc) = fused_block_scales {
+            if let Some(sub) = proj.weights().subblock64_scales_f16() {
+                bsc.extend(pack_subblock64_scales_u32(sub));
+            } else {
+                // `0x3C00` is IEEE 754 `f16` `1.0`, so `row_weight_scales` carries `proj.weight_scale()`.
+                bsc.resize(bsc.len() + rows * n_blocks, 0x3C00_3C00u32);
+            }
+        }
         total_rows += rows;
     }
-    (packed, row_scales, total_rows)
+    (packed, row_scales, fused_block_scales, total_rows)
 }
 
 // ---------------------------------------------------------------------------
@@ -1072,12 +1172,10 @@ enum GpuOutputHead {
         final_norm_last_bg: wgpu::BindGroup,
         chunks: Vec<(u32, wgpu::BindGroup)>, // (chunk_rows, bind_group)
     },
-    Ternary {
+    TernaryChunks {
         final_norm_quant_all_bg: wgpu::BindGroup,
         final_norm_quant_last_bg: wgpu::BindGroup,
-        proj_all_bg: wgpu::BindGroup,
-        proj_last_bg: wgpu::BindGroup,
-        vocab_rows: u32,
+        chunks: Vec<(u32, wgpu::BindGroup, wgpu::BindGroup)>, // (chunk_rows, proj_all_bg, proj_last_bg)
     },
 }
 
@@ -1217,6 +1315,7 @@ impl GpuModelRunner {
                 uniform_entry(4),
                 uniform_entry(5),
                 storage_entry(6, true),
+                storage_entry(7, true),
             ],
         );
 
@@ -1388,19 +1487,34 @@ impl GpuModelRunner {
         let make_matmul_bg =
             |proj: &BitLinear, out_b: &wgpu::Buffer, accumulate_mode: u32, residual_scale: f32| {
                 let w_buf = upload_bytes(device, queue, "ternary_w", proj.weights().packed_data());
+                let block_scales_opt = proj
+                    .weights()
+                    .subblock64_scales_f16()
+                    .map(pack_subblock64_scales_u32);
+                let has_block_scales = u32::from(block_scales_opt.is_some());
+                let block_scales_owned = block_scales_opt.as_ref().map(|sc_u32| {
+                    upload_bytes(
+                        device,
+                        queue,
+                        "ternary_block_scales",
+                        slice_as_bytes(sc_u32),
+                    )
+                });
+                let block_scales_ref = block_scales_owned.as_ref().unwrap_or(&dummy_quant_buf);
+                let rows_u32 = proj.out_features() as u32;
                 let p_buf = upload_uniform(
                     device,
                     queue,
                     "matmul_params",
                     &MatmulParams {
-                        rows: proj.out_features() as u32,
+                        rows: rows_u32,
                         cols: proj.in_features() as u32,
                         accumulate_mode,
                         residual_scale,
-                        _pad0: 0.0,
-                        _pad1: 0.0,
-                        _pad2: 0.0,
-                        _pad3: 0.0,
+                        has_block_scales,
+                        row_offset: 0,
+                        out_stride: rows_u32,
+                        _pad0: 0,
                     },
                 );
                 let row_scales = vec![proj.weight_scale(); proj.out_features().div_ceil(4)];
@@ -1416,27 +1530,40 @@ impl GpuModelRunner {
                         bg_entry(4, &p_buf),
                         bg_entry(5, &step_buf),
                         bg_entry(6, &row_scales_buf),
+                        bg_entry(7, block_scales_ref),
                     ],
                 })
             };
 
         let make_fused_matmul_bg = |projections: &[&BitLinear], out_b: &wgpu::Buffer| {
-            let (packed, row_scales, total_rows) = pack_fused_projections(projections);
+            let (packed, row_scales, block_scales_opt, total_rows) =
+                pack_fused_projections(projections);
             let w_buf = upload_bytes(device, queue, "fused_ternary_w", &packed);
             let row_scales_buf = upload_f32(device, queue, "fused_row_weight_scales", &row_scales);
+            let has_block_scales = u32::from(block_scales_opt.is_some());
+            let block_scales_owned = block_scales_opt.as_ref().map(|sc_u32| {
+                upload_bytes(
+                    device,
+                    queue,
+                    "fused_ternary_block_scales",
+                    slice_as_bytes(sc_u32),
+                )
+            });
+            let block_scales_ref = block_scales_owned.as_ref().unwrap_or(&dummy_quant_buf);
+            let rows_u32 = total_rows as u32;
             let p_buf = upload_uniform(
                 device,
                 queue,
                 "fused_matmul_params",
                 &MatmulParams {
-                    rows: total_rows as u32,
+                    rows: rows_u32,
                     cols: projections[0].in_features() as u32,
                     accumulate_mode: 0,
                     residual_scale: 1.0,
-                    _pad0: 0.0,
-                    _pad1: 0.0,
-                    _pad2: 0.0,
-                    _pad3: 0.0,
+                    has_block_scales,
+                    row_offset: 0,
+                    out_stride: rows_u32,
+                    _pad0: 0,
                 },
             );
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1450,6 +1577,7 @@ impl GpuModelRunner {
                     bg_entry(4, &p_buf),
                     bg_entry(5, &step_buf),
                     bg_entry(6, &row_scales_buf),
+                    bg_entry(7, block_scales_ref),
                 ],
             })
         };
@@ -1582,7 +1710,7 @@ impl GpuModelRunner {
             }
         }
 
-        // Upload output projection head (ternary or chunked packed IEEE f16)
+        // Upload output projection head (chunked ternary or chunked packed IEEE f16)
         let output_head = match output_proj {
             OutputProjection::Linear(proj) => {
                 let final_norm_quant_all_bg = make_norm_quant_bg(
@@ -1605,47 +1733,84 @@ impl GpuModelRunner {
                     4,
                     embed_dim,
                 );
-                let w_buf =
-                    upload_bytes(device, queue, "out_ternary_w", proj.weights().packed_data());
-                let row_scales = vec![proj.weight_scale(); vocab_size.div_ceil(4)];
-                let row_scales_buf =
-                    upload_f32(device, queue, "out_row_weight_scales", &row_scales);
-                let make_out_bg = |mode: u32| {
-                    let p_buf = upload_uniform(
-                        device,
-                        queue,
-                        "out_matmul_params",
-                        &MatmulParams {
-                            rows: vocab_size as u32,
-                            cols: embed_dim as u32,
-                            accumulate_mode: mode,
-                            residual_scale: 1.0,
-                            _pad0: 0.0,
-                            _pad1: 0.0,
-                            _pad2: 0.0,
-                            _pad3: 0.0,
-                        },
-                    );
-                    device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("out_matmul_bg"),
-                        layout: &bgl_matmul,
-                        entries: &[
-                            bg_entry(0, &w_buf),
-                            bg_entry(1, &act_q_buf),
-                            bg_entry(2, &act_scale_buf),
-                            bg_entry(3, &logits_buf),
-                            bg_entry(4, &p_buf),
-                            bg_entry(5, &step_buf),
-                            bg_entry(6, &row_scales_buf),
-                        ],
-                    })
-                };
-                GpuOutputHead::Ternary {
+
+                let bytes_per_row = embed_dim / 4;
+                let max_binding_bytes = (device.limits().max_storage_buffer_binding_size as usize)
+                    .min(device.limits().max_buffer_size as usize)
+                    .min(F16_HEAD_MAX_CHUNK_BYTES);
+                let max_rows_per_chunk = ((max_binding_bytes / bytes_per_row).max(8)) & !7usize;
+                let max_rows_per_chunk = max_rows_per_chunk.max(8);
+
+                let packed_all = proj.weights().packed_data();
+                let sub_scales_all = proj.weights().subblock64_scales_f16();
+                let sb_per_row = (embed_dim / INTERLEAVE_WIDTH) * 2;
+
+                let mut chunks = Vec::new();
+                let mut row_offset = 0usize;
+                while row_offset < vocab_size {
+                    let chunk_rows = (vocab_size - row_offset).min(max_rows_per_chunk);
+                    let w_slice = &packed_all
+                        [row_offset * bytes_per_row..(row_offset + chunk_rows) * bytes_per_row];
+                    let w_buf = upload_bytes(device, queue, "out_ternary_w_chunk", w_slice);
+
+                    let row_scales = vec![proj.weight_scale(); chunk_rows.div_ceil(4)];
+                    let row_scales_buf =
+                        upload_f32(device, queue, "out_row_weight_scales", &row_scales);
+
+                    let chunk_bsc_owned = sub_scales_all.map(|sc| {
+                        let sc_slice =
+                            &sc[row_offset * sb_per_row..(row_offset + chunk_rows) * sb_per_row];
+                        let sc_u32 = pack_subblock64_scales_u32(sc_slice);
+                        upload_bytes(
+                            device,
+                            queue,
+                            "out_ternary_block_scales_chunk",
+                            slice_as_bytes(&sc_u32),
+                        )
+                    });
+                    let has_block_scales = u32::from(chunk_bsc_owned.is_some());
+                    let chunk_bsc_ref = chunk_bsc_owned.as_ref().unwrap_or(&dummy_quant_buf);
+
+                    let make_out_bg = |mode: u32| {
+                        let p_buf = upload_uniform(
+                            device,
+                            queue,
+                            "out_matmul_params",
+                            &MatmulParams {
+                                rows: chunk_rows as u32,
+                                cols: embed_dim as u32,
+                                accumulate_mode: mode,
+                                residual_scale: 1.0,
+                                has_block_scales,
+                                row_offset: row_offset as u32,
+                                out_stride: vocab_size as u32,
+                                _pad0: 0,
+                            },
+                        );
+                        device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("out_matmul_chunk_bg"),
+                            layout: &bgl_matmul,
+                            entries: &[
+                                bg_entry(0, &w_buf),
+                                bg_entry(1, &act_q_buf),
+                                bg_entry(2, &act_scale_buf),
+                                bg_entry(3, &logits_buf),
+                                bg_entry(4, &p_buf),
+                                bg_entry(5, &step_buf),
+                                bg_entry(6, &row_scales_buf),
+                                bg_entry(7, chunk_bsc_ref),
+                            ],
+                        })
+                    };
+
+                    chunks.push((chunk_rows as u32, make_out_bg(0), make_out_bg(2)));
+                    row_offset += chunk_rows;
+                }
+
+                GpuOutputHead::TernaryChunks {
                     final_norm_quant_all_bg,
                     final_norm_quant_last_bg,
-                    proj_all_bg: make_out_bg(0),
-                    proj_last_bg: make_out_bg(2),
-                    vocab_rows: vocab_size as u32,
+                    chunks,
                 }
             }
             OutputProjection::Float(tensor) => Self::build_f16_head_from_f32(
@@ -2429,12 +2594,10 @@ impl GpuModelRunner {
                             pass.dispatch_workgroups(chunk_rows.div_ceil(8), out_tok_u32, 1);
                         }
                     }
-                    GpuOutputHead::Ternary {
+                    GpuOutputHead::TernaryChunks {
                         final_norm_quant_all_bg,
                         final_norm_quant_last_bg,
-                        proj_all_bg,
-                        proj_last_bg,
-                        vocab_rows,
+                        chunks,
                     } => {
                         pass.set_pipeline(&self.pipe_norm_quant);
                         if last_only {
@@ -2447,17 +2610,21 @@ impl GpuModelRunner {
 
                         if last_only || out_tok_u32 == 1 {
                             pass.set_pipeline(&self.pipe_matvec);
-                            let blk_bg = if last_only { proj_last_bg } else { proj_all_bg };
-                            pass.set_bind_group(0, blk_bg, &[]);
-                            pass.dispatch_workgroups(vocab_rows.div_ceil(8), 1, 1);
+                            for &(chunk_rows, ref proj_all_bg, ref proj_last_bg) in chunks {
+                                let blk_bg = if last_only { proj_last_bg } else { proj_all_bg };
+                                pass.set_bind_group(0, blk_bg, &[]);
+                                pass.dispatch_workgroups(chunk_rows.div_ceil(8), 1, 1);
+                            }
                         } else {
                             pass.set_pipeline(&self.pipe_matmul);
-                            pass.set_bind_group(0, proj_all_bg, &[]);
-                            pass.dispatch_workgroups(
-                                vocab_rows.div_ceil(4),
-                                out_tok_u32.div_ceil(8),
-                                1,
-                            );
+                            for &(chunk_rows, ref proj_all_bg, _) in chunks {
+                                pass.set_bind_group(0, proj_all_bg, &[]);
+                                pass.dispatch_workgroups(
+                                    chunk_rows.div_ceil(4),
+                                    out_tok_u32.div_ceil(8),
+                                    1,
+                                );
+                            }
                         }
                     }
                 }
@@ -2658,7 +2825,8 @@ mod tests {
         let q = pack(0, 0.01);
         let k = pack(1, 0.02);
         let v = pack(2, 0.04);
-        let (packed, scales, rows) = pack_fused_projections(&[&q, &k, &v]);
+        let (packed, scales, block_scales, rows) = pack_fused_projections(&[&q, &k, &v]);
+        assert!(block_scales.is_none());
 
         let expected_packed: Vec<u8> = [&q, &k, &v]
             .into_iter()

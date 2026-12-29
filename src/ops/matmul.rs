@@ -111,18 +111,78 @@ fn ternary_mul_i8(weight_bits: u8, activation: i8) -> i32 {
 /// Takes quantized weights and activations, returns scaled f32 output.
 /// This is the high-level API that handles the scale factors.
 ///
-/// Output[i] = (Σ_j W[i,j] * x[j]) * activation_scale * weight_scale
+/// Output[i] = (Σ_j W[i,j] * x[j] * d[i,j]) * activation_scale * weight_scale
 ///
-/// For ternary weights, weight_scale is the original absmean γ from training.
+/// For uniform-scale ternary weights (`I2_S`), `weight_scale` is the tensor-wide scale γ.
+/// For block-scaled ternary weights (`PQ2_0`, `Q2_0`, `TQ1_0`, `TQ2_0`), per-block `f16`
+/// scales `d[i,j]` are applied per sub-block before multiplying by `combined_scale`.
 pub fn ternary_matvec_scaled(
     weights: &TernaryTensor,
     input: &ActivationTensor,
     weight_scale: f32,
 ) -> Vec<f32> {
-    let raw = ternary_matvec(weights, input.data());
     let combined_scale = input.scale() * weight_scale;
-
+    if weights.has_block_scales() {
+        let mut out = vec![0.0f32; weights.rows()];
+        ternary_matvec_block_scaled_scalar(weights, input.data(), combined_scale, &mut out);
+        return out;
+    }
+    let raw = ternary_matvec(weights, input.data());
     raw.iter().map(|&acc| acc as f32 * combined_scale).collect()
+}
+
+/// Exact portable scalar reference for block-scaled ternary matrix-vector multiplication:
+/// `output[r] = combined_scale * Σ_b (dot_b as f32) * f16_to_f32(d_{r,b})`.
+pub(crate) fn ternary_matvec_block_scaled_scalar(
+    weights: &TernaryTensor,
+    input: &[i8],
+    combined_scale: f32,
+    output: &mut [f32],
+) {
+    let rows = weights.rows();
+    let cols = weights.cols();
+    assert_eq!(cols, input.len(), "dimension mismatch");
+    assert_eq!(rows, output.len(), "output dimension mismatch");
+
+    if let Some(sub_scales) = weights.subblock64_scales_f16() {
+        let n_blocks = cols / crate::tensor::INTERLEAVE_WIDTH;
+        let packed = weights.packed_data();
+        for (r, out_val) in output.iter_mut().enumerate() {
+            let row_byte_start = r * n_blocks * crate::tensor::INTERLEAVE_BYTES;
+            let mut row_acc = 0.0f32;
+            for b in 0..n_blocks {
+                let blk = &packed[row_byte_start + b * 32..row_byte_start + (b + 1) * 32];
+                let x_blk = &input[b * 128..(b + 1) * 128];
+                let mut dot_lo: i32 = 0;
+                let mut dot_hi: i32 = 0;
+                for lane in 0..32 {
+                    let byte = blk[lane];
+                    dot_lo += ternary_mul_i8((byte >> 6) & 0b11, x_blk[lane]);
+                    dot_lo += ternary_mul_i8((byte >> 4) & 0b11, x_blk[lane + 32]);
+                    dot_hi += ternary_mul_i8((byte >> 2) & 0b11, x_blk[lane + 64]);
+                    dot_hi += ternary_mul_i8(byte & 0b11, x_blk[lane + 96]);
+                }
+                let sc_idx = (r * n_blocks + b) * 2;
+                let d_lo = crate::tensor::f16_to_f32(sub_scales[sc_idx]);
+                let d_hi = crate::tensor::f16_to_f32(sub_scales[sc_idx + 1]);
+                row_acc += (dot_lo as f32) * d_lo + (dot_hi as f32) * d_hi;
+            }
+            *out_val = row_acc * combined_scale;
+        }
+        return;
+    }
+
+    for (r, out_val) in output.iter_mut().enumerate() {
+        let mut row_acc = 0.0f32;
+        for (c, &x) in input.iter().enumerate() {
+            let w = weights.get(r, c).value() as i32;
+            if w != 0 {
+                let s = weights.weight_scale_at(r, c, 1.0);
+                row_acc += ((w * (x as i32)) as f32) * s;
+            }
+        }
+        *out_val = row_acc * combined_scale;
+    }
 }
 
 /// Batch ternary matmul: Y = W · X^T for multiple input vectors.

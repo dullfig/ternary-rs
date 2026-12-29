@@ -266,7 +266,10 @@ pub use gguf::TensorInfo;
 ///
 /// # Variants
 /// `F32` (`0`), `F16` (`1`), `BF16` (`30`), `TQ1_0` (`34`, base-3 ternary), `TQ2_0` (`35`, 2-bit
-/// ternary), and `I2S` (`36`, `BitNet.cpp` 2-bit interleaved ternary with per-tensor `f32` scale).
+/// ternary), `I2S` (`36`, `BitNet.cpp` 2-bit interleaved ternary with per-tensor `f32` scale),
+/// `Q2_0` (`42`, `llama.cpp` / PrismML 2-bit block-scaled ternary with `64`-weight `18`-byte or
+/// legacy `128`-weight `34`-byte blocks), and `PQ2_0` (`142`, PrismML 2-bit `128`-weight `34`-byte
+/// block-scaled ternary).
 ///
 /// # Returns
 /// Stored on [`TensorInfo::ggml_type`] and convertible from raw GGUF type codes via `TryFrom<u32>`.

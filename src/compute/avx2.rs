@@ -25,8 +25,8 @@ use std::arch::x86_64::*;
 use rayon::prelude::*;
 
 use super::ComputeBackend;
-use crate::ops::matmul::ternary_dot_i2s;
-use crate::tensor::{TernaryTensor, INTERLEAVE_BYTES, INTERLEAVE_WIDTH};
+use crate::ops::matmul::{ternary_dot_i2s, ternary_matvec_block_scaled_scalar};
+use crate::tensor::{f16_to_f32, TernaryTensor, INTERLEAVE_BYTES, INTERLEAVE_WIDTH};
 
 /// Minimum packed weight size (16 KB) before engaging the Rayon thread pool.
 const PARALLEL_THRESHOLD_BYTES: usize = 16 * 1024;
@@ -140,6 +140,268 @@ pub(crate) unsafe fn sum_i8_avx2(input: &[i8]) -> i32 {
         i += 1;
     }
     total
+}
+
+/// Compute `[sum(x[0..64]), sum(x[64..128]), ...]` as `f32` sub-block sums for block-scaled `Q2_0` / `PQ2_0` / `TQ*` projections.
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn compute_subblock64_sums_avx2(input: &[i8], out_sums: &mut [f32]) {
+    let ones_u8 = _mm256_set1_epi8(1);
+    let ones_16 = _mm256_set1_epi16(1);
+    let n_blocks = input.len() / INTERLEAVE_WIDTH;
+    debug_assert_eq!(out_sums.len(), n_blocks * 2);
+    let x_ptr = input.as_ptr();
+
+    for b in 0..n_blocks {
+        let base = b * INTERLEAVE_WIDTH;
+        let x0 = _mm256_loadu_si256(x_ptr.add(base) as *const __m256i);
+        let x1 = _mm256_loadu_si256(x_ptr.add(base + 32) as *const __m256i);
+        let x2 = _mm256_loadu_si256(x_ptr.add(base + 64) as *const __m256i);
+        let x3 = _mm256_loadu_si256(x_ptr.add(base + 96) as *const __m256i);
+
+        let lo16 = _mm256_add_epi16(
+            _mm256_maddubs_epi16(ones_u8, x0),
+            _mm256_maddubs_epi16(ones_u8, x1),
+        );
+        let hi16 = _mm256_add_epi16(
+            _mm256_maddubs_epi16(ones_u8, x2),
+            _mm256_maddubs_epi16(ones_u8, x3),
+        );
+        out_sums[b * 2] = hsum_epi32(_mm256_madd_epi16(lo16, ones_16)) as f32;
+        out_sums[b * 2 + 1] = hsum_epi32(_mm256_madd_epi16(hi16, ones_16)) as f32;
+    }
+}
+
+/// Horizontal sum of four `__m256i` `i32` accumulators into `[sum(v0), sum(v1), sum(v2), sum(v3)]`.
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn hsum4_epi32_avx2(v0: __m256i, v1: __m256i, v2: __m256i, v3: __m256i) -> __m128i {
+    let h01 = _mm256_hadd_epi32(v0, v1);
+    let h23 = _mm256_hadd_epi32(v2, v3);
+    let h0123 = _mm256_hadd_epi32(h01, h23);
+    _mm_add_epi32(
+        _mm256_castsi256_si128(h0123),
+        _mm256_extracti128_si256(h0123, 1),
+    )
+}
+
+#[target_feature(enable = "avx2,f16c")]
+#[inline]
+unsafe fn cvt_4row_scale_pairs_f16c(
+    s0: *const u16,
+    s1: *const u16,
+    s2: *const u16,
+    s3: *const u16,
+) -> (__m128, __m128) {
+    let halves = _mm_setr_epi16(
+        *s0 as i16,
+        *s1 as i16,
+        *s2 as i16,
+        *s3 as i16,
+        *s0.add(1) as i16,
+        *s1.add(1) as i16,
+        *s2.add(1) as i16,
+        *s3.add(1) as i16,
+    );
+    let f8 = _mm256_cvtph_ps(halves);
+    (_mm256_castps256_ps128(f8), _mm256_extractf128_ps(f8, 1))
+}
+
+/// 4-row block-scaled (`subblock64_scales_f16`) AVX2 dot product for `PQ2_0`, `Q2_0`, `TQ1_0`, and `TQ2_0`.
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn dot_interleaved_4rows_block_scaled(
+    r0_ptr: *const u8,
+    r1_ptr: *const u8,
+    r2_ptr: *const u8,
+    r3_ptr: *const u8,
+    s0_ptr: *const u16,
+    s1_ptr: *const u16,
+    s2_ptr: *const u16,
+    s3_ptr: *const u16,
+    x_ptr: *const i8,
+    subblock_sums: &[f32],
+    n_blocks: usize,
+    has_f16c: bool,
+) -> __m128 {
+    let mask_03 = _mm256_set1_epi8(0x03);
+    let ones_16 = _mm256_set1_epi16(1);
+    let mut acc_f = _mm_setzero_ps();
+
+    for block in 0..n_blocks {
+        let x_off = block * INTERLEAVE_WIDTH;
+        let w_off = block * INTERLEAVE_BYTES;
+        let s_off = block * 2;
+
+        let x0 = _mm256_loadu_si256(x_ptr.add(x_off) as *const __m256i);
+        let x1 = _mm256_loadu_si256(x_ptr.add(x_off + 32) as *const __m256i);
+        let x2 = _mm256_loadu_si256(x_ptr.add(x_off + 64) as *const __m256i);
+        let x3 = _mm256_loadu_si256(x_ptr.add(x_off + 96) as *const __m256i);
+
+        macro_rules! row_lo_hi {
+            ($r_ptr:expr) => {{
+                let wb = _mm256_loadu_si256($r_ptr.add(w_off) as *const __m256i);
+                let u0 = _mm256_and_si256(_mm256_srli_epi16(wb, 6), mask_03);
+                let u1 = _mm256_and_si256(_mm256_srli_epi16(wb, 4), mask_03);
+                let u2 = _mm256_and_si256(_mm256_srli_epi16(wb, 2), mask_03);
+                let u3 = _mm256_and_si256(wb, mask_03);
+
+                let lo16 =
+                    _mm256_add_epi16(_mm256_maddubs_epi16(u0, x0), _mm256_maddubs_epi16(u1, x1));
+                let hi16 =
+                    _mm256_add_epi16(_mm256_maddubs_epi16(u2, x2), _mm256_maddubs_epi16(u3, x3));
+                (
+                    _mm256_madd_epi16(lo16, ones_16),
+                    _mm256_madd_epi16(hi16, ones_16),
+                )
+            }};
+        }
+
+        let (lo0, hi0) = row_lo_hi!(r0_ptr);
+        let (lo1, hi1) = row_lo_hi!(r1_ptr);
+        let (lo2, hi2) = row_lo_hi!(r2_ptr);
+        let (lo3, hi3) = row_lo_hi!(r3_ptr);
+
+        let lo_sum4 = _mm_sub_ps(
+            _mm_cvtepi32_ps(hsum4_epi32_avx2(lo0, lo1, lo2, lo3)),
+            _mm_set1_ps(*subblock_sums.get_unchecked(s_off)),
+        );
+        let hi_sum4 = _mm_sub_ps(
+            _mm_cvtepi32_ps(hsum4_epi32_avx2(hi0, hi1, hi2, hi3)),
+            _mm_set1_ps(*subblock_sums.get_unchecked(s_off + 1)),
+        );
+
+        let (d_lo, d_hi) = if has_f16c {
+            cvt_4row_scale_pairs_f16c(
+                s0_ptr.add(s_off),
+                s1_ptr.add(s_off),
+                s2_ptr.add(s_off),
+                s3_ptr.add(s_off),
+            )
+        } else {
+            (
+                _mm_setr_ps(
+                    f16_to_f32(*s0_ptr.add(s_off)),
+                    f16_to_f32(*s1_ptr.add(s_off)),
+                    f16_to_f32(*s2_ptr.add(s_off)),
+                    f16_to_f32(*s3_ptr.add(s_off)),
+                ),
+                _mm_setr_ps(
+                    f16_to_f32(*s0_ptr.add(s_off + 1)),
+                    f16_to_f32(*s1_ptr.add(s_off + 1)),
+                    f16_to_f32(*s2_ptr.add(s_off + 1)),
+                    f16_to_f32(*s3_ptr.add(s_off + 1)),
+                ),
+            )
+        };
+
+        acc_f = _mm_add_ps(
+            acc_f,
+            _mm_add_ps(_mm_mul_ps(lo_sum4, d_lo), _mm_mul_ps(hi_sum4, d_hi)),
+        );
+    }
+
+    acc_f
+}
+
+/// 1-row block-scaled (`subblock64_scales_f16`) AVX2 dot product.
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn dot_interleaved_1row_block_scaled(
+    r_ptr: *const u8,
+    s_ptr: *const u16,
+    x_ptr: *const i8,
+    subblock_sums: &[f32],
+    n_blocks: usize,
+) -> f32 {
+    let mask_03 = _mm256_set1_epi8(0x03);
+    let ones_16 = _mm256_set1_epi16(1);
+    let mut acc_f = 0.0f32;
+
+    for block in 0..n_blocks {
+        let x_off = block * INTERLEAVE_WIDTH;
+        let w_off = block * INTERLEAVE_BYTES;
+        let s_off = block * 2;
+
+        let x0 = _mm256_loadu_si256(x_ptr.add(x_off) as *const __m256i);
+        let x1 = _mm256_loadu_si256(x_ptr.add(x_off + 32) as *const __m256i);
+        let x2 = _mm256_loadu_si256(x_ptr.add(x_off + 64) as *const __m256i);
+        let x3 = _mm256_loadu_si256(x_ptr.add(x_off + 96) as *const __m256i);
+
+        let wb = _mm256_loadu_si256(r_ptr.add(w_off) as *const __m256i);
+        let u0 = _mm256_and_si256(_mm256_srli_epi16(wb, 6), mask_03);
+        let u1 = _mm256_and_si256(_mm256_srli_epi16(wb, 4), mask_03);
+        let u2 = _mm256_and_si256(_mm256_srli_epi16(wb, 2), mask_03);
+        let u3 = _mm256_and_si256(wb, mask_03);
+
+        let lo16 = _mm256_add_epi16(_mm256_maddubs_epi16(u0, x0), _mm256_maddubs_epi16(u1, x1));
+        let hi16 = _mm256_add_epi16(_mm256_maddubs_epi16(u2, x2), _mm256_maddubs_epi16(u3, x3));
+
+        let dot_lo = (hsum_epi32(_mm256_madd_epi16(lo16, ones_16)) as f32)
+            - *subblock_sums.get_unchecked(s_off);
+        let dot_hi = (hsum_epi32(_mm256_madd_epi16(hi16, ones_16)) as f32)
+            - *subblock_sums.get_unchecked(s_off + 1);
+
+        let d_lo = f16_to_f32(*s_ptr.add(s_off));
+        let d_hi = f16_to_f32(*s_ptr.add(s_off + 1));
+        acc_f += dot_lo * d_lo + dot_hi * d_hi;
+    }
+
+    acc_f
+}
+
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn compute_interleaved_rows_block_scaled(
+    packed_base: *const u8,
+    scales_base: *const u16,
+    start_row: usize,
+    row_count: usize,
+    n_blocks: usize,
+    x_ptr: *const i8,
+    subblock_sums: &[f32],
+    combined_scale: f32,
+    has_f16c: bool,
+    out: &mut [f32],
+) {
+    let row_bytes = n_blocks * INTERLEAVE_BYTES;
+    let row_scales = n_blocks * 2;
+    let scale_v = _mm_set1_ps(combined_scale);
+    let mut r = 0usize;
+
+    while r + 4 <= row_count {
+        let br = start_row + r;
+        let f_v = dot_interleaved_4rows_block_scaled(
+            packed_base.add(br * row_bytes),
+            packed_base.add((br + 1) * row_bytes),
+            packed_base.add((br + 2) * row_bytes),
+            packed_base.add((br + 3) * row_bytes),
+            scales_base.add(br * row_scales),
+            scales_base.add((br + 1) * row_scales),
+            scales_base.add((br + 2) * row_scales),
+            scales_base.add((br + 3) * row_scales),
+            x_ptr,
+            subblock_sums,
+            n_blocks,
+            has_f16c,
+        );
+        _mm_storeu_ps(out.as_mut_ptr().add(r), _mm_mul_ps(f_v, scale_v));
+        r += 4;
+    }
+    while r < row_count {
+        let br = start_row + r;
+        let d = dot_interleaved_1row_block_scaled(
+            packed_base.add(br * row_bytes),
+            scales_base.add(br * row_scales),
+            x_ptr,
+            subblock_sums,
+            n_blocks,
+        );
+        out[r] = d * combined_scale;
+        r += 1;
+    }
 }
 
 /// Compute 4 output rows simultaneously on 128-weight SIMD-interleaved blocks.
@@ -508,6 +770,66 @@ unsafe fn avx2_ternary_matvec_scaled_into(
         return;
     }
 
+    if let Some(sub_scales) = weights.subblock64_scales_f16() {
+        let n_blocks = cols / INTERLEAVE_WIDTH;
+        let mut stack_sums = [0.0f32; 512];
+        let mut heap_sums = Vec::new();
+        let sub_sums: &mut [f32] = if n_blocks * 2 <= stack_sums.len() {
+            &mut stack_sums[..n_blocks * 2]
+        } else {
+            heap_sums.resize(n_blocks * 2, 0.0);
+            &mut heap_sums
+        };
+        compute_subblock64_sums_avx2(input, sub_sums);
+        let has_f16c = std::arch::is_x86_feature_detected!("f16c");
+        let packed = weights.packed_data();
+        let sub_sums_ref: &[f32] = sub_sums;
+
+        if weights.packed_len() >= PARALLEL_THRESHOLD_BYTES {
+            let chunk_rows = choose_row_chunk_size(rows);
+            output
+                .par_chunks_mut(chunk_rows)
+                .enumerate()
+                .for_each(|(chunk_idx, out_chunk)| {
+                    let start_row = chunk_idx * chunk_rows;
+                    // SAFETY: AVX2 verified by caller.
+                    unsafe {
+                        compute_interleaved_rows_block_scaled(
+                            packed.as_ptr(),
+                            sub_scales.as_ptr(),
+                            start_row,
+                            out_chunk.len(),
+                            n_blocks,
+                            input.as_ptr(),
+                            sub_sums_ref,
+                            combined_scale,
+                            has_f16c,
+                            out_chunk,
+                        );
+                    }
+                });
+        } else {
+            compute_interleaved_rows_block_scaled(
+                packed.as_ptr(),
+                sub_scales.as_ptr(),
+                0,
+                rows,
+                n_blocks,
+                input.as_ptr(),
+                sub_sums_ref,
+                combined_scale,
+                has_f16c,
+                output,
+            );
+        }
+        return;
+    }
+
+    if weights.has_block_scales() {
+        ternary_matvec_block_scaled_scalar(weights, input, combined_scale, output);
+        return;
+    }
+
     if weights.is_interleaved_128() {
         let n_blocks = cols / INTERLEAVE_WIDTH;
         let input_sum = sum_i8_avx2(input);
@@ -599,7 +921,27 @@ unsafe fn avx2_ternary_matvec_fused_scaled(
     }
 
     let n_blocks = cols / INTERLEAVE_WIDTH;
-    let input_sum = sum_i8_avx2(input);
+    let any_block_scaled = specs.iter().any(|(w, _)| w.has_block_scales());
+    let has_f16c = std::arch::is_x86_feature_detected!("f16c");
+    let input_sum = if any_block_scaled && specs.iter().all(|(w, _)| w.has_block_scales()) {
+        0
+    } else {
+        sum_i8_avx2(input)
+    };
+    let mut stack_sums = [0.0f32; 512];
+    let mut heap_sums = Vec::new();
+    let sub_sums_ref: &[f32] = if any_block_scaled {
+        let slice: &mut [f32] = if n_blocks * 2 <= stack_sums.len() {
+            &mut stack_sums[..n_blocks * 2]
+        } else {
+            heap_sums.resize(n_blocks * 2, 0.0);
+            &mut heap_sums
+        };
+        compute_subblock64_sums_avx2(input, slice);
+        slice
+    } else {
+        &[]
+    };
 
     if total_bytes >= PARALLEL_THRESHOLD_BYTES {
         let chunk_rows = choose_row_chunk_size(total_rows);
@@ -628,16 +970,31 @@ unsafe fn avx2_ternary_matvec_fused_scaled(
 
                     // SAFETY: AVX2 verified by caller.
                     unsafe {
-                        compute_interleaved_rows_scaled(
-                            w.packed_data().as_ptr(),
-                            row_in_w,
-                            run,
-                            n_blocks,
-                            input.as_ptr(),
-                            input_sum,
-                            act_scale * w_scale,
-                            &mut chunk[local_idx..local_idx + run],
-                        );
+                        if let Some(sub_scales) = w.subblock64_scales_f16() {
+                            compute_interleaved_rows_block_scaled(
+                                w.packed_data().as_ptr(),
+                                sub_scales.as_ptr(),
+                                row_in_w,
+                                run,
+                                n_blocks,
+                                input.as_ptr(),
+                                sub_sums_ref,
+                                act_scale * w_scale,
+                                has_f16c,
+                                &mut chunk[local_idx..local_idx + run],
+                            );
+                        } else {
+                            compute_interleaved_rows_scaled(
+                                w.packed_data().as_ptr(),
+                                row_in_w,
+                                run,
+                                n_blocks,
+                                input.as_ptr(),
+                                input_sum,
+                                act_scale * w_scale,
+                                &mut chunk[local_idx..local_idx + run],
+                            );
+                        }
                     }
 
                     local_idx += run;
@@ -652,16 +1009,31 @@ unsafe fn avx2_ternary_matvec_fused_scaled(
         let mut off = 0;
         for &(w, ws) in specs {
             let r = w.rows();
-            compute_interleaved_rows_scaled(
-                w.packed_data().as_ptr(),
-                0,
-                r,
-                n_blocks,
-                input.as_ptr(),
-                input_sum,
-                act_scale * ws,
-                &mut output_concat[off..off + r],
-            );
+            if let Some(sub_scales) = w.subblock64_scales_f16() {
+                compute_interleaved_rows_block_scaled(
+                    w.packed_data().as_ptr(),
+                    sub_scales.as_ptr(),
+                    0,
+                    r,
+                    n_blocks,
+                    input.as_ptr(),
+                    sub_sums_ref,
+                    act_scale * ws,
+                    has_f16c,
+                    &mut output_concat[off..off + r],
+                );
+            } else {
+                compute_interleaved_rows_scaled(
+                    w.packed_data().as_ptr(),
+                    0,
+                    r,
+                    n_blocks,
+                    input.as_ptr(),
+                    input_sum,
+                    act_scale * ws,
+                    &mut output_concat[off..off + r],
+                );
+            }
             off += r;
         }
     }
@@ -706,6 +1078,91 @@ unsafe fn avx2_ternary_matmul_batch_scaled_into(
     let n_blocks = cols / INTERLEAVE_WIDTH;
     let row_bytes = n_blocks * INTERLEAVE_BYTES;
     let packed = weights.packed_data();
+
+    if let Some(sub_scales) = weights.subblock64_scales_f16() {
+        let sb_per_row = n_blocks * 2;
+        let has_f16c = std::arch::is_x86_feature_detected!("f16c");
+        let mut all_sub_sums = vec![0.0f32; batch_size * sb_per_row];
+        let mut combined_scales = Vec::with_capacity(batch_size);
+        for b in 0..batch_size {
+            compute_subblock64_sums_avx2(
+                &inputs_q[b * cols..(b + 1) * cols],
+                &mut all_sub_sums[b * sb_per_row..(b + 1) * sb_per_row],
+            );
+            combined_scales.push(act_scales[b] * weight_scale);
+        }
+
+        let mut row_major = vec![0.0f32; rows * batch_size];
+        let chunk_rows = choose_row_chunk_size(rows);
+
+        let run_block_scaled_tile = |start_row: usize, tile_rows: usize, dst: &mut [f32]| {
+            let mut r = 0usize;
+            while r + 4 <= tile_rows {
+                let br = start_row + r;
+                let r0 = unsafe { packed.as_ptr().add(br * row_bytes) };
+                let r1 = unsafe { packed.as_ptr().add((br + 1) * row_bytes) };
+                let r2 = unsafe { packed.as_ptr().add((br + 2) * row_bytes) };
+                let r3 = unsafe { packed.as_ptr().add((br + 3) * row_bytes) };
+                let s0 = unsafe { sub_scales.as_ptr().add(br * sb_per_row) };
+                let s1 = unsafe { sub_scales.as_ptr().add((br + 1) * sb_per_row) };
+                let s2 = unsafe { sub_scales.as_ptr().add((br + 2) * sb_per_row) };
+                let s3 = unsafe { sub_scales.as_ptr().add((br + 3) * sb_per_row) };
+
+                for b in 0..batch_size {
+                    let x_ptr = unsafe { inputs_q.as_ptr().add(b * cols) };
+                    let sums = &all_sub_sums[b * sb_per_row..(b + 1) * sb_per_row];
+                    let f_v = unsafe {
+                        dot_interleaved_4rows_block_scaled(
+                            r0, r1, r2, r3, s0, s1, s2, s3, x_ptr, sums, n_blocks, has_f16c,
+                        )
+                    };
+                    let mut vals = [0.0f32; 4];
+                    unsafe { _mm_storeu_ps(vals.as_mut_ptr(), f_v) };
+                    let cs = combined_scales[b];
+                    dst[r * batch_size + b] = vals[0] * cs;
+                    dst[(r + 1) * batch_size + b] = vals[1] * cs;
+                    dst[(r + 2) * batch_size + b] = vals[2] * cs;
+                    dst[(r + 3) * batch_size + b] = vals[3] * cs;
+                }
+                r += 4;
+            }
+            while r < tile_rows {
+                let br = start_row + r;
+                let r_ptr = unsafe { packed.as_ptr().add(br * row_bytes) };
+                let s_ptr = unsafe { sub_scales.as_ptr().add(br * sb_per_row) };
+                for b in 0..batch_size {
+                    let x_ptr = unsafe { inputs_q.as_ptr().add(b * cols) };
+                    let sums = &all_sub_sums[b * sb_per_row..(b + 1) * sb_per_row];
+                    let d = unsafe {
+                        dot_interleaved_1row_block_scaled(r_ptr, s_ptr, x_ptr, sums, n_blocks)
+                    };
+                    dst[r * batch_size + b] = d * combined_scales[b];
+                }
+                r += 1;
+            }
+        };
+
+        if weights.packed_len() >= PARALLEL_THRESHOLD_BYTES {
+            row_major
+                .par_chunks_mut(chunk_rows * batch_size)
+                .enumerate()
+                .for_each(|(chunk_idx, dst_chunk)| {
+                    let start_row = chunk_idx * chunk_rows;
+                    let tile_rows = dst_chunk.len() / batch_size;
+                    run_block_scaled_tile(start_row, tile_rows, dst_chunk);
+                });
+        } else {
+            run_block_scaled_tile(0, rows, &mut row_major);
+        }
+
+        for b in 0..batch_size {
+            let out_tok = &mut output[b * rows..(b + 1) * rows];
+            for r in 0..rows {
+                out_tok[r] = row_major[r * batch_size + b];
+            }
+        }
+        return;
+    }
 
     let mut input_sums = Vec::with_capacity(batch_size);
     let mut combined_scales = Vec::with_capacity(batch_size);
@@ -1029,5 +1486,120 @@ mod tests {
         let y_scalar = super::super::scalar::ScalarBackend.ternary_matvec(&w, &input);
         let y_avx2 = Avx2Backend.ternary_matvec(&w, &input);
         assert_eq!(y_scalar, y_avx2);
+    }
+
+    #[test]
+    fn avx2_block_scaled_q2_0_g64_and_pq2_0_g128_matvec_fused_and_batch_match_scalar() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        use crate::tensor::f32_to_f16;
+
+        let cols = 512usize; // 4 blocks of 128 = 8 sub-blocks of 64
+        let rows = 35usize; // > 16 KB threshold check + non-multiple-of-4 tail (35 = 8*4 + 3)
+        let values: Vec<i8> = (0..rows * cols)
+            .map(|i| match (i * 13 + 5) % 5 {
+                0 | 1 => 1,
+                2 | 3 => -1,
+                _ => 0,
+            })
+            .collect();
+
+        // Build g64 (`Q2_0`) block-scaled tensor
+        let n_g64 = (rows * cols) / 64;
+        let scales_g64: Vec<u16> = (0..n_g64)
+            .map(|i| f32_to_f16(0.05 + ((i * 17) % 31) as f32 * 0.025))
+            .collect();
+        let w_g64 = weights_from_i8(&values, rows, cols).with_flat_block_scales_f16(64, scales_g64);
+
+        // Build g128 (`PQ2_0`) block-scaled tensor (68 rows -> > 16 KB parallel Rayon path: 68 * 512 / 4 = 8.7 KB; use 136 rows = 17.4 KB)
+        let rows_big = 138usize; // 138 * 128 bytes = 17,664 bytes (> 16 KB Rayon threshold + non-4 tail!)
+        let values_big: Vec<i8> = (0..rows_big * cols)
+            .map(|i| match (i * 9 + 1) % 3 {
+                0 => -1,
+                1 => 0,
+                _ => 1,
+            })
+            .collect();
+        let n_g128 = (rows_big * cols) / 128;
+        let scales_g128: Vec<u16> = (0..n_g128)
+            .map(|i| f32_to_f16(0.1 + ((i * 23) % 19) as f32 * 0.03))
+            .collect();
+        let w_g128 = weights_from_i8(&values_big, rows_big, cols)
+            .with_flat_block_scales_f16(128, scales_g128);
+
+        // Uniform-scale sibling for mixed fused dispatch verification
+        let w_unif = weights_from_i8(&values[..16 * cols], 16, cols);
+
+        // Full [-128, 127] signed i8 input range
+        let input: Vec<i8> = (0..cols)
+            .map(|i| (((i * 19 + 7) % 256) as i32 - 128) as i8)
+            .collect();
+        let scalar = super::super::scalar::ScalarBackend;
+
+        // 1. Single matvec (g64 and multi-core g128)
+        let mut out_scalar = vec![0.0f32; rows];
+        let mut out_avx2 = vec![0.0f32; rows];
+        scalar.ternary_matvec_scaled_into(&w_g64, &input, 0.03125, &mut out_scalar);
+        Avx2Backend.ternary_matvec_scaled_into(&w_g64, &input, 0.03125, &mut out_avx2);
+        for (a, b) in out_scalar.iter().zip(out_avx2.iter()) {
+            assert!((a - b).abs() < 1e-3, "g64 matvec diff: scalar={a} avx2={b}");
+        }
+
+        let mut big_scalar = vec![0.0f32; rows_big];
+        let mut big_avx2 = vec![0.0f32; rows_big];
+        scalar.ternary_matvec_scaled_into(&w_g128, &input, 0.015625, &mut big_scalar);
+        Avx2Backend.ternary_matvec_scaled_into(&w_g128, &input, 0.015625, &mut big_avx2);
+        for (a, b) in big_scalar.iter().zip(big_avx2.iter()) {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "g128 parallel matvec diff: scalar={a} avx2={b}"
+            );
+        }
+
+        // 2. Fused sibling projections mixing g64, g128, and uniform-scale matrices
+        let specs = [(&w_g64, 1.0f32), (&w_unif, 0.08f32), (&w_g128, 1.0f32)];
+        let fused_len = rows + 16 + rows_big;
+        let mut fused_scalar = vec![0.0f32; fused_len];
+        let mut fused_avx2 = vec![0.0f32; fused_len];
+        scalar.ternary_matvec_fused_scaled(&input, 0.025, &specs, &mut fused_scalar);
+        Avx2Backend.ternary_matvec_fused_scaled(&input, 0.025, &specs, &mut fused_avx2);
+        for (idx, (a, b)) in fused_scalar.iter().zip(fused_avx2.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "fused block-scaled diff at {idx}: scalar={a} avx2={b}"
+            );
+        }
+
+        // 3. Batched prefill GEMM (`batch_size = 5`)
+        let batch = 5usize;
+        let inputs_batch: Vec<i8> = (0..batch * cols)
+            .map(|i| (((i * 31 + 11) % 256) as i32 - 128) as i8)
+            .collect();
+        let act_scales = [0.02f32, 0.05, 0.01, 0.04, 0.03];
+        let mut batch_scalar = vec![0.0f32; batch * rows_big];
+        let mut batch_avx2 = vec![0.0f32; batch * rows_big];
+        scalar.ternary_matmul_batch_scaled_into(
+            &w_g128,
+            &inputs_batch,
+            &act_scales,
+            1.0,
+            batch,
+            &mut batch_scalar,
+        );
+        Avx2Backend.ternary_matmul_batch_scaled_into(
+            &w_g128,
+            &inputs_batch,
+            &act_scales,
+            1.0,
+            batch,
+            &mut batch_avx2,
+        );
+        for (idx, (a, b)) in batch_scalar.iter().zip(batch_avx2.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "batch block-scaled diff at {idx}: scalar={a} avx2={b}"
+            );
+        }
     }
 }

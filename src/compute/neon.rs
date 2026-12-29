@@ -25,11 +25,11 @@ use rayon::prelude::*;
 #[cfg(target_arch = "aarch64")]
 use super::ComputeBackend;
 #[cfg(target_arch = "aarch64")]
-use crate::ops::matmul::ternary_dot_i2s;
+use crate::ops::matmul::{ternary_dot_i2s, ternary_matvec_block_scaled_scalar};
 #[cfg(any(target_arch = "aarch64", test))]
 use crate::tensor::INTERLEAVE_WIDTH;
 #[cfg(target_arch = "aarch64")]
-use crate::tensor::{TernaryTensor, INTERLEAVE_BYTES};
+use crate::tensor::{f16_to_f32, TernaryTensor, INTERLEAVE_BYTES};
 
 /// Minimum packed weight size (16 KB) before engaging the Rayon thread pool.
 #[cfg(target_arch = "aarch64")]
@@ -426,6 +426,71 @@ unsafe fn neon_ternary_matvec_i32_into(weights: &TernaryTensor, input: &[i8], ou
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
+unsafe fn dot_interleaved_1row_block_scaled_neon(
+    r_ptr: *const u8,
+    s_ptr: *const u16,
+    x_ptr: *const i8,
+    sub_sums: &[f32],
+    n_blocks: usize,
+) -> f32 {
+    let mask_03 = vdupq_n_u8(0x03);
+    let mut acc_f = 0.0f32;
+
+    for block in 0..n_blocks {
+        let x_off = block * INTERLEAVE_WIDTH;
+        let w_off = block * INTERLEAVE_BYTES;
+        let s_off = block * 2;
+
+        let x0_lo = vld1q_s8(x_ptr.add(x_off));
+        let x0_hi = vld1q_s8(x_ptr.add(x_off + 16));
+        let x1_lo = vld1q_s8(x_ptr.add(x_off + 32));
+        let x1_hi = vld1q_s8(x_ptr.add(x_off + 48));
+        let x2_lo = vld1q_s8(x_ptr.add(x_off + 64));
+        let x2_hi = vld1q_s8(x_ptr.add(x_off + 80));
+        let x3_lo = vld1q_s8(x_ptr.add(x_off + 96));
+        let x3_hi = vld1q_s8(x_ptr.add(x_off + 112));
+
+        let wb_lo = vld1q_u8(r_ptr.add(w_off));
+        let wb_hi = vld1q_u8(r_ptr.add(w_off + 16));
+
+        let u0_lo = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<6>(wb_lo), mask_03));
+        let u0_hi = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<6>(wb_hi), mask_03));
+        let u1_lo = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(wb_lo), mask_03));
+        let u1_hi = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(wb_hi), mask_03));
+        let u2_lo = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(wb_lo), mask_03));
+        let u2_hi = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(wb_hi), mask_03));
+        let u3_lo = vreinterpretq_s8_u8(vandq_u8(wb_lo, mask_03));
+        let u3_hi = vreinterpretq_s8_u8(vandq_u8(wb_hi, mask_03));
+
+        let mut lo16 = vmull_s8(vget_low_s8(u0_lo), vget_low_s8(x0_lo));
+        lo16 = vmlal_s8(lo16, vget_high_s8(u0_lo), vget_high_s8(x0_lo));
+        lo16 = vmlal_s8(lo16, vget_low_s8(u0_hi), vget_low_s8(x0_hi));
+        lo16 = vmlal_s8(lo16, vget_high_s8(u0_hi), vget_high_s8(x0_hi));
+        lo16 = vmlal_s8(lo16, vget_low_s8(u1_lo), vget_low_s8(x1_lo));
+        lo16 = vmlal_s8(lo16, vget_high_s8(u1_lo), vget_high_s8(x1_lo));
+        lo16 = vmlal_s8(lo16, vget_low_s8(u1_hi), vget_low_s8(x1_hi));
+        lo16 = vmlal_s8(lo16, vget_high_s8(u1_hi), vget_high_s8(x1_hi));
+
+        let mut hi16 = vmull_s8(vget_low_s8(u2_lo), vget_low_s8(x2_lo));
+        hi16 = vmlal_s8(hi16, vget_high_s8(u2_lo), vget_high_s8(x2_lo));
+        hi16 = vmlal_s8(hi16, vget_low_s8(u2_hi), vget_low_s8(x2_hi));
+        hi16 = vmlal_s8(hi16, vget_high_s8(u2_hi), vget_high_s8(x2_hi));
+        hi16 = vmlal_s8(hi16, vget_low_s8(u3_lo), vget_low_s8(x3_lo));
+        hi16 = vmlal_s8(hi16, vget_high_s8(u3_lo), vget_high_s8(x3_lo));
+        hi16 = vmlal_s8(hi16, vget_low_s8(u3_hi), vget_low_s8(x3_hi));
+        hi16 = vmlal_s8(hi16, vget_high_s8(u3_hi), vget_high_s8(x3_hi));
+
+        let dot_lo = (vaddvq_s32(vpaddlq_s16(lo16)) as f32) - sub_sums[s_off];
+        let dot_hi = (vaddvq_s32(vpaddlq_s16(hi16)) as f32) - sub_sums[s_off + 1];
+        acc_f +=
+            dot_lo * f16_to_f32(*s_ptr.add(s_off)) + dot_hi * f16_to_f32(*s_ptr.add(s_off + 1));
+    }
+
+    acc_f
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
 unsafe fn neon_ternary_matvec_scaled_into(
     weights: &TernaryTensor,
     input: &[i8],
@@ -436,6 +501,58 @@ unsafe fn neon_ternary_matvec_scaled_into(
     let cols = weights.cols();
     if rows == 0 || cols == 0 {
         output.fill(0.0);
+        return;
+    }
+
+    if let Some(sub_scales) = weights.subblock64_scales_f16() {
+        let n_blocks = cols / INTERLEAVE_WIDTH;
+        let row_bytes = n_blocks * INTERLEAVE_BYTES;
+        let sb_per_row = n_blocks * 2;
+        let mut sub_sums = vec![0.0f32; sb_per_row];
+        for b in 0..n_blocks {
+            sub_sums[b * 2] = sum_i8_neon(&input[b * 128..b * 128 + 64]) as f32;
+            sub_sums[b * 2 + 1] = sum_i8_neon(&input[b * 128 + 64..(b + 1) * 128]) as f32;
+        }
+        let packed = weights.packed_data();
+        if weights.packed_len() >= PARALLEL_THRESHOLD_BYTES {
+            let chunk_rows = choose_row_chunk_size(rows);
+            output
+                .par_chunks_mut(chunk_rows)
+                .enumerate()
+                .for_each(|(chunk_idx, out_chunk)| {
+                    let start_row = chunk_idx * chunk_rows;
+                    for (i, dst) in out_chunk.iter_mut().enumerate() {
+                        let r = start_row + i;
+                        // SAFETY: NEON is mandatory on `aarch64`.
+                        let d = unsafe {
+                            dot_interleaved_1row_block_scaled_neon(
+                                packed.as_ptr().add(r * row_bytes),
+                                sub_scales.as_ptr().add(r * sb_per_row),
+                                input.as_ptr(),
+                                &sub_sums,
+                                n_blocks,
+                            )
+                        };
+                        *dst = d * combined_scale;
+                    }
+                });
+        } else {
+            for (r, dst) in output.iter_mut().enumerate() {
+                let d = dot_interleaved_1row_block_scaled_neon(
+                    packed.as_ptr().add(r * row_bytes),
+                    sub_scales.as_ptr().add(r * sb_per_row),
+                    input.as_ptr(),
+                    &sub_sums,
+                    n_blocks,
+                );
+                *dst = d * combined_scale;
+            }
+        }
+        return;
+    }
+
+    if weights.has_block_scales() {
+        ternary_matvec_block_scaled_scalar(weights, input, combined_scale, output);
         return;
     }
 
@@ -514,7 +631,7 @@ unsafe fn neon_ternary_matvec_fused_scaled(
         return;
     }
 
-    if !all_interleaved {
+    if !all_interleaved || specs.iter().any(|(w, _)| w.has_block_scales()) {
         let mut off = 0;
         for &(w, ws) in specs {
             let r = w.rows();
@@ -622,7 +739,7 @@ unsafe fn neon_ternary_matmul_batch_scaled_into(
         neon_ternary_matvec_scaled_into(weights, inputs_q, act_scales[0] * weight_scale, output);
         return;
     }
-    if !weights.is_interleaved_128() {
+    if !weights.is_interleaved_128() || weights.has_block_scales() {
         for b in 0..batch_size {
             neon_ternary_matvec_scaled_into(
                 weights,

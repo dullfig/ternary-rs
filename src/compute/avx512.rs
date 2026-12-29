@@ -88,7 +88,7 @@ impl ComputeBackend for Avx512Backend {
             Self::is_supported(),
             "Avx512Backend invoked on CPU without avx512f+avx512bw"
         );
-        if !weights.is_interleaved_128() {
+        if !weights.is_interleaved_128() || weights.has_block_scales() {
             Avx2Backend.ternary_matvec_scaled_into(weights, input, combined_scale, output);
             return;
         }
@@ -130,7 +130,7 @@ impl ComputeBackend for Avx512Backend {
             Self::is_supported(),
             "Avx512Backend invoked on CPU without avx512f+avx512bw"
         );
-        if !weights.is_interleaved_128() {
+        if !weights.is_interleaved_128() || weights.has_block_scales() {
             Avx2Backend.ternary_matmul_batch_scaled_into(
                 weights,
                 inputs_q,
@@ -628,7 +628,7 @@ unsafe fn avx512_ternary_matvec_fused_scaled(
         return;
     }
 
-    if !all_interleaved {
+    if !all_interleaved || specs.iter().any(|(w, _)| w.has_block_scales()) {
         Avx2Backend.ternary_matvec_fused_scaled(input, act_scale, specs, output_concat);
         return;
     }
