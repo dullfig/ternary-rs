@@ -146,7 +146,7 @@ dependencies = [
 [[package]]
 name = "cortex-grammar"
 version = "0.1.0"
-source = "git+https://github.com/dullfig/cortex?branch=main#6c1b30dc6e1634fe05a2e1e685c6ffcd5bd9d607"
+source = "git+https://github.com/dullfig/cortex?branch=main#b5d82b2e444a85df74c157d615189566469c5a4d"
 dependencies = [
  "serde_json",
  "thiserror 2.0.27",
