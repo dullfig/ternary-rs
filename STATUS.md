@@ -4,9 +4,13 @@ Last verified: 2026-12-28, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
 
 ## Built
 
-- GGUF v3 loading (TQ1_0, TQ2_0, I2S 32-byte scale tail, F32, F16, BF16;
+- GGUF v3 loading (`TQ1_0`, `TQ2_0`, `I2_S` 32-byte scale tail, PrismML `PQ2_0`
+  34-byte `g128` and `Q2_0` 18-byte `g64` / legacy `g128` block-scaled ternary,
+  `F32`, `F16`, `BF16`; exact per-block `f16` scale preservation across `PQ2_0`,
+  `Q2_0`, `TQ1_0`, and `TQ2_0`; compressed 2-bit ternary `EmbeddingTable` row
+  lookup and tied/untied `<= 128 MiB`-chunked GPU ternary `lm_head`;
   `vocab_size` fallback from `tokenizer.ggml.tokens` / `token_embd.weight` and
-  explicit `head_dim` up to `256` for LLaMA/Falcon-3 GGUFs),
+  explicit `head_dim` up to `256` for LLaMA/Falcon-3/Qwen3 GGUFs),
   tokenizer (including verbatim `<|eot_id|>` / `<|begin_of_text|>` /
   `<|endoftext|>` / `<|user|>` / `<|assistant|>` control-token matching,
   multi-EOS stop IDs, `should_add_bos()` suppression when `bos == eos`,
@@ -74,8 +78,8 @@ Last verified: 2026-12-28, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
 
 ## Verification
 
-- `cargo test --release -- --test-threads=1`: **307 passed**.
-- `cargo test --no-default-features --release --lib`: **295 passed**.
+- `cargo test --release -- --test-threads=1`: **310 passed**.
+- `cargo test --no-default-features --release --lib`: **298 passed**.
 - `cargo clippy --lib --bins -- -D warnings`: clean, with and without GPU.
 - `RUSTDOCFLAGS="-D warnings -D missing_docs" cargo doc --no-deps --lib`: clean.
 - End-to-end `load_model()` integration tests build both a BitNet-b1.58 GGUF v3

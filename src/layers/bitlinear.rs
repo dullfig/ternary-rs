@@ -56,6 +56,12 @@ impl BitLinear {
         self.backend = Some(backend);
     }
 
+    /// Clone the explicitly configured compute backend `Arc`, if present.
+    #[inline]
+    pub(crate) fn configured_backend(&self) -> Option<Arc<dyn ComputeBackend>> {
+        self.backend.clone()
+    }
+
     /// Active compute backend (falls back to `ScalarBackend` if none configured).
     #[inline]
     pub fn effective_backend(&self) -> &dyn ComputeBackend {

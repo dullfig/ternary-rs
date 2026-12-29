@@ -16,7 +16,7 @@ The result: 16x weight compression (2 bits vs 32), dramatically reduced memory b
 
 ## Features
 
-- **GGUF model loading** — loads BitNet and Falcon-3 1.58-bit models in GGUF format (I2_S, TQ1_0, TQ2_0, F16, BF16, F32)
+- **GGUF model loading** — loads BitNet, Falcon-3, and PrismML Bonsai 1.58-bit models in GGUF format (`I2_S`, `PQ2_0`, `Q2_0`, `TQ1_0`, `TQ2_0`, `F16`, `BF16`, `F32`) with exact per-block `f16` scales
 - **Two matmul kernels**: I2S (conditional add/sub/skip) and LUT (TL1 lookup table)
 - **Full transformer stack** — embedding, RoPE, GQA attention (`head_dim` up to 256), SwiGLU / ReLU² FFN, RMSNorm
 - **Tokenizer** — SentencePiece, LLaMA-3, and Falcon-3 GPT-2 BPE tokenizers + chat templates from GGUF metadata
@@ -25,7 +25,7 @@ The result: 16x weight compression (2 bits vs 32), dramatically reduced memory b
 - **VRAM-resident GPU inference** — WGSL transformer layers and KV cache, one submission per decode step
 - **OpenAI-compatible HTTP/SSE server (`bitnet-serve`)** — `std::net` HTTP/1.1 + SSE, `/v1/capabilities`, `/v1/models`, `/v1/chat/completions` (JSON + SSE `stream: true` + constrained `response_format` `json_object`/`json_schema` + schema-constrained OpenAI `tools`/`tool_choice` via `cortex-grammar`), `/v1/completions`, `/v1/tokenize`, `/health`, `<100ms` `--probe-json` hardware/GGUF fit scanner, and `O(1)` multi-turn KV-cache prefix reuse
 - **KV cache and cached generation** — zero-allocation CPU decode workspace and source-`f16` embedding residency
-- **307 tests**, including direct GPU/CPU cached-forward, BitNet & Falcon-3 `load_model` GGUF equivalence, OpenAI HTTP/SSE + `response_format` + `tools` + MultiSlice `--probe-json` endpoints, and AVX-512/NEON lane simulators
+- **310 tests**, including direct GPU/CPU cached-forward, BitNet, Falcon-3 & `PQ2_0`/`Q2_0` `load_model` GGUF equivalence, OpenAI HTTP/SSE + `response_format` + `tools` + MultiSlice `--probe-json` endpoints, and AVX-512/NEON lane simulators
 
 ## Quick start
 

@@ -160,11 +160,17 @@ pub fn load_model(path: &str) -> Result<LoadedModel, GgufError> {
     );
     info!(backend = backend.name(), "compute backend selected");
 
-    // Embedding table (preserves source f16 without eager f32 expansion)
+    // Embedding table (preserves source f16 or 2-bit ternary without eager f32 expansion)
     let embedding = gguf.load_embedding_table("token_embd.weight")?;
     info!(
         shape = ?embedding.shape(),
-        dtype = if embedding.is_f16() { "f16" } else { "f32" },
+        dtype = if embedding.is_ternary() {
+            "ternary"
+        } else if embedding.is_f16() {
+            "f16"
+        } else {
+            "f32"
+        },
         bytes_mb = embedding.byte_len() / (1024 * 1024),
         "loaded embedding"
     );
@@ -943,5 +949,282 @@ mod tests {
 
         #[cfg(not(feature = "gpu"))]
         let _ = &mut loaded;
+    }
+
+    fn build_mini_pq2_0_q2_0_gguf_bytes(untied_q2_0_head: bool) -> Vec<u8> {
+        let vocab_size = 128usize;
+        let embed_dim = 256usize;
+        let intermediate = 512usize;
+        let n_layers = 2usize;
+        let n_heads = 2usize; // head_dim = 128
+        let n_kv_heads = 1usize; // kv_dim = 128 (Interleaved128 aligned)
+        let kv_dim = 128usize;
+        let alignment = 32usize;
+
+        let mut meta: Vec<(String, u32, Vec<u8>)> = Vec::new();
+        let push_str = |m: &mut Vec<(String, u32, Vec<u8>)>, k: &str, v: &str| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            b.extend_from_slice(v.as_bytes());
+            m.push((k.to_string(), 8, b));
+        };
+        let push_u32 = |m: &mut Vec<(String, u32, Vec<u8>)>, k: &str, v: u32| {
+            m.push((k.to_string(), 4, v.to_le_bytes().to_vec()));
+        };
+        let push_f32 = |m: &mut Vec<(String, u32, Vec<u8>)>, k: &str, v: f32| {
+            m.push((k.to_string(), 6, v.to_le_bytes().to_vec()));
+        };
+
+        push_str(&mut meta, "general.architecture", "llama");
+        push_str(&mut meta, "general.name", "Ternary-Bonsai-Mini-PQ2_0");
+        push_u32(&mut meta, "llama.vocab_size", vocab_size as u32);
+        push_u32(&mut meta, "llama.embedding_length", embed_dim as u32);
+        push_u32(&mut meta, "llama.block_count", n_layers as u32);
+        push_u32(&mut meta, "llama.attention.head_count", n_heads as u32);
+        push_u32(
+            &mut meta,
+            "llama.attention.head_count_kv",
+            n_kv_heads as u32,
+        );
+        push_u32(&mut meta, "llama.context_length", 4096);
+        push_u32(&mut meta, "llama.feed_forward_length", intermediate as u32);
+        push_f32(&mut meta, "llama.rope.freq_base", 1_000_000.0);
+        push_f32(&mut meta, "llama.attention.layer_norm_rms_epsilon", 1e-6);
+
+        push_str(&mut meta, "tokenizer.ggml.model", "gpt2");
+        push_u32(&mut meta, "tokenizer.ggml.bos_token_id", 1);
+        push_u32(&mut meta, "tokenizer.ggml.eos_token_id", 2);
+
+        let tok_strings: Vec<String> = (0..vocab_size).map(|i| format!("t{i}")).collect();
+        let mut tok_arr = Vec::new();
+        tok_arr.extend_from_slice(&8u32.to_le_bytes());
+        tok_arr.extend_from_slice(&(tok_strings.len() as u64).to_le_bytes());
+        for s in &tok_strings {
+            tok_arr.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            tok_arr.extend_from_slice(s.as_bytes());
+        }
+        meta.push(("tokenizer.ggml.tokens".to_string(), 9, tok_arr));
+
+        let make_pq2_0 = |rows: usize, cols: usize, salt: usize| -> Vec<u8> {
+            let n_blocks = (rows * cols) / 128;
+            let mut bytes = Vec::with_capacity(n_blocks * 34);
+            for b in 0..n_blocks {
+                // Distinct per-128-block f16 scales!
+                let d = 0.04f32 + ((b * 7 + salt) % 13) as f32 * 0.015;
+                bytes.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+                for jb in 0..32usize {
+                    let mut p = 0u8;
+                    for slot in 0..4usize {
+                        let elem = b * 128 + jb * 4 + slot;
+                        let code = ((elem * 11 + salt * 3) % 3) as u8;
+                        p |= code << (slot * 2);
+                    }
+                    bytes.push(p);
+                }
+            }
+            bytes
+        };
+
+        let make_q2_0_g64 = |rows: usize, cols: usize, salt: usize| -> Vec<u8> {
+            let n_blocks = (rows * cols) / 64;
+            let mut bytes = Vec::with_capacity(n_blocks * 18);
+            for b in 0..n_blocks {
+                let d = 0.03f32 + ((b * 5 + salt) % 17) as f32 * 0.012;
+                bytes.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+                for jb in 0..16usize {
+                    let mut p = 0u8;
+                    for slot in 0..4usize {
+                        let elem = b * 64 + jb * 4 + slot;
+                        let code = ((elem * 13 + salt * 7) % 3) as u8;
+                        p |= code << (slot * 2);
+                    }
+                    bytes.push(p);
+                }
+            }
+            bytes
+        };
+
+        let make_f32_norm = |len: usize, salt: usize| -> Vec<u8> {
+            (0..len)
+                .flat_map(|i| (0.85f32 + ((i + salt) % 9) as f32 * 0.03).to_le_bytes())
+                .collect()
+        };
+
+        let mut tensors: Vec<(String, Vec<u64>, GgmlType, Vec<u8>)> = Vec::new();
+        tensors.push((
+            "token_embd.weight".to_string(),
+            vec![vocab_size as u64, embed_dim as u64],
+            GgmlType::PQ2_0,
+            make_pq2_0(vocab_size, embed_dim, 1),
+        ));
+        if untied_q2_0_head {
+            tensors.push((
+                "output.weight".to_string(),
+                vec![vocab_size as u64, embed_dim as u64],
+                GgmlType::Q2_0,
+                make_q2_0_g64(vocab_size, embed_dim, 99),
+            ));
+        }
+
+        for i in 0..n_layers {
+            // Mix PQ2_0 (`g128`) and Q2_0 (`g64`) across fused sibling projections!
+            tensors.push((
+                format!("blk.{i}.attn_q.weight"),
+                vec![embed_dim as u64, embed_dim as u64],
+                GgmlType::PQ2_0,
+                make_pq2_0(embed_dim, embed_dim, 10 + i),
+            ));
+            tensors.push((
+                format!("blk.{i}.attn_k.weight"),
+                vec![kv_dim as u64, embed_dim as u64],
+                GgmlType::Q2_0,
+                make_q2_0_g64(kv_dim, embed_dim, 20 + i),
+            ));
+            tensors.push((
+                format!("blk.{i}.attn_v.weight"),
+                vec![kv_dim as u64, embed_dim as u64],
+                GgmlType::PQ2_0,
+                make_pq2_0(kv_dim, embed_dim, 30 + i),
+            ));
+            tensors.push((
+                format!("blk.{i}.attn_output.weight"),
+                vec![embed_dim as u64, embed_dim as u64],
+                GgmlType::Q2_0,
+                make_q2_0_g64(embed_dim, embed_dim, 40 + i),
+            ));
+            tensors.push((
+                format!("blk.{i}.ffn_gate.weight"),
+                vec![intermediate as u64, embed_dim as u64],
+                GgmlType::PQ2_0,
+                make_pq2_0(intermediate, embed_dim, 50 + i),
+            ));
+            tensors.push((
+                format!("blk.{i}.ffn_up.weight"),
+                vec![intermediate as u64, embed_dim as u64],
+                GgmlType::Q2_0,
+                make_q2_0_g64(intermediate, embed_dim, 60 + i),
+            ));
+            tensors.push((
+                format!("blk.{i}.ffn_down.weight"),
+                vec![embed_dim as u64, intermediate as u64],
+                GgmlType::PQ2_0,
+                make_pq2_0(embed_dim, intermediate, 70 + i),
+            ));
+            tensors.push((
+                format!("blk.{i}.attn_norm.weight"),
+                vec![embed_dim as u64],
+                GgmlType::F32,
+                make_f32_norm(embed_dim, i),
+            ));
+            tensors.push((
+                format!("blk.{i}.ffn_norm.weight"),
+                vec![embed_dim as u64],
+                GgmlType::F32,
+                make_f32_norm(embed_dim, 10 + i),
+            ));
+        }
+        tensors.push((
+            "output_norm.weight".to_string(),
+            vec![embed_dim as u64],
+            GgmlType::F32,
+            make_f32_norm(embed_dim, 42),
+        ));
+
+        let align_up = |off: usize| -> usize { off.div_ceil(alignment) * alignment };
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x46554747u32.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(meta.len() as u64).to_le_bytes());
+
+        for (k, ty, bytes) in &meta {
+            out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(&ty.to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+
+        let mut rel_offset = 0usize;
+        for (name, shape, ggml_type, data) in &tensors {
+            out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&(shape.len() as u32).to_le_bytes());
+            for &dim in shape.iter().rev() {
+                out.extend_from_slice(&dim.to_le_bytes());
+            }
+            out.extend_from_slice(&(*ggml_type as u32).to_le_bytes());
+            out.extend_from_slice(&(rel_offset as u64).to_le_bytes());
+            rel_offset = align_up(rel_offset + data.len());
+        }
+
+        let data_start = align_up(out.len());
+        out.resize(data_start, 0);
+        for (_, _, _, data) in &tensors {
+            out.extend_from_slice(data);
+            let cur = out.len() - data_start;
+            out.resize(data_start + align_up(cur), 0);
+        }
+        out
+    }
+
+    #[test]
+    fn load_model_pq2_0_and_q2_0_ternary_embeddings_and_heads_gpu_cpu_equivalence() {
+        for untied_head in [false, true] {
+            let gguf_bytes = build_mini_pq2_0_q2_0_gguf_bytes(untied_head);
+            let mut tmp = tempfile::NamedTempFile::new().expect("temp pq2_0 gguf");
+            tmp.write_all(&gguf_bytes).expect("write temp pq2_0 gguf");
+            tmp.flush().expect("flush temp pq2_0 gguf");
+
+            let path_str = tmp.path().to_str().expect("utf-8 temp path");
+            let mut loaded = load_model(path_str)
+                .expect("load_model should succeed on PQ2_0 + Q2_0 block-scaled GGUF");
+
+            assert!(loaded.model.embedding_table().is_ternary());
+            let prompt_ids = [3u32, 17, 42, 91, 105];
+
+            let mut first_cache = loaded.model.create_kv_cache(64);
+            let first_prefill = loaded
+                .model
+                .forward_cached_last(&prompt_ids, &mut first_cache);
+            assert_eq!(first_prefill.len(), 128);
+            assert!(first_prefill.iter().all(|v| v.is_finite()));
+            let first_decode = loaded.model.forward_cached_last(&[29], &mut first_cache);
+            assert!(first_decode.iter().all(|v| v.is_finite()));
+
+            #[cfg(feature = "gpu")]
+            if loaded.model.is_gpu_resident() {
+                let cpu_backend = crate::compute::detect_cpu_only();
+                loaded.model.set_backend(cpu_backend);
+                assert!(!loaded.model.is_gpu_resident());
+
+                let mut cpu_cache = loaded.model.create_kv_cache(64);
+                let cpu_prefill = loaded
+                    .model
+                    .forward_cached_last(&prompt_ids, &mut cpu_cache);
+                let prefill_diff = first_prefill
+                    .iter()
+                    .zip(cpu_prefill.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    prefill_diff < 2e-3,
+                    "PQ2_0/Q2_0 (untied={untied_head}) GPU/CPU prefill max diff: {prefill_diff}"
+                );
+
+                let cpu_decode = loaded.model.forward_cached_last(&[29], &mut cpu_cache);
+                let decode_diff = first_decode
+                    .iter()
+                    .zip(cpu_decode.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    decode_diff < 2e-3,
+                    "PQ2_0/Q2_0 (untied={untied_head}) GPU/CPU decode max diff: {decode_diff}"
+                );
+            }
+
+            #[cfg(not(feature = "gpu"))]
+            let _ = &mut loaded;
+        }
     }
 }
