@@ -1,6 +1,6 @@
 # ternary-rs — implementation status
 
-Last verified: 2026-12-28, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (Vulkan) with real `microsoft/BitNet-b1.58-2B-4T-gguf` (`1.19 GB`) and real `tiiuae/Falcon3-7B-Instruct-1.58bit-GGUF` (`3.28 GB`).
+Last verified: 2026-12-29, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (Vulkan) with real `microsoft/BitNet-b1.58-2B-4T-gguf` (`1.19 GB`), real `tiiuae/Falcon3-7B-Instruct-1.58bit-GGUF` (`3.28 GB`), and real `prism-ml/Ternary-Bonsai-8B-gguf` (`Ternary-Bonsai-8B-PQ2_0.gguf`, `2.18 GB`).
 
 ## Built
 
@@ -10,14 +10,23 @@ Last verified: 2026-12-28, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
   `Q2_0`, `TQ1_0`, and `TQ2_0`; compressed 2-bit ternary `EmbeddingTable` row
   lookup and tied/untied `<= 128 MiB`-chunked GPU ternary `lm_head`;
   `vocab_size` fallback from `tokenizer.ggml.tokens` / `token_embd.weight` and
-  explicit `head_dim` up to `256` for LLaMA/Falcon-3/Qwen3 GGUFs),
+  explicit `head_dim` up to `256` for LLaMA/Falcon-3/Qwen3 GGUFs, and optional
+  Qwen3 per-head `attn_q_norm` / `attn_k_norm` before NeoX `Halved` RoPE on both
+  CPU and WGSL),
   tokenizer (including verbatim `<|eot_id|>` / `<|begin_of_text|>` /
-  `<|endoftext|>` / `<|user|>` / `<|assistant|>` control-token matching,
-  multi-EOS stop IDs, `should_add_bos()` suppression when `bos == eos`,
-  3-stage `falcon3` pre-tokenization, raw UTF-8 decoding of
-  `TokenType::UserDefined` added tokens such as Falcon-3's literal `"\n"` ID 12,
+  `<|endoftext|>` / `<|user|>` / `<|assistant|>` / `<|im_start|>` / `<|im_end|>`
+  control-token matching,
+  multi-EOS stop IDs, `should_add_bos()` suppression when `bos == eos` and safe
+  `bos_token_id` fallback to `eos_token_id` when omitted so Qwen2/Qwen3 token ID
+  `1` `"` is preserved,
+  3-stage `falcon3` and `qwen2`/`qwen3` individual-digit (`\p{N}`)
+  pre-tokenization, raw UTF-8 decoding of
+  `TokenType::UserDefined` added tokens such as Falcon-3's literal `"\n"` ID 12
+  and Qwen3's `<think>` / `<tool_call>` / `<tool_response>`,
   and `tokenizer.chat_template` detection
-  for BitNet `User: ...<|eot_id|>Assistant: `, LLaMA-3, Falcon-3, and ChatML),
+  for BitNet `User: ...<|eot_id|>Assistant: `, LLaMA-3, Falcon-3, and Qwen3
+  ChatML including `<think>\n\n</think>\n\n` non-thinking default /
+  `enable_thinking` toggle),
   sampler, and `load_model()` wiring into the full transformer.
 - F32 activations at layer boundaries; i8 is used only for quantized ternary
   projection inputs. F16 is a **weight-storage** format, never an intermediate
@@ -37,8 +46,10 @@ Last verified: 2026-12-28, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
   `data: [DONE]`, OpenAI `response_format` `json_object` and `json_schema`
   constrained decoding and schema-constrained OpenAI `tools` / `tool_choice`
   function calling via shared `cortex-grammar` with Falcon-3 native
-  `<tools>[...]</tools>` + `<tool_call>[...]</tool_call>` prompt/history
-  formatting and immediate pre-prefill SSE header flush, multi-turn `messages`,
+  `<tools>[...]</tools>` + `<tool_call>[...]</tool_call>` and Qwen3 ChatML
+  `# Tools` + `<tools>\n...\n</tools>` + `<|im_start|>user\n<tool_response>`
+  prompt/history formatting, `enable_thinking` control, and immediate
+  pre-prefill SSE header flush, multi-turn `messages`,
   `assistant.tool_calls`, `role: "tool"`, and content-part arrays, incremental
   UTF-8 token byte streaming, stop-sequence holdback, and automatic multi-turn
   KV-cache prefix reuse), `POST /v1/completions`, `POST /v1/tokenize` (`{"text",
@@ -78,8 +89,8 @@ Last verified: 2026-12-28, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
 
 ## Verification
 
-- `cargo test --release -- --test-threads=1`: **310 passed**.
-- `cargo test --no-default-features --release --lib`: **298 passed**.
+- `cargo test --release --lib -- --test-threads=1`: **313 passed** (+ 2 real-GGUF multi-turn tool repro tests verified via `--ignored`).
+- `cargo test --no-default-features --release --lib`: **300 passed**.
 - `cargo clippy --lib --bins -- -D warnings`: clean, with and without GPU.
 - `RUSTDOCFLAGS="-D warnings -D missing_docs" cargo doc --no-deps --lib`: clean.
 - End-to-end `load_model()` integration tests build both a BitNet-b1.58 GGUF v3
@@ -108,6 +119,17 @@ Last verified: 2026-12-28, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
   validation prompts, clean multi-line and LaTeX completions (`"\boxed{4}"`), and
   7/7 exact greedy token match on `"<|user|>\nWhat is the capital of France?\n<|assistant|>\n"`
   → `"The capital of France is Paris."` + `<|endoftext|>` stop (`11`).
+- Real `prism-ml/Ternary-Bonsai-8B-gguf` (`Ternary-Bonsai-8B-PQ2_0.gguf`,
+  `2,182,184,672` bytes, Qwen3-8B 8.19B ternary, 36 layers, `PQ2_0` `g128`
+  34-byte block-scaled weights, ternary `token_embd.weight` & chunked ternary
+  `output.weight`, per-head `attn_q_norm`/`attn_k_norm`, `1,919 MB` resident GPU
+  weights, `fit: "green"`, `16,384` recommended context) verified end-to-end
+  across resident Vulkan and multi-core AVX2: `16/16` exact greedy token match
+  on all 3 base prompts, `7/7` exact greedy token match on ChatML
+  `"<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"`
+  → `"The capital of France is Paris."` + `<|im_end|>` (`151645`), and live
+  3-turn SSE `WebFetch` → `send_capsule` tool-calling plus strict `json_schema`
+  generation (`{"capital": "Paris", "continent": "Europe"}`).
 
 ## Measured performance
 
@@ -146,6 +168,27 @@ Real-prompt greedy verification (16-token cap, AVX2 vs. Vulkan):
 - `"In computer science, a binary search algorithm"` → `top1_match = true`, `5/5` top-5 overlap (`"...is a method for finding a specific value / a value of interest within a sorted list of items."`).
 - `"The sum of 2 and 2 is"` → `top1_match = true`, `5/5` top-5 overlap (`"The sum of 2 and 2 is 4.\n\nThus, the [final] answer is \boxed{4}."`).
 - `"<|user|>\nWhat is the capital of France?\n<|assistant|>\n"` → `top1_match = true`, `5/5` top-5 overlap, `7/7` identical greedy tokens (`"The capital of France is Paris."` followed immediately by `<|endoftext|>` `11`).
+
+### Real `prism-ml/Ternary-Bonsai-8B-gguf` (`Ternary-Bonsai-8B-PQ2_0.gguf`, 1,919 MB resident GPU weights)
+
+36 layers, 4096 embedding, 12288 intermediate (`SiLU`), 32 query / 8 KV heads
+(`head_dim = 128`, per-head `attn_q_norm` & `attn_k_norm`, NeoX `Halved` RoPE
+`theta = 1,000,000`), 151669 `PQ2_0` `g128` 2-bit ternary `token_embd.weight`
+and untied `PQ2_0` `output.weight` (chunked across `<= 128 MiB` GPU bindings),
+65536 trained context (`17,866` max 1-slot VRAM context on 8 GB RTX 2080 SUPER).
+Release build, 3-trial sustained medians on i7-9700K + RTX 2080 SUPER:
+
+| Real-GGUF workload (3 trials, median) | Multi-core AVX2 | Resident wgpu/Vulkan |
+|---|---:|---:|
+| **32-tok prefill / 64-tok decode** | 1117.8 ms (`28.6` tok/s) / 91.9 ms (`10.88` tok/s) | **187.1 ms (`171.0` tok/s, best `171.4`)** / **13.1 ms (`76.17` tok/s, best `76.96`)** |
+| **128-tok prefill / 64-tok decode** | 4661.2 ms (`27.5` tok/s) / 94.1 ms (`10.63` tok/s) | **749.1 ms (`170.9` tok/s, best `171.1`)** / **13.8 ms (`72.70` tok/s, best `73.63`)** |
+
+Real-prompt greedy & tool verification (AVX2 vs. Vulkan):
+- `"The capital of France is"` → top-1 `" Paris"` (`score = 15.0982`, +3.91 logit margin), `16/16` exact greedy token match.
+- `"In computer science, a binary search algorithm"` → `top1_match = true`, `5/5` top-5 overlap, `16/16` exact greedy token match (`"...is a method for finding an item in a sorted list of items. It is"`).
+- `"The sum of 2 and 2 is"` → `top1_match = true`, `5/5` top-5 overlap, `16/16` exact greedy token match (`"The sum of 2 and 2 is 4. The sum of 3 and 3 is 6. The"`).
+- `"<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"` → `top1_match = true`, `5/5` top-5 overlap, `7/7` identical greedy tokens (`"The capital of France is Paris."` followed immediately by `<|im_end|>` `151645`).
+- Live 3-turn SSE `OpenAiServer` agent loop: Turn 1 clean prose greeting (no `<think>` stall), Turn 2 `WebFetch` tool call (`34` tok), Turn 3 `send_capsule` summary to `boss` (`55` tok), plus strict `response_format: json_schema` (`{"capital": "Paris", "continent": "Europe"}`).
 
 ### Synthetic 2B attribution history
 

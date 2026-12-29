@@ -18,14 +18,14 @@ The result: 16x weight compression (2 bits vs 32), dramatically reduced memory b
 
 - **GGUF model loading** — loads BitNet, Falcon-3, and PrismML Bonsai 1.58-bit models in GGUF format (`I2_S`, `PQ2_0`, `Q2_0`, `TQ1_0`, `TQ2_0`, `F16`, `BF16`, `F32`) with exact per-block `f16` scales
 - **Two matmul kernels**: I2S (conditional add/sub/skip) and LUT (TL1 lookup table)
-- **Full transformer stack** — embedding, RoPE, GQA attention (`head_dim` up to 256), SwiGLU / ReLU² FFN, RMSNorm
-- **Tokenizer** — SentencePiece, LLaMA-3, and Falcon-3 GPT-2 BPE tokenizers + chat templates from GGUF metadata
+- **Full transformer stack** — embedding (source-`f16` or compressed 2-bit ternary), RoPE, GQA attention (`head_dim` up to 256 + Qwen3 per-head QK-Norm), SwiGLU / ReLU² FFN, RMSNorm
+- **Tokenizer** — SentencePiece, LLaMA-3, Falcon-3, and Qwen2/Qwen3 GPT-2 BPE tokenizers + chat templates from GGUF metadata
 - **Sampler** — temperature, top-k, top-p, repetition penalty
 - **Multi-core SIMD CPU kernels** — AVX-512 (`avx512f` + `avx512bw`), AVX2, and ARM64 NEON kernels over interleaved 128-weight blocks with fused projections and batched prefill
 - **VRAM-resident GPU inference** — WGSL transformer layers and KV cache, one submission per decode step
 - **OpenAI-compatible HTTP/SSE server (`bitnet-serve`)** — `std::net` HTTP/1.1 + SSE, `/v1/capabilities`, `/v1/models`, `/v1/chat/completions` (JSON + SSE `stream: true` + constrained `response_format` `json_object`/`json_schema` + schema-constrained OpenAI `tools`/`tool_choice` via `cortex-grammar`), `/v1/completions`, `/v1/tokenize`, `/health`, `<100ms` `--probe-json` hardware/GGUF fit scanner, and `O(1)` multi-turn KV-cache prefix reuse
 - **KV cache and cached generation** — zero-allocation CPU decode workspace and source-`f16` embedding residency
-- **310 tests**, including direct GPU/CPU cached-forward, BitNet, Falcon-3 & `PQ2_0`/`Q2_0` `load_model` GGUF equivalence, OpenAI HTTP/SSE + `response_format` + `tools` + MultiSlice `--probe-json` endpoints, and AVX-512/NEON lane simulators
+- **313 tests**, including direct GPU/CPU cached-forward, BitNet, Falcon-3, Qwen3 QK-Norm & `PQ2_0`/`Q2_0` `load_model` GGUF equivalence, OpenAI HTTP/SSE + `response_format` + `tools` + MultiSlice `--probe-json` endpoints, and AVX-512/NEON lane simulators
 
 ## Quick start
 
@@ -64,9 +64,10 @@ cargo run --release --bin bitnet-bench -- --cpu-only --prefill 32 --decode 16
 ```
 
 Set `TERNARY_BACKEND=avx512`, `avx2`, `neon`, `wgpu`, or `scalar` to explicitly select a
-backend. Verified on i7-9700K + RTX 2080 SUPER across both real GGUFs:
+backend. Verified on i7-9700K + RTX 2080 SUPER across three real GGUFs:
 - **`microsoft/BitNet-b1.58-2B-4T-gguf`** (`1.19 GB`): resident Vulkan sustains **531–550 tok/s prefill** and **137–149 tok/s decode** (best `153.7` tok/s) vs. **146–163 tok/s prefill** and **22.5–23.0 tok/s decode** on AVX2.
 - **`tiiuae/Falcon3-7B-Instruct-1.58bit-GGUF`** (`3.28 GB`, `32K` trained context): resident Vulkan sustains **174–183 tok/s prefill** and **74.3–78.2 tok/s decode** (best `81.4` tok/s) vs. **45.2–53.2 tok/s prefill** and **11.2–11.3 tok/s decode** on AVX2.
+- **`prism-ml/Ternary-Bonsai-8B-gguf`** (`2.18 GB`, `Qwen3-8B` `PQ2_0` `g128`, `64K` trained context, `1,919 MB` VRAM): resident Vulkan sustains **170.9–171.0 tok/s prefill** and **72.7–76.2 tok/s decode** (best `77.0` tok/s) vs. **27.5–28.6 tok/s prefill** and **10.6–10.9 tok/s decode** on AVX2.
 
 Both models achieve 100% top-1 and 5/5 top-5 prompt agreement across backends; see [STATUS.md](STATUS.md) for full breakdown.
 
@@ -111,8 +112,11 @@ Both kernels produce identical results (tested exhaustively).
 
 | Type | Description |
 |------|-------------|
-| TQ2_0 | 2-bit ternary, 256-element blocks |
-| TQ1_0 | Base-3 packed ternary, 256-element blocks |
+| I2_S | 2-bit interleaved ternary (`BitNet.cpp`, 128-element blocks + `f32` tail scale) |
+| PQ2_0 | 2-bit block-scaled ternary (`PrismML`, 128-element 34-byte blocks with `f16` scale) |
+| Q2_0 | 2-bit block-scaled ternary (64-element 18-byte or legacy 128-element 34-byte blocks with `f16` scale) |
+| TQ2_0 | 2-bit ternary, 256-element 66-byte blocks with `f16` scale |
+| TQ1_0 | Base-3 packed ternary, 256-element 54-byte blocks with `f16` scale |
 | F32 | 32-bit float |
 | F16 | IEEE 754 half-precision |
 | BF16 | Brain floating point |

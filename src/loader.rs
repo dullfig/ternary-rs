@@ -89,9 +89,11 @@ pub fn load_model(path: &str) -> Result<LoadedModel, GgufError> {
         .unwrap_or("llama");
 
     // Determine RoPE layout (with optional `TERNARY_ROPE_LAYOUT=interleaved|halved` override).
-    // BitNet models from HuggingFace use halved (NeoX) RoPE convention because BitNet.cpp's
-    // `BitnetModel` converter does not apply Q/K weight permutation, whereas `LlamaModel`
-    // (including Falcon3-7B-Instruct-1.58bit) uses `general.architecture = "llama"`.
+    // BitNet and Qwen2/Qwen3 models use halved (NeoX) RoPE convention, whereas LLaMA-family
+    // converters (including Falcon3-7B-Instruct-1.58bit) use `general.architecture = "llama"`
+    // with Q/K weight permutation (interleaved NORM RoPE).
+    let default_halved_rope =
+        config.rope_type == 2 || arch.contains("bitnet") || arch.starts_with("qwen");
     let rope_layout = if let Ok(raw) = std::env::var(ROPE_LAYOUT_ENV) {
         match raw.trim().to_ascii_lowercase().as_str() {
             "halved" | "neox" => {
@@ -108,28 +110,23 @@ pub fn load_model(path: &str) -> Result<LoadedModel, GgufError> {
                     "unrecognized {} value (expected interleaved|halved), falling back to metadata",
                     ROPE_LAYOUT_ENV
                 );
-                if config.rope_type == 2 || arch.contains("bitnet") {
+                if default_halved_rope {
                     RoPELayout::Halved
                 } else {
                     RoPELayout::Interleaved
                 }
             }
         }
+    } else if default_halved_rope {
+        info!(
+            arch,
+            rope_type = config.rope_type,
+            "using halved (NeoX/HF) RoPE layout"
+        );
+        RoPELayout::Halved
     } else {
-        match config.rope_type {
-            2 => {
-                info!("using halved (NeoX/HF) RoPE layout");
-                RoPELayout::Halved
-            }
-            _ if arch.contains("bitnet") => {
-                info!("detected bitnet architecture, using halved (NeoX/HF) RoPE layout");
-                RoPELayout::Halved
-            }
-            _ => {
-                info!("using interleaved (llama.cpp) RoPE layout");
-                RoPELayout::Interleaved
-            }
-        }
+        info!(arch, "using interleaved (llama.cpp) RoPE layout");
+        RoPELayout::Interleaved
     };
 
     let has_bitnet_sub_norms = gguf.tensor_info("blk.0.attn_sub_norm.weight").is_some()
@@ -190,7 +187,7 @@ pub fn load_model(path: &str) -> Result<LoadedModel, GgufError> {
         let v_proj = BitLinear::with_backend(v_w, v_s, backend.clone());
         let o_proj = BitLinear::with_backend(o_w, o_s, backend.clone());
 
-        let attention = MultiHeadAttention::with_rope_layout(
+        let mut attention = MultiHeadAttention::with_rope_layout(
             q_proj,
             k_proj,
             v_proj,
@@ -201,6 +198,29 @@ pub fn load_model(path: &str) -> Result<LoadedModel, GgufError> {
             config.rope_theta,
             rope_layout,
         );
+
+        // Optional per-head QK-Norm [head_dim] (Qwen3): applied to Q and K heads before RoPE
+        let q_norm = if gguf
+            .tensor_info(&format!("blk.{i}.attn_q_norm.weight"))
+            .is_some()
+        {
+            let w = gguf.load_float(&format!("blk.{i}.attn_q_norm.weight"))?;
+            Some(RmsNorm::new(w.data().to_vec(), config.rms_norm_eps))
+        } else {
+            None
+        };
+        let k_norm = if gguf
+            .tensor_info(&format!("blk.{i}.attn_k_norm.weight"))
+            .is_some()
+        {
+            let w = gguf.load_float(&format!("blk.{i}.attn_k_norm.weight"))?;
+            Some(RmsNorm::new(w.data().to_vec(), config.rms_norm_eps))
+        } else {
+            None
+        };
+        if q_norm.is_some() || k_norm.is_some() {
+            attention.set_qk_norms(q_norm, k_norm);
+        }
 
         // FFN projections (ternary)
         let (gate_w, gate_s) = gguf.load_ternary(&format!("blk.{i}.ffn_gate.weight"))?;

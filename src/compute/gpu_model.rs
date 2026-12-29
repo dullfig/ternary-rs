@@ -604,6 +604,86 @@ fn ternary_matmul(
 }
 "#;
 
+const SHADER_QK_NORM: &str = r#"
+struct StepParams {
+    start_pos: u32,
+    batch_size: u32,
+    last_token_offset: u32,
+    active_out_tokens: u32,
+}
+
+struct QkNormParams {
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    qkv_stride: u32,
+    has_q_norm: u32,
+    has_k_norm: u32,
+    q_eps: f32,
+    k_eps: f32,
+}
+
+@group(0) @binding(0) var<storage, read_write> qkv_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> q_norm_w: array<f32>;
+@group(0) @binding(2) var<storage, read> k_norm_w: array<f32>;
+@group(0) @binding(3) var<uniform> params: QkNormParams;
+@group(0) @binding(4) var<uniform> step: StepParams;
+
+var<workgroup> shared_sq: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn qk_head_rmsnorm(
+    @builtin(local_invocation_index) lid: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let head_idx = wid.x;
+    let t = wid.y;
+    let head_dim = params.head_dim;
+    let is_q = head_idx < params.n_heads;
+    let kv_head = select(head_idx - params.n_heads, 0u, is_q);
+    let valid = (t < step.batch_size)
+        && select(
+            (kv_head < params.n_kv_heads) && (params.has_k_norm != 0u),
+            params.has_q_norm != 0u,
+            is_q,
+        );
+
+    let q_dim = params.n_heads * head_dim;
+    let base = t * params.qkv_stride
+        + select(q_dim + kv_head * head_dim, head_idx * head_dim, is_q);
+
+    var sum_sq: f32 = 0.0;
+    if (valid) {
+        var d = lid;
+        while (d < head_dim) {
+            let x = qkv_buf[base + d];
+            sum_sq += x * x;
+            d += 64u;
+        }
+    }
+    shared_sq[lid] = sum_sq;
+    workgroupBarrier();
+
+    for (var s = 32u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            shared_sq[lid] += shared_sq[lid + s];
+        }
+        workgroupBarrier();
+    }
+
+    if (valid) {
+        let eps = select(params.k_eps, params.q_eps, is_q);
+        let inv_rms = 1.0 / sqrt(shared_sq[0] / f32(head_dim) + eps);
+        var d = lid;
+        while (d < head_dim) {
+            let w = select(k_norm_w[d], q_norm_w[d], is_q);
+            qkv_buf[base + d] = qkv_buf[base + d] * inv_rms * w;
+            d += 64u;
+        }
+    }
+}
+"#;
+
 const SHADER_ROPE_KV: &str = r#"
 struct StepParams {
     start_pos: u32,
@@ -1021,6 +1101,19 @@ struct MatmulParams {
 
 #[repr(C)]
 #[derive(Copy, Clone)]
+struct QkNormParams {
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    qkv_stride: u32,
+    has_q_norm: u32,
+    has_k_norm: u32,
+    q_eps: f32,
+    k_eps: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
 struct RopeParams {
     n_heads: u32,
     n_kv_heads: u32,
@@ -1143,6 +1236,7 @@ fn pack_fused_projections(
 struct GpuLayerStatic {
     attn_norm_bg: wgpu::BindGroup,
     qkv_bg: wgpu::BindGroup,
+    qk_norm_bg: Option<wgpu::BindGroup>,
     o_prep_bg: wgpu::BindGroup,
     o_bg: wgpu::BindGroup,
     ffn_norm_bg: wgpu::BindGroup,
@@ -1201,6 +1295,7 @@ pub struct GpuModelRunner {
     pipe_norm_quant: wgpu::ComputePipeline,
     pipe_matvec: wgpu::ComputePipeline,
     pipe_matmul: wgpu::ComputePipeline,
+    pipe_qk_norm: wgpu::ComputePipeline,
     pipe_rope_kv: wgpu::ComputePipeline,
     pipe_gqa_attn: wgpu::ComputePipeline,
     pipe_gated_act: wgpu::ComputePipeline,
@@ -1338,6 +1433,19 @@ impl GpuModelRunner {
                 cache: None,
             })
         };
+
+        let (pipe_qk_norm, bgl_qk_norm) = Self::build_pipeline(
+            device,
+            "qk_head_rmsnorm",
+            SHADER_QK_NORM,
+            &[
+                storage_entry(0, false),
+                storage_entry(1, true),
+                storage_entry(2, true),
+                uniform_entry(3),
+                uniform_entry(4),
+            ],
+        );
 
         let (pipe_rope_kv, bgl_rope_kv) = Self::build_pipeline(
             device,
@@ -1603,6 +1711,44 @@ impl GpuModelRunner {
             );
             let qkv_bg = make_fused_matmul_bg(&[q_proj, k_proj, v_proj], &qkv_buf);
 
+            let (q_norm_opt, k_norm_opt) = attn.qk_norms();
+            let qk_norm_bg = if q_norm_opt.is_some() || k_norm_opt.is_some() {
+                let qw_owned =
+                    q_norm_opt.map(|n| upload_f32(device, queue, "q_norm_w", n.weight()));
+                let kw_owned =
+                    k_norm_opt.map(|n| upload_f32(device, queue, "k_norm_w", n.weight()));
+                let p_buf = upload_uniform(
+                    device,
+                    queue,
+                    "qk_norm_params",
+                    &QkNormParams {
+                        n_heads: n_heads as u32,
+                        n_kv_heads: n_kv_heads as u32,
+                        head_dim: head_dim as u32,
+                        qkv_stride: (q_dim + 2 * kv_dim) as u32,
+                        has_q_norm: u32::from(q_norm_opt.is_some()),
+                        has_k_norm: u32::from(k_norm_opt.is_some()),
+                        q_eps: q_norm_opt.map_or(1e-6, |n| n.eps()),
+                        k_eps: k_norm_opt.map_or(1e-6, |n| n.eps()),
+                    },
+                );
+                let qw_ref = qw_owned.as_ref().unwrap_or(&dummy_weight_buf);
+                let kw_ref = kw_owned.as_ref().unwrap_or(&dummy_weight_buf);
+                Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("qk_norm_bg"),
+                    layout: &bgl_qk_norm,
+                    entries: &[
+                        bg_entry(0, &qkv_buf),
+                        bg_entry(1, qw_ref),
+                        bg_entry(2, kw_ref),
+                        bg_entry(3, &p_buf),
+                        bg_entry(4, &step_buf),
+                    ],
+                }))
+            } else {
+                None
+            };
+
             let o_prep_mode = if attn.o_sub_norm().is_some() { 0 } else { 1 };
             let o_prep_bg = make_norm_quant_bg(
                 &attn_out_buf,
@@ -1691,6 +1837,7 @@ impl GpuModelRunner {
             layers_static.push(GpuLayerStatic {
                 attn_norm_bg,
                 qkv_bg,
+                qk_norm_bg,
                 o_prep_bg,
                 o_bg,
                 ffn_norm_bg,
@@ -1897,6 +2044,7 @@ impl GpuModelRunner {
             pipe_norm_quant,
             pipe_matvec,
             pipe_matmul,
+            pipe_qk_norm,
             pipe_rope_kv,
             pipe_gqa_attn,
             pipe_gated_act,
@@ -2527,6 +2675,13 @@ impl GpuModelRunner {
                 pass.set_bind_group(0, &ls.qkv_bg, &[]);
                 pass.dispatch_workgroups(qkv_wg, batch_tiles, 1);
 
+                // 2b. Optional per-head QK-Norm before RoPE (Qwen3)
+                if let Some(ref qk_bg) = ls.qk_norm_bg {
+                    pass.set_pipeline(&self.pipe_qk_norm);
+                    pass.set_bind_group(0, qk_bg, &[]);
+                    pass.dispatch_workgroups(ls.n_heads + ls.n_kv_heads, b_u32, 1);
+                }
+
                 // 3. RoPE on Q & K + append K/V directly to VRAM KV cache
                 pass.set_pipeline(&self.pipe_rope_kv);
                 pass.set_bind_group(0, &lkv.rope_kv_bg, &[]);
@@ -2842,5 +2997,133 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(rows, 24);
+    }
+
+    #[test]
+    fn gpu_vs_cpu_qwen3_qk_norm_and_block_scaled_pq2_equivalence() {
+        use crate::compute::wgpu_backend::WgpuBackend;
+        use crate::compute::ComputeBackend;
+        use crate::layers::attention::MultiHeadAttention;
+        use crate::layers::model::TransformerModel;
+
+        let Some(wgpu_be) = WgpuBackend::try_new() else {
+            return;
+        };
+        let gpu_be: Arc<dyn ComputeBackend> = Arc::new(wgpu_be);
+        let cpu_be: Arc<dyn ComputeBackend> = crate::compute::detect_cpu_only();
+
+        // Odd vocab size (131 % 4 == 3) + GQA (4 Q heads, 2 KV heads, head_dim = 64 -> kv_dim = 128)
+        let vocab_size = 131usize;
+        let embed_dim = 256usize;
+        let inter = 256usize;
+        let n_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let head_dim = 64usize;
+        let kv_dim = n_kv_heads * head_dim;
+
+        let make_pq2_tensor = |rows: usize, cols: usize, salt: usize| -> TernaryTensor {
+            let vals: Vec<Ternary> = (0..rows * cols)
+                .map(|i| match (i * 19 + salt) % 3 {
+                    0 => Ternary::Neg,
+                    1 => Ternary::Zero,
+                    _ => Ternary::Pos,
+                })
+                .collect();
+            let n_blocks = (rows * cols) / 128;
+            let scales_f16: Vec<u16> = (0..n_blocks)
+                .map(|b| f32_to_f16(0.015 + ((b + salt) % 7) as f32 * 0.005))
+                .collect();
+            TernaryTensor::pack(&vals, rows, cols).with_flat_block_scales_f16(128, scales_f16)
+        };
+
+        let build_model = |be: Arc<dyn ComputeBackend>| -> TransformerModel {
+            let q =
+                BitLinear::with_backend(make_pq2_tensor(embed_dim, embed_dim, 1), 1.0, be.clone());
+            let k = BitLinear::with_backend(make_pq2_tensor(kv_dim, embed_dim, 2), 1.0, be.clone());
+            let v = BitLinear::with_backend(make_pq2_tensor(kv_dim, embed_dim, 3), 1.0, be.clone());
+            let o =
+                BitLinear::with_backend(make_pq2_tensor(embed_dim, embed_dim, 4), 1.0, be.clone());
+
+            let mut attn = MultiHeadAttention::with_rope_layout(
+                q,
+                k,
+                v,
+                o,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                1_000_000.0,
+                RoPELayout::Halved,
+            );
+            let qn = RmsNorm::new(
+                (0..head_dim).map(|i| 0.8 + (i % 9) as f32 * 0.05).collect(),
+                1e-6,
+            );
+            let kn = RmsNorm::new(
+                (0..head_dim).map(|i| 1.1 - (i % 7) as f32 * 0.04).collect(),
+                1e-6,
+            );
+            attn.set_qk_norms(Some(qn), Some(kn));
+
+            let gate =
+                BitLinear::with_backend(make_pq2_tensor(inter, embed_dim, 5), 1.0, be.clone());
+            let up = BitLinear::with_backend(make_pq2_tensor(inter, embed_dim, 6), 1.0, be.clone());
+            let down =
+                BitLinear::with_backend(make_pq2_tensor(embed_dim, inter, 7), 1.0, be.clone());
+            let ffn = crate::layers::swiglu::SwiGLU::new(gate, up, down);
+
+            let block = TransformerBlock::new(
+                RmsNorm::new(vec![1.05; embed_dim], 1e-6),
+                attn,
+                RmsNorm::new(vec![0.95; embed_dim], 1e-6),
+                ffn,
+            );
+
+            let emb = EmbeddingTable::from_ternary(make_pq2_tensor(vocab_size, embed_dim, 8), 1.0);
+            let out_head =
+                BitLinear::with_backend(make_pq2_tensor(vocab_size, embed_dim, 9), 1.0, be.clone());
+            TransformerModel::with_embedding_table(
+                emb,
+                vec![block],
+                RmsNorm::new(vec![1.0; embed_dim], 1e-6),
+                OutputProjection::Linear(out_head),
+            )
+        };
+
+        let gpu_model = build_model(gpu_be);
+        let cpu_model = build_model(cpu_be);
+        assert!(
+            gpu_model.is_gpu_resident(),
+            "expected GpuModelRunner to engage on Qwen3 QK-Norm + PQ2_0 model"
+        );
+        assert!(!cpu_model.is_gpu_resident());
+
+        let mut gpu_cache = gpu_model.create_kv_cache(32);
+        let mut cpu_cache = cpu_model.create_kv_cache(32);
+
+        let prefill_gpu = gpu_model.forward_cached_last(&[3, 17, 42, 99], &mut gpu_cache);
+        let prefill_cpu = cpu_model.forward_cached_last(&[3, 17, 42, 99], &mut cpu_cache);
+        assert_eq!(prefill_gpu.len(), vocab_size);
+        for i in 0..vocab_size {
+            let diff = (prefill_gpu[i] - prefill_cpu[i]).abs();
+            assert!(
+                diff < 1e-3,
+                "prefill logit[{i}] GPU ({}) vs CPU ({}) diff = {diff}",
+                prefill_gpu[i],
+                prefill_cpu[i]
+            );
+        }
+
+        let decode_gpu = gpu_model.forward_cached_last(&[12], &mut gpu_cache);
+        let decode_cpu = cpu_model.forward_cached_last(&[12], &mut cpu_cache);
+        for i in 0..vocab_size {
+            let diff = (decode_gpu[i] - decode_cpu[i]).abs();
+            assert!(
+                diff < 1e-3,
+                "decode logit[{i}] GPU ({}) vs CPU ({}) diff = {diff}",
+                decode_gpu[i],
+                decode_cpu[i]
+            );
+        }
     }
 }
