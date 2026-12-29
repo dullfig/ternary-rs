@@ -43,6 +43,20 @@ impl KvCache {
         }
     }
 
+    /// Create a metadata-only cache for GPU-resident execution (`0` host `Vec<f32>` bytes allocated
+    /// unless CPU `append()` is later called after a `use_cpu_backend()` switch).
+    #[cfg(feature = "gpu")]
+    pub fn new_unallocated(n_kv_heads: usize, head_dim: usize, max_seq_len: usize) -> Self {
+        Self {
+            k_cache: Vec::new(),
+            v_cache: Vec::new(),
+            n_kv_heads,
+            head_dim,
+            max_seq_len,
+            len: 0,
+        }
+    }
+
     /// Number of positions currently cached.
     pub fn len(&self) -> usize {
         self.len
@@ -100,6 +114,12 @@ impl KvCache {
             n_new,
             self.max_seq_len
         );
+
+        let total_floats = self.max_seq_len * kv_dim;
+        if self.k_cache.len() < total_floats {
+            self.k_cache.resize(total_floats, 0.0);
+            self.v_cache.resize(total_floats, 0.0);
+        }
 
         let start = self.len * kv_dim;
         let end = start + n_new * kv_dim;
@@ -278,6 +298,24 @@ impl ModelKvCache {
     ) -> Self {
         let layers = (0..n_layers)
             .map(|_| KvCache::new(n_kv_heads, head_dim, max_seq_len))
+            .collect();
+        Self {
+            layers,
+            workspace: DecodeWorkspace::default(),
+        }
+    }
+
+    /// Create unallocated metadata-only caches for GPU-resident execution, avoiding multi-GiB
+    /// host RAM allocations when KV tensors live in VRAM.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn new_unallocated(
+        n_layers: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_seq_len: usize,
+    ) -> Self {
+        let layers = (0..n_layers)
+            .map(|_| KvCache::new_unallocated(n_kv_heads, head_dim, max_seq_len))
             .collect();
         Self {
             layers,

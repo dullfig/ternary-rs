@@ -38,9 +38,11 @@ pub enum RoPELayout {
 pub struct RoPE {
     /// Dimension of the vectors being rotated (must be even).
     dim: usize,
-    /// Precomputed inverse frequencies: θ_i = 1 / (base^(2i/dim)).
+    /// Precomputed inverse frequencies: θ_i = 1 / (base^(2i/dim)) (or YaRN-interpolated).
     /// Length = dim / 2.
     inv_freq: Vec<f32>,
+    /// Attention magnitude multiplier (`1.0` for standard RoPE; `attn_factor * (1 + 0.1 * ln(factor))` for YaRN).
+    mscale: f32,
     /// Dimension pairing layout.
     layout: RoPELayout,
 }
@@ -70,8 +72,64 @@ impl RoPE {
         Self {
             dim,
             inv_freq,
+            mscale: 1.0,
             layout,
         }
+    }
+
+    /// Create a YaRN-scaled RoPE layer matching HuggingFace / `llama.cpp` YaRN (`rope.scaling.type == "yarn"`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_yarn(
+        dim: usize,
+        base: f32,
+        layout: RoPELayout,
+        factor: f32,
+        original_max_pos: usize,
+        beta_fast: f32,
+        beta_slow: f32,
+        attn_factor: f32,
+    ) -> Self {
+        assert!(
+            dim > 0 && dim.is_multiple_of(2),
+            "RoPE dim must be positive and even"
+        );
+        assert!(base > 0.0, "RoPE base must be positive");
+        if factor <= 1.0 || original_max_pos == 0 {
+            return Self::with_layout(dim, base, layout);
+        }
+
+        let half = dim / 2;
+        let corr_dim = |n_rot: f32| -> f32 {
+            let ratio = original_max_pos as f32 / (n_rot * 2.0 * std::f32::consts::PI);
+            (dim as f32 * ratio.ln()) / (2.0 * base.ln())
+        };
+        let low = corr_dim(beta_fast).floor().max(0.0);
+        let high = corr_dim(beta_slow)
+            .ceil()
+            .min((half.saturating_sub(1)) as f32);
+        let span = (high - low).max(0.001);
+
+        let inv_freq: Vec<f32> = (0..half)
+            .map(|i| {
+                let extrap = 1.0 / base.powf(2.0 * i as f32 / dim as f32);
+                let ramp = ((i as f32 - low) / span).clamp(0.0, 1.0);
+                extrap * (1.0 - ramp) + (extrap / factor) * ramp
+            })
+            .collect();
+        let mscale = attn_factor * (1.0 + 0.1 * factor.ln());
+
+        Self {
+            dim,
+            inv_freq,
+            mscale,
+            layout,
+        }
+    }
+
+    /// Attention magnitude multiplier (`1.0` for standard RoPE; `> 1.0` for YaRN).
+    #[inline]
+    pub fn mscale(&self) -> f32 {
+        self.mscale
     }
 
     /// Dimension this RoPE layer was created for.
@@ -108,10 +166,11 @@ impl RoPE {
     /// Interleaved layout: pairs (2i, 2i+1).
     fn forward_interleaved(&self, input: &[f32], seq_pos: usize, output: &mut [f32]) {
         let pos = seq_pos as f32;
+        let m = self.mscale;
         for (i, &freq) in self.inv_freq.iter().enumerate() {
             let angle = pos * freq;
-            let cos_a = angle.cos();
-            let sin_a = angle.sin();
+            let cos_a = angle.cos() * m;
+            let sin_a = angle.sin() * m;
 
             let x0 = input[2 * i];
             let x1 = input[2 * i + 1];
@@ -125,14 +184,15 @@ impl RoPE {
     fn forward_halved(&self, input: &[f32], seq_pos: usize, output: &mut [f32]) {
         let half = self.dim / 2;
         let pos = seq_pos as f32;
+        let m = self.mscale;
 
         // Copy input first (in case output aliases input)
         output.copy_from_slice(input);
 
         for (i, &freq) in self.inv_freq.iter().enumerate() {
             let angle = pos * freq;
-            let cos_a = angle.cos();
-            let sin_a = angle.sin();
+            let cos_a = angle.cos() * m;
+            let sin_a = angle.sin() * m;
 
             let x0 = input[i];
             let x1 = input[i + half];
@@ -187,11 +247,20 @@ impl RoPE {
     /// Apply RoPE to multiple heads in-place at `seq_pos`, computing `(cos, sin)` only once!
     pub fn apply_heads_in_place(&self, heads_buf: &mut [f32], n_heads: usize, seq_pos: usize) {
         assert_eq!(heads_buf.len(), n_heads * self.dim);
-        if seq_pos == 0 || n_heads == 0 {
+        if n_heads == 0 {
+            return;
+        }
+        if seq_pos == 0 {
+            if (self.mscale - 1.0).abs() > f32::EPSILON {
+                for v in heads_buf.iter_mut() {
+                    *v *= self.mscale;
+                }
+            }
             return;
         }
         let half = self.dim / 2;
         let pos = seq_pos as f32;
+        let m = self.mscale;
 
         // Fast stack path for standard head_dim <= 256 (half <= 128)
         let mut cos_stack = [0.0f32; 128];
@@ -209,8 +278,8 @@ impl RoPE {
 
         for (i, &freq) in self.inv_freq.iter().enumerate() {
             let (s, c) = (pos * freq).sin_cos();
-            cos_tab[i] = c;
-            sin_tab[i] = s;
+            cos_tab[i] = c * m;
+            sin_tab[i] = s * m;
         }
 
         self.rotate_heads_with_tables(heads_buf, n_heads, cos_tab, sin_tab);
@@ -228,10 +297,19 @@ impl RoPE {
         assert_eq!(q_buf.len(), n_q_heads * self.dim);
         assert_eq!(k_buf.len(), n_k_heads * self.dim);
         if seq_pos == 0 {
+            if (self.mscale - 1.0).abs() > f32::EPSILON {
+                for v in q_buf.iter_mut() {
+                    *v *= self.mscale;
+                }
+                for v in k_buf.iter_mut() {
+                    *v *= self.mscale;
+                }
+            }
             return;
         }
         let half = self.dim / 2;
         let pos = seq_pos as f32;
+        let m = self.mscale;
 
         let mut cos_stack = [0.0f32; 128];
         let mut sin_stack = [0.0f32; 128];
@@ -248,8 +326,8 @@ impl RoPE {
 
         for (i, &freq) in self.inv_freq.iter().enumerate() {
             let (s, c) = (pos * freq).sin_cos();
-            cos_tab[i] = c;
-            sin_tab[i] = s;
+            cos_tab[i] = c * m;
+            sin_tab[i] = s * m;
         }
 
         self.rotate_heads_with_tables(q_buf, n_q_heads, cos_tab, sin_tab);

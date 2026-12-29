@@ -898,12 +898,29 @@ impl TransformerModel {
     /// # Panics
     /// Panics if `tokens` is empty, any token ID is `>= vocab_size`, or `cache.seq_len() + tokens.len() > cache.max_seq_len()`.
     pub fn forward_cached_last(&self, tokens: &[u32], cache: &mut ModelKvCache) -> Vec<f32> {
+        self.forward_cached_last_with_progress(tokens, cache, None)
+    }
+
+    /// Run an incremental forward pass appending `tokens` to `cache` while invoking an optional
+    /// `(completed_tokens, total_tokens)` progress callback periodically during multi-chunk prefills.
+    pub(crate) fn forward_cached_last_with_progress(
+        &self,
+        tokens: &[u32],
+        cache: &mut ModelKvCache,
+        mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
+    ) -> Vec<f32> {
         let seq_len = tokens.len();
         assert!(seq_len > 0, "must have at least one token");
 
         #[cfg(feature = "gpu")]
         if let Some(ref runner) = self.gpu_runner {
-            return runner.forward_cached(&self.embedding, tokens, cache, true);
+            return runner.forward_cached_with_progress(
+                &self.embedding,
+                tokens,
+                cache,
+                true,
+                on_progress,
+            );
         }
 
         if seq_len == 1 {
@@ -911,6 +928,33 @@ impl TransformerModel {
                 .run_cached_hidden_last_normed(tokens, cache)
                 .expect("seq_len == 1");
             return self.project_logits(normed_ref, 1);
+        }
+
+        // Chunk very large CPU prefills into 256-token slices when a progress callback is supplied
+        // so SSE keepalives also fire cleanly on CPU-only deployments.
+        const CPU_PREFILL_CHUNK: usize = 256;
+        if on_progress.is_some() && seq_len > CPU_PREFILL_CHUNK {
+            let mut offset = 0usize;
+            while offset + CPU_PREFILL_CHUNK < seq_len {
+                let slice = &tokens[offset..offset + CPU_PREFILL_CHUNK];
+                let mut hidden = self.lookup_embeddings(slice);
+                for (layer_idx, block) in self.blocks.iter().enumerate() {
+                    hidden = block.forward_cached(&hidden, slice.len(), cache.layer_mut(layer_idx));
+                }
+                offset += slice.len();
+                if let Some(ref mut cb) = on_progress {
+                    cb(offset, seq_len);
+                }
+            }
+            let tail = &tokens[offset..];
+            let rem_len = tail.len();
+            let mut hidden = self.lookup_embeddings(tail);
+            for (layer_idx, block) in self.blocks.iter().enumerate() {
+                hidden = block.forward_cached(&hidden, rem_len, cache.layer_mut(layer_idx));
+            }
+            let last_hidden = &hidden[(rem_len - 1) * self.embed_dim..rem_len * self.embed_dim];
+            let normed = self.final_norm.forward(last_hidden);
+            return self.project_logits(&normed, 1);
         }
 
         let mut hidden = self.lookup_embeddings(tokens);
@@ -947,6 +991,15 @@ impl TransformerModel {
     pub fn create_kv_cache(&self, max_seq_len: usize) -> ModelKvCache {
         let n_kv_heads = self.blocks[0].attention().n_kv_heads();
         let head_dim = self.blocks[0].attention().head_dim();
+        #[cfg(feature = "gpu")]
+        if self.gpu_runner.is_some() {
+            return ModelKvCache::new_unallocated(
+                self.blocks.len(),
+                n_kv_heads,
+                head_dim,
+                max_seq_len,
+            );
+        }
         ModelKvCache::new(self.blocks.len(), n_kv_heads, head_dim, max_seq_len)
     }
 

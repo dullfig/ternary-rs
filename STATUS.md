@@ -10,9 +10,10 @@ Last verified: 2026-12-29, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
   `Q2_0`, `TQ1_0`, and `TQ2_0`; compressed 2-bit ternary `EmbeddingTable` row
   lookup and tied/untied `<= 128 MiB`-chunked GPU ternary `lm_head`;
   `vocab_size` fallback from `tokenizer.ggml.tokens` / `token_embd.weight` and
-  explicit `head_dim` up to `256` for LLaMA/Falcon-3/Qwen3 GGUFs, and optional
-  Qwen3 per-head `attn_q_norm` / `attn_k_norm` before NeoX `Halved` RoPE on both
-  CPU and WGSL),
+  explicit `head_dim` up to `256` for LLaMA/Falcon-3/Qwen3 GGUFs, YaRN RoPE
+  frequency interpolation + `mscale` (`{arch}.rope.scaling.type == "yarn"`), and
+  optional Qwen3 per-head `attn_q_norm` / `attn_k_norm` before NeoX `Halved`
+  RoPE on both CPU and WGSL),
   tokenizer (including verbatim `<|eot_id|>` / `<|begin_of_text|>` /
   `<|endoftext|>` / `<|user|>` / `<|assistant|>` / `<|im_start|>` / `<|im_end|>`
   control-token matching,
@@ -48,8 +49,10 @@ Last verified: 2026-12-29, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
   function calling via shared `cortex-grammar` with Falcon-3 native
   `<tools>[...]</tools>` + `<tool_call>[...]</tool_call>` and Qwen3 ChatML
   `# Tools` + `<tools>\n...\n</tools>` + `<|im_start|>user\n<tool_response>`
-  prompt/history formatting, `enable_thinking` control, and immediate
-  pre-prefill SSE header flush, multi-turn `messages`,
+  prompt/history formatting, `enable_thinking` control, immediate pre-prefill
+  SSE header flush, periodic 10s SSE `: keepalive\n\n` prefill heartbeats, and
+  fast `< 30 ms` `400 context_length_exceeded` guard when fewer than
+  `min(max_tokens, 16)` completion tokens remain, multi-turn `messages`,
   `assistant.tool_calls`, `role: "tool"`, and content-part arrays, incremental
   UTF-8 token byte streaming, stop-sequence holdback, and automatic multi-turn
   KV-cache prefix reuse), `POST /v1/completions`, `POST /v1/tokenize` (`{"text",
@@ -77,8 +80,12 @@ Last verified: 2026-12-29, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
   Gate|Up matrices preserve per-sibling scales while sharing activation reads.
   Dedicated single-token decode matvec (`@workgroup_size(256)`, low register
   pressure) paired with 8-token batch-tiled prefill matmul (`@workgroup_size(128)`,
-  4 rows/WG, single weight-unpack reused across 8 tokens, `MAX_GPU_BATCH = 64`)
-  and coalesced shared-SRAM GQA attention (`<= 256` context). Staged weight
+  4 rows/WG, single weight-unpack reused across 8 tokens, `MAX_GPU_BATCH = 64`),
+  packed IEEE `f16` (`pack2x16float` / `unpack2x16float`) VRAM KV cache with
+  zero-overlap dynamic resize and unallocated host `ModelKvCache` metadata,
+  1-pass coalesced Online-Softmax GQA attention in shared SRAM (zero global
+  `scores_buf`, supporting `32K+` context without WDDM PCIe VRAM paging), and
+  periodic 256-token WDDM prefill synchronization. Staged weight
   uploads flush and synchronize during `GpuModelRunner::try_new` so model load
   reclaims staging RAM immediately instead of deferring PCIe transfers onto the
   first prompt. One compute pass and submission per batch chunk (single token
@@ -89,8 +96,8 @@ Last verified: 2026-12-29, on Intel i7-9700K (8 cores) + NVIDIA RTX 2080 SUPER (
 
 ## Verification
 
-- `cargo test --release --lib -- --test-threads=1`: **313 passed** (+ 2 real-GGUF multi-turn tool repro tests verified via `--ignored`).
-- `cargo test --no-default-features --release --lib`: **300 passed**.
+- `cargo test --release --lib -- --test-threads=1`: **315 passed** (+ 3 real-GGUF multi-turn & 4K/8K/12K long-context tool repro tests verified via `--ignored`).
+- `cargo test --no-default-features --release --lib`: **301 passed**.
 - `cargo clippy --lib --bins -- -D warnings`: clean, with and without GPU.
 - `RUSTDOCFLAGS="-D warnings -D missing_docs" cargo doc --no-deps --lib`: clean.
 - End-to-end `load_model()` integration tests build both a BitNet-b1.58 GGUF v3
@@ -189,6 +196,11 @@ Real-prompt greedy & tool verification (AVX2 vs. Vulkan):
 - `"The sum of 2 and 2 is"` → `top1_match = true`, `5/5` top-5 overlap, `16/16` exact greedy token match (`"The sum of 2 and 2 is 4. The sum of 3 and 3 is 6. The"`).
 - `"<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"` → `top1_match = true`, `5/5` top-5 overlap, `7/7` identical greedy tokens (`"The capital of France is Paris."` followed immediately by `<|im_end|>` `151645`).
 - Live 3-turn SSE `OpenAiServer` agent loop: Turn 1 clean prose greeting (no `<think>` stall), Turn 2 `WebFetch` tool call (`34` tok), Turn 3 `send_capsule` summary to `boss` (`55` tok), plus strict `response_format: json_schema` (`{"capital": "Paris", "continent": "Europe"}`).
+- Long-context RSS XML Turn 3 & overflow validation (`max_seq_len = 16384`, `36,726` max 1-slot `f16`-KV VRAM capacity on 8 GB RTX 2080 SUPER; `64 KiB` / `18,433`-token XML BPE tokenization in `15.8 ms`):
+  - `3,293` prompt tokens (`~11 KiB` RSS XML): `27.4s` total wall time, `1` `: keepalive` heartbeat, exact 3-headline extraction.
+  - `6,965` prompt tokens (`~25 KiB` RSS XML): `47.6s` total wall time, `3` `: keepalive` heartbeats, schema-constrained `send_capsule` to `boss` with all 3 headlines (`151` completion tokens).
+  - `10,637` prompt tokens (`~39 KiB` RSS XML): `63.9s` total wall time, `4` `: keepalive` heartbeats, schema-constrained `send_capsule` to `boss` with all 3 headlines (`148` completion tokens).
+  - `> 16,384` tokens (and near-limit prompts leaving `< min(max_tokens, 16)` tokens): rejected in `29.6 ms` with HTTP `400 context_length_exceeded`.
 
 ### Synthetic 2B attribution history
 

@@ -35,6 +35,9 @@ const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum accepted HTTP header block lines.
 const MAX_HTTP_HEADERS: usize = 128;
 
+/// Interval between SSE `: keepalive\n\n` heartbeat comments during multi-second prompt prefills.
+const SSE_PREFILL_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Monotonic counter for unique `chatcmpl-*` / `cmpl-*` response IDs.
 static REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -114,7 +117,11 @@ impl EngineSession {
     }
 
     /// Prefill `prompt_ids` using `O(1)` KV-cache prefix reuse and return `(last_logits, reused_prefix_len)`.
-    fn prefill_with_prefix_reuse(&mut self, prompt_ids: &[u32]) -> (Vec<f32>, usize) {
+    fn prefill_with_prefix_reuse_and_progress(
+        &mut self,
+        prompt_ids: &[u32],
+        on_progress: Option<&mut dyn FnMut(usize, usize)>,
+    ) -> (Vec<f32>, usize) {
         assert!(!prompt_ids.is_empty(), "prompt_ids must not be empty");
 
         // Ensure cached_tokens matches actual KV cache length.
@@ -138,7 +145,9 @@ impl EngineSession {
         }
 
         let suffix = &prompt_ids[reuse_len..];
-        let logits = self.model.forward_cached_last(suffix, &mut self.cache);
+        let logits =
+            self.model
+                .forward_cached_last_with_progress(suffix, &mut self.cache, on_progress);
         self.cached_tokens.extend_from_slice(suffix);
         debug_assert_eq!(self.cached_tokens.len(), self.cache.seq_len());
         (logits, reuse_len)
@@ -827,16 +836,31 @@ impl OpenAiServer {
         close: bool,
     ) -> io::Result<bool> {
         let max_ctx = session.cache.max_seq_len();
-        if prompt_ids.len() >= max_ctx {
+        // Require room for at least `min(params.max_tokens, 16)` completion tokens (min 1) so a
+        // near-full prompt (e.g. 16,383 / 16,384 tokens with default `max_tokens = 512`) fails fast
+        // with HTTP 400 `context_length_exceeded` instead of prefilling only to emit 1 truncated token.
+        let min_completion_room = params.max_tokens.clamp(1, 16);
+        if prompt_ids.len() + min_completion_room > max_ctx {
+            let msg = if prompt_ids.len() >= max_ctx {
+                format!(
+                    "Prompt length ({} tokens) exceeds server context limit ({})",
+                    prompt_ids.len(),
+                    max_ctx
+                )
+            } else {
+                format!(
+                    "Prompt length ({} tokens) leaves only {} token(s) before server context limit ({}); at least {} completion tokens required",
+                    prompt_ids.len(),
+                    max_ctx - prompt_ids.len(),
+                    max_ctx,
+                    min_completion_room
+                )
+            };
             write_json_error(
                 writer,
                 400,
                 "Bad Request",
-                &format!(
-                    "Prompt length ({} tokens) exceeds server context limit ({})",
-                    prompt_ids.len(),
-                    max_ctx
-                ),
+                &msg,
                 "context_length_exceeded",
                 close,
             )?;
@@ -939,7 +963,25 @@ impl OpenAiServer {
         }
 
         let prefill_start = Instant::now();
-        let (last_logits, cached_prefix_tokens) = session.prefill_with_prefix_reuse(prompt_ids);
+        let mut last_keepalive = prefill_start;
+        let mut sse_client_closed = false;
+        let (last_logits, cached_prefix_tokens) = if params.stream {
+            let mut heartbeat = |_done: usize, _total: usize| {
+                if !sse_client_closed && last_keepalive.elapsed() >= SSE_PREFILL_KEEPALIVE_INTERVAL
+                {
+                    if writer.write_all(b": keepalive\n\n").is_err() || writer.flush().is_err() {
+                        sse_client_closed = true;
+                    }
+                    last_keepalive = Instant::now();
+                }
+            };
+            session.prefill_with_prefix_reuse_and_progress(prompt_ids, Some(&mut heartbeat))
+        } else {
+            session.prefill_with_prefix_reuse_and_progress(prompt_ids, None)
+        };
+        if sse_client_closed {
+            return Ok(false);
+        }
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
 
         let mut sampler = Sampler::new(params.sampler_config.clone(), params.seed);
@@ -3678,6 +3720,238 @@ mod tests {
         assert_eq!(
             rf_parsed.get("continent").and_then(|v| v.as_str()),
             Some("Europe")
+        );
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn near_limit_prompt_returns_400_context_length_exceeded_without_single_token_truncation() {
+        let (_srv, handle) = build_tiny_test_server(None);
+        let addr = handle.local_addr();
+
+        // `build_tiny_test_server` uses `max_seq_len = 1024`.
+        // Probe exact token count of `"<|user|>\n...\n<|assistant|>\n"` via `/v1/tokenize` and craft
+        // a prompt of length `1023` (`max_seq_len - 1`, leaving only 1 token of KV room).
+        let filler = "a".repeat(1013);
+        let tok_probe = format!(
+            "{{\"messages\":[{{\"role\":\"user\",\"content\":\"{filler}\"}}],\"add_bos\":false}}"
+        );
+        let tok_req = format!(
+            "POST /v1/tokenize HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            tok_probe.len(),
+            tok_probe
+        );
+        let tok_resp = send_raw_http(addr, &tok_req);
+        let tok_doc =
+            parse_json_bytes(tok_resp.split("\r\n\r\n").nth(1).unwrap().as_bytes()).unwrap();
+        let count = tok_doc.get("count").unwrap().as_f64().unwrap() as usize;
+        let exact_1023_filler = "a".repeat(1013 + 1023 - count);
+
+        // 1. Default/normal `max_tokens = 64` at `1023 / 1024` tokens -> fast HTTP 400 `context_length_exceeded`!
+        let near_full_body = format!(
+            "{{\"messages\":[{{\"role\":\"user\",\"content\":\"{exact_1023_filler}\"}}],\"max_tokens\":64}}"
+        );
+        let near_full_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            near_full_body.len(),
+            near_full_body
+        );
+        let near_full_resp = send_raw_http(addr, &near_full_req);
+        assert!(
+            near_full_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "{near_full_resp}"
+        );
+        assert!(
+            near_full_resp.contains("\"type\":\"context_length_exceeded\""),
+            "{near_full_resp}"
+        );
+
+        // 2. Explicit `"max_tokens": 1` at `1023 / 1024` tokens -> permitted (`min_completion_room == 1`)!
+        let one_tok_body = format!(
+            "{{\"messages\":[{{\"role\":\"user\",\"content\":\"{exact_1023_filler}\"}}],\"max_tokens\":1,\"temperature\":0.0}}"
+        );
+        let one_tok_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            one_tok_body.len(),
+            one_tok_body
+        );
+        let one_tok_resp = send_raw_http(addr, &one_tok_req);
+        assert!(
+            one_tok_resp.starts_with("HTTP/1.1 200 OK"),
+            "{one_tok_resp}"
+        );
+
+        handle.shutdown();
+    }
+
+    #[test]
+    #[ignore]
+    fn repro_bonsai_8b_4k_8k_12k_rss_prefill_and_tool_call() {
+        let model_path = r"F:\gguf models\Ternary-Bonsai-8B-PQ2_0.gguf";
+        if !Path::new(model_path).exists() {
+            return;
+        }
+        let loaded = crate::loader::load_model(model_path).expect("load ternary-bonsai-8b");
+        assert!(loaded.model.is_gpu_resident());
+
+        // 1. Measure pure BPE tokenization speed on 64 KiB of realistic BBC RSS XML
+        let sample_item = "<item><title><![CDATA[Regional summit opens in Buenos Aires with trade, energy and solar grid talks]]></title><description><![CDATA[Leaders from across Latin America gathered on Monday to discuss cross-border clean energy integration, agricultural exports, and port modernization initiatives across the region.]]></description><link>https://www.bbc.co.uk/news/articles/c89xyz12345o?at_medium=RSS&amp;at_campaign=rss</link><guid isPermaLink=\"false\">https://www.bbc.co.uk/news/articles/c89xyz12345o#0</guid><pubDate>Mon, 28 Dec 2026 18:45:12 GMT</pubDate></item>\n";
+        let xml_64k = format!(
+            "<rss version=\"2.0\"><channel><title>BBC News - Latin America</title>\n{}</channel></rss>",
+            sample_item.repeat(118)
+        );
+        let t0 = Instant::now();
+        let xml_64k_ids = loaded.tokenizer.encode(&xml_64k, false);
+        let tok_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "[64 KiB RSS tokenize]: {} bytes -> {} tokens in {:.2} ms",
+            xml_64k.len(),
+            xml_64k_ids.len(),
+            tok_ms
+        );
+
+        let tools_json = r#"[
+            {
+                "type":"function",
+                "function":{
+                    "name":"WebFetch",
+                    "description":"Fetch the contents of an HTTP or HTTPS URL and return the response text.",
+                    "parameters":{
+                        "type":"object",
+                        "properties":{"url":{"type":"string"}},
+                        "required":["url"],
+                        "additionalProperties":false
+                    }
+                }
+            },
+            {
+                "type":"function",
+                "function":{
+                    "name":"send_capsule",
+                    "description":"Send a capsule message to another agent on the team.",
+                    "parameters":{
+                        "type":"object",
+                        "properties":{
+                            "to":{"type":"string"},
+                            "subject":{"type":"string"},
+                            "note":{"type":"string"}
+                        },
+                        "required":["to","subject","note"],
+                        "additionalProperties":false
+                    }
+                }
+            }
+        ]"#;
+
+        let cfg = ServerConfig {
+            model_id: "Ternary-Bonsai-8B-PQ2_0".to_string(),
+            max_seq_len: 16384,
+            default_max_tokens: 256,
+            api_key: None,
+            force_raw_template: false,
+            model_name_hint: loaded.config.model_name.clone(),
+        };
+        let srv = OpenAiServer::new(loaded.model, loaded.tokenizer, cfg);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let handle = srv.spawn(listener).unwrap();
+        let addr = handle.local_addr();
+
+        let sys = "## Your job\nYou cover: Researcher: fetches web pages and feeds with WebFetch and reports findings to boss.\nLead: boss\n\n## Messaging\n- Talk to other agents only with the send_capsule tool.\n- When boss sends a <capsule> asking you to fetch a URL, call WebFetch on that URL first, then send the summary to boss with send_capsule.";
+        let u1 = "Introduce yourself briefly.";
+        let a1 = "I am the Researcher agent. Ready to fetch URLs and report findings to boss.";
+        let u2 = "<capsule id=\"c-001\" from=\"boss\" relation=\"lead\" via=\"hierarchy\" subject=\"BBC Latin America RSS\" sent=\"2026-12-28T22:10:00Z\">\n  <note>Please fetch https://feeds.bbci.co.uk/news/world/latin_america/rss.xml using WebFetch and then send_capsule the top 3 headlines to boss.</note>\n</capsule>";
+
+        // Test 4K (~30 items), 8K (~65 items), and 12K (~100 items) Turn 3 RSS XML tool results!
+        for (label, item_count) in [("~4K", 28usize), ("~8K", 62usize), ("~12K", 96usize)] {
+            let mut rss = String::from(
+                "<rss version=\"2.0\"><channel><title>BBC News - Latin America</title>\n\
+                 <item><title>Headline 1: Regional clean-energy grid treaty signed in Santiago</title><description>Chile, Peru, and Colombia agreed to connect high-voltage solar corridors.</description></item>\n\
+                 <item><title>Headline 2: Pan-American port automation boosts Pacific trade</title><description>Container turnaround times fell by 22 percent across major terminals.</description></item>\n\
+                 <item><title>Headline 3: Amazon biodiversity satellite network enters service</title><description>New radar satellites track canopy recovery in real time.</description></item>\n",
+            );
+            for idx in 4..=item_count {
+                rss.push_str(&format!(
+                    "<item><title>Archive item {idx}: Regional economic and infrastructure update #{idx} from correspondents across Latin America</title><description>Detailed dispatch #{idx} covering municipal transit, coffee harvests, hydro reservoir levels, and regional university exchange programs.</description><link>https://www.bbc.co.uk/news/articles/item-{idx}?at_medium=RSS</link><pubDate>Mon, 28 Dec 2026 12:00:00 GMT</pubDate></item>\n"
+                ));
+            }
+            rss.push_str("</channel></rss>");
+
+            let body = format!(
+                r#"{{
+                    "messages":[
+                        {{"role":"system","content":"{}"}},
+                        {{"role":"user","content":"{}"}},
+                        {{"role":"assistant","content":"{}"}},
+                        {{"role":"user","content":"{}"}},
+                        {{"role":"assistant","content":null,"tool_calls":[{{"id":"call_0","type":"function","function":{{"name":"WebFetch","arguments":"{{\"url\":\"https://feeds.bbci.co.uk/news/world/latin_america/rss.xml\"}}"}}}}]}},
+                        {{"role":"tool","tool_call_id":"call_0","content":"{}"}}
+                    ],
+                    "tools":{},
+                    "stream":true,
+                    "temperature":0.0,
+                    "max_tokens":180
+                }}"#,
+                json_escape(sys),
+                json_escape(u1),
+                json_escape(a1),
+                json_escape(u2),
+                json_escape(&rss),
+                tools_json
+            );
+            let req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let start = Instant::now();
+            let sse = send_raw_http_timeout(addr, &req, Duration::from_secs(180));
+            let elapsed_s = start.elapsed().as_secs_f64();
+            let keepalives = sse.matches(": keepalive").count();
+            eprintln!(
+                "[Bonsai-8B Turn 3 {label}] rss_bytes={} wall={:.2}s keepalives={}\n{}",
+                rss.len(),
+                elapsed_s,
+                keepalives,
+                sse
+            );
+            assert!(
+                sse.contains("\"finish_reason\":\"tool_calls\"")
+                    || sse.contains("\"finish_reason\":\"stop\""),
+                "{label} Turn 3 must finish cleanly: {sse}"
+            );
+            assert!(
+                sse.contains("Santiago") && sse.contains("Pacific") && sse.contains("Amazon"),
+                "{label} Turn 3 must accurately extract all 3 headlines from the RSS XML: {sse}"
+            );
+        }
+
+        // Also verify >16,384 tokens returns instant HTTP 400 `context_length_exceeded` (< 200 ms)
+        let huge_rss = sample_item.repeat(180);
+        let over_body = format!(
+            "{{\"messages\":[{{\"role\":\"user\",\"content\":\"{}\"}}],\"stream\":true,\"max_tokens\":128}}",
+            json_escape(&huge_rss)
+        );
+        let over_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            over_body.len(),
+            over_body
+        );
+        let t_over = Instant::now();
+        let over_resp = send_raw_http_timeout(addr, &over_req, Duration::from_secs(30));
+        let over_ms = t_over.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "[Bonsai-8B >16K overflow]: {:.1} ms -> {}",
+            over_ms,
+            over_resp.lines().next().unwrap_or("")
+        );
+        assert!(
+            over_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "{over_resp}"
+        );
+        assert!(
+            over_resp.contains("\"type\":\"context_length_exceeded\""),
+            "{over_resp}"
         );
 
         handle.shutdown();

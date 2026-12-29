@@ -94,14 +94,16 @@ pub struct Tokenizer {
     eos_token_ids: Vec<u32>,
     /// Control / user-defined special tokens matched verbatim before BPE pre-tokenization (longest-first).
     special_tokens: Vec<(String, u32)>,
+    /// Fast first-byte filter for `special_tokens` so `encode()` skips prefix scans on ordinary characters.
+    special_first_bytes: [bool; 256],
     /// Raw Jinja `tokenizer.chat_template` string from GGUF metadata, if present.
     chat_template_raw: Option<String>,
     /// BPE variant.
     mode: BpeMode,
     /// Pre-tokenizer type (how text is split before BPE).
     pre_type: PreTokenizerType,
-    /// GPT-2 merge list: (left, right) → rank (lower = merge first).
-    merge_ranks: HashMap<(String, String), u32>,
+    /// GPT-2 merge list: `"left\0right"` → rank (lower = merge first; `'\0'` never appears in GPT-2 vocab tokens).
+    merge_ranks: HashMap<String, u32>,
 }
 
 impl Tokenizer {
@@ -344,11 +346,15 @@ impl Tokenizer {
             }
         }
 
-        // Build merge rank table for GPT-2
-        let mut merge_ranks = HashMap::new();
+        // Build merge rank table for GPT-2 keyed by `"left\0right"` for zero-allocation pair lookup
+        let mut merge_ranks = HashMap::with_capacity(merges.len());
         for (rank, merge_str) in merges.iter().enumerate() {
             if let Some((left, right)) = merge_str.split_once(' ') {
-                merge_ranks.insert((left.to_string(), right.to_string()), rank as u32);
+                let mut key = String::with_capacity(left.len() + 1 + right.len());
+                key.push_str(left);
+                key.push('\0');
+                key.push_str(right);
+                merge_ranks.insert(key, rank as u32);
             }
         }
 
@@ -391,6 +397,12 @@ impl Tokenizer {
             })
             .collect();
         special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+        let mut special_first_bytes = [false; 256];
+        for (s, _) in &special_tokens {
+            if let Some(&b0) = s.as_bytes().first() {
+                special_first_bytes[b0 as usize] = true;
+            }
+        }
 
         Ok(Self {
             vocab,
@@ -403,6 +415,7 @@ impl Tokenizer {
             add_bos_token: bos_token_id != eos_token_id,
             eos_token_ids,
             special_tokens,
+            special_first_bytes,
             chat_template_raw: None,
             mode,
             pre_type,
@@ -712,7 +725,8 @@ impl Tokenizer {
 
         while pos < text.len() {
             let mut matched: Option<(&str, u32)> = None;
-            if !self.special_tokens.is_empty() {
+            let b0 = text.as_bytes()[pos];
+            if self.special_first_bytes[b0 as usize] {
                 let rest = &text[pos..];
                 for (spec_str, spec_id) in &self.special_tokens {
                     if rest.starts_with(spec_str.as_str()) {
@@ -977,18 +991,25 @@ impl Tokenizer {
     }
 
     fn gpt2_bpe_merge(&self, mut symbols: Vec<String>) -> Vec<String> {
+        if symbols.len() < 2 || self.merge_ranks.is_empty() {
+            return symbols;
+        }
+        let mut pair_key = String::with_capacity(32);
         loop {
             if symbols.len() < 2 {
                 break;
             }
 
-            // Find the pair with the lowest merge rank
+            // Find the pair with the lowest merge rank without per-pair heap allocations
             let mut best_rank = u32::MAX;
             let mut best_idx = usize::MAX;
 
             for i in 0..symbols.len() - 1 {
-                let pair = (symbols[i].clone(), symbols[i + 1].clone());
-                if let Some(&rank) = self.merge_ranks.get(&pair) {
+                pair_key.clear();
+                pair_key.push_str(&symbols[i]);
+                pair_key.push('\0');
+                pair_key.push_str(&symbols[i + 1]);
+                if let Some(&rank) = self.merge_ranks.get(&pair_key) {
                     if rank < best_rank {
                         best_rank = rank;
                         best_idx = i;
@@ -1000,9 +1021,8 @@ impl Tokenizer {
                 break;
             }
 
-            let merged = format!("{}{}", symbols[best_idx], symbols[best_idx + 1]);
-            symbols[best_idx] = merged;
-            symbols.remove(best_idx + 1);
+            let right = symbols.remove(best_idx + 1);
+            symbols[best_idx].push_str(&right);
         }
 
         symbols
