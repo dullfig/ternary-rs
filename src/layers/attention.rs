@@ -26,6 +26,10 @@ pub struct MultiHeadAttention {
     o_proj: BitLinear,
     /// Rotary position embeddings for Q and K.
     rope: RoPE,
+    /// Optional per-head RMSNorm applied to each query head `[head_dim]` before RoPE (Qwen3).
+    q_norm: Option<RmsNorm>,
+    /// Optional per-head RMSNorm applied to each key head `[head_dim]` before RoPE (Qwen3).
+    k_norm: Option<RmsNorm>,
     /// Optional sub-normalization applied to concatenated heads before O projection.
     o_sub_norm: Option<RmsNorm>,
     /// Total number of query heads.
@@ -120,6 +124,8 @@ impl MultiHeadAttention {
             v_proj,
             o_proj,
             rope,
+            q_norm: None,
+            k_norm: None,
             o_sub_norm: None,
             n_heads,
             n_kv_heads,
@@ -145,6 +151,30 @@ impl MultiHeadAttention {
     /// Set the sub-normalization applied before the O projection (BitNet b1.58).
     pub fn set_o_sub_norm(&mut self, norm: RmsNorm) {
         self.o_sub_norm = Some(norm);
+    }
+
+    /// Set optional per-head query/key RMSNorm layers applied after Q/K projection and before RoPE (Qwen3).
+    pub fn set_qk_norms(&mut self, q_norm: Option<RmsNorm>, k_norm: Option<RmsNorm>) {
+        if let Some(ref qn) = q_norm {
+            assert_eq!(
+                qn.dim(),
+                self.head_dim,
+                "q_norm dim ({}) must match head_dim ({})",
+                qn.dim(),
+                self.head_dim
+            );
+        }
+        if let Some(ref kn) = k_norm {
+            assert_eq!(
+                kn.dim(),
+                self.head_dim,
+                "k_norm dim ({}) must match head_dim ({})",
+                kn.dim(),
+                self.head_dim
+            );
+        }
+        self.q_norm = q_norm;
+        self.k_norm = k_norm;
     }
 
     /// Embedding dimension (input/output size).
@@ -182,8 +212,28 @@ impl MultiHeadAttention {
     }
 
     #[cfg(feature = "gpu")]
+    pub(crate) fn qk_norms(&self) -> (Option<&RmsNorm>, Option<&RmsNorm>) {
+        (self.q_norm.as_ref(), self.k_norm.as_ref())
+    }
+
+    #[cfg(feature = "gpu")]
     pub(crate) fn rope(&self) -> &RoPE {
         &self.rope
+    }
+
+    /// Apply optional per-head Q and K RMSNorm in-place across all `[head_dim]` slices.
+    #[inline]
+    fn apply_qk_norms(&self, q_slice: &mut [f32], k_slice: &mut [f32]) {
+        if let Some(ref qn) = self.q_norm {
+            for head_vec in q_slice.chunks_exact_mut(self.head_dim) {
+                qn.forward_in_place(head_vec);
+            }
+        }
+        if let Some(ref kn) = self.k_norm {
+            for head_vec in k_slice.chunks_exact_mut(self.head_dim) {
+                kn.forward_in_place(head_vec);
+            }
+        }
     }
 
     /// Number of Q heads per KV head group.
@@ -220,7 +270,8 @@ impl MultiHeadAttention {
         let (q_slice, kv_slice) = qkv.split_at_mut(q_dim);
         let (k_slice, v_slice) = kv_slice.split_at_mut(kv_dim);
 
-        // 2. Apply RoPE to Q and K in-place, computing sin/cos once for `pos`
+        // 2. Optional per-head QK-Norm (Qwen3), then RoPE on Q and K in-place
+        self.apply_qk_norms(q_slice, k_slice);
         self.rope
             .apply_qk_in_place(q_slice, self.n_heads, k_slice, self.n_kv_heads, pos);
 
@@ -297,16 +348,14 @@ impl MultiHeadAttention {
         self.v_proj
             .forward_prequantized_batch_into(&q_in, &in_scales, seq_len, &mut v_all);
 
-        // 2. Apply RoPE in-place per position
+        // 2. Optional per-head QK-Norm (Qwen3) + RoPE in-place per position
         for t in 0..seq_len {
             let pos = start_pos + t;
-            self.rope.apply_qk_in_place(
-                &mut q_all[t * q_dim..(t + 1) * q_dim],
-                self.n_heads,
-                &mut k_all[t * kv_dim..(t + 1) * kv_dim],
-                self.n_kv_heads,
-                pos,
-            );
+            let q_tok = &mut q_all[t * q_dim..(t + 1) * q_dim];
+            let k_tok = &mut k_all[t * kv_dim..(t + 1) * kv_dim];
+            self.apply_qk_norms(q_tok, k_tok);
+            self.rope
+                .apply_qk_in_place(q_tok, self.n_heads, k_tok, self.n_kv_heads, pos);
         }
 
         // 3. Causal attention across tokens
@@ -423,16 +472,14 @@ impl MultiHeadAttention {
         self.v_proj
             .forward_prequantized_batch_into(&q_in, &in_scales, seq_len, &mut v_new);
 
-        // 2. Apply RoPE to Q and new K in-place
+        // 2. Optional per-head QK-Norm (Qwen3) + RoPE on Q and new K in-place
         for t in 0..seq_len {
             let pos = start_pos + t;
-            self.rope.apply_qk_in_place(
-                &mut q_all[t * q_dim..(t + 1) * q_dim],
-                self.n_heads,
-                &mut k_new[t * kv_dim..(t + 1) * kv_dim],
-                self.n_kv_heads,
-                pos,
-            );
+            let q_tok = &mut q_all[t * q_dim..(t + 1) * q_dim];
+            let k_tok = &mut k_new[t * kv_dim..(t + 1) * kv_dim];
+            self.apply_qk_norms(q_tok, k_tok);
+            self.rope
+                .apply_qk_in_place(q_tok, self.n_heads, k_tok, self.n_kv_heads, pos);
         }
 
         // 3. Append new K/V to cache
@@ -860,5 +907,41 @@ mod tests {
         assert!(debug.contains("heads=4"));
         assert!(debug.contains("kv_heads=2"));
         assert!(debug.contains("head_dim=8"));
+    }
+
+    #[test]
+    fn qk_norm_stateless_prefill_matches_cached_decode() {
+        let mut mha = make_test_mha(4, 2, 8);
+        let qn = RmsNorm::new((0..8).map(|i| 0.7 + 0.1 * i as f32).collect(), 1e-6);
+        let kn = RmsNorm::new((0..8).map(|i| 1.3 - 0.08 * i as f32).collect(), 1e-6);
+        mha.set_qk_norms(Some(qn), Some(kn));
+
+        let embed_dim = mha.embed_dim();
+        let seq: Vec<f32> = (0..3 * embed_dim)
+            .map(|i| (((i * 23 + 7) % 101) as f32 - 50.0) * 0.05)
+            .collect();
+
+        let full = mha.forward(&seq, 3, 0);
+
+        let mut cache = KvCache::new(2, 8, 16);
+        let pre = mha.forward_cached(&seq[..2 * embed_dim], 2, &mut cache);
+        let dec = mha.forward_cached(&seq[2 * embed_dim..], 1, &mut cache);
+
+        for i in 0..2 * embed_dim {
+            assert!(
+                (full[i] - pre[i]).abs() < 1e-5,
+                "prefill mismatch at {i}: {} vs {}",
+                full[i],
+                pre[i]
+            );
+        }
+        for i in 0..embed_dim {
+            assert!(
+                (full[2 * embed_dim + i] - dec[i]).abs() < 1e-5,
+                "decode mismatch at {i}: {} vs {}",
+                full[2 * embed_dim + i],
+                dec[i]
+            );
+        }
     }
 }

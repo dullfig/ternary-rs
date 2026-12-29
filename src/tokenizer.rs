@@ -51,6 +51,8 @@ enum PreTokenizerType {
     Gpt2,
     /// LLaMA3 regex: case-insensitive contractions, 3-digit numbers.
     Llama3,
+    /// Qwen2 / Qwen3 regex: case-insensitive contractions, individual single digits (`\p{N}`).
+    Qwen2,
     /// Falcon3 sequence (`Punctuation(Contiguous)` → `ByteLevel` regex → `Digits(individual)`).
     Falcon3,
 }
@@ -149,7 +151,15 @@ impl Tokenizer {
 
         let pre_type = match pre_str {
             "falcon3" | "falcon" | "falcon_e" | "falcon-e" => PreTokenizerType::Falcon3,
+            "qwen2" | "qwen3" | "qwen" => PreTokenizerType::Qwen2,
             "llama3" | "llama-v3" | "llama-bpe" | "smaug-bpe" => PreTokenizerType::Llama3,
+            "default"
+                if mode == BpeMode::Gpt2
+                    && vocab.iter().any(|t| t == "<|im_start|>")
+                    && vocab.iter().any(|t| t == "<|im_end|>") =>
+            {
+                PreTokenizerType::Qwen2
+            }
             "default"
                 if mode == BpeMode::Gpt2
                     && vocab.iter().any(|t| t == "<|user|>")
@@ -209,16 +219,18 @@ impl Tokenizer {
             Vec::new()
         };
 
-        // Special tokens
-        let bos_token_id = gguf
-            .get_metadata("tokenizer.ggml.bos_token_id")
-            .and_then(|v| v.as_u32())
-            .unwrap_or(1);
-
+        // Special tokens: parse `eos_token_id` first so GGUFs that omit `bos_token_id`
+        // (such as Qwen2/Qwen3, where token ID 1 is ASCII `"` `0x22`) default `bos_token_id`
+        // to `eos_token_id` rather than aliasing onto printable token ID 1.
         let eos_token_id = gguf
             .get_metadata("tokenizer.ggml.eos_token_id")
             .and_then(|v| v.as_u32())
             .unwrap_or(2);
+
+        let bos_token_id = gguf
+            .get_metadata("tokenizer.ggml.bos_token_id")
+            .and_then(|v| v.as_u32())
+            .unwrap_or(eos_token_id);
 
         // Honor explicit `tokenizer.ggml.add_bos_token` when present; otherwise only prepend
         // BOS automatically when `bos_token_id != eos_token_id` (Falcon-3 sets both to 11
@@ -435,6 +447,14 @@ impl Tokenizer {
         self.chat_template_raw.as_deref()
     }
 
+    /// Whether this tokenizer carries Qwen3 `<think>` / `</think>` reasoning tags.
+    pub(crate) fn uses_qwen3_thinking_tags(&self) -> bool {
+        self.chat_template_raw
+            .as_deref()
+            .is_some_and(|tpl| tpl.contains("<think>"))
+            || self.token_to_id.contains_key("<think>")
+    }
+
     /// Detect the appropriate chat/prompt template from GGUF `tokenizer.chat_template` metadata, vocabulary tokens, and optional model name.
     ///
     /// # Arguments
@@ -579,11 +599,30 @@ impl Tokenizer {
             }
             ChatTemplate::ChatMl => {
                 let mut out = String::new();
-                for &(role, content) in messages {
+                let mut i = 0usize;
+                while i < messages.len() {
+                    let (role, content) = messages[i];
+                    if role.eq_ignore_ascii_case("tool") {
+                        // Qwen2.5/Qwen3 ChatML groups consecutive tool results inside a `<|im_start|>user` turn.
+                        out.push_str("<|im_start|>user");
+                        while i < messages.len() && messages[i].0.eq_ignore_ascii_case("tool") {
+                            let c = messages[i].1.trim();
+                            out.push('\n');
+                            if c.starts_with("<tool_response>") && c.ends_with("</tool_response>") {
+                                out.push_str(c);
+                            } else {
+                                out.push_str("<tool_response>\n");
+                                out.push_str(c);
+                                out.push_str("\n</tool_response>");
+                            }
+                            i += 1;
+                        }
+                        out.push_str("<|im_end|>\n");
+                        continue;
+                    }
                     let norm_role = match role.to_ascii_lowercase().as_str() {
                         "system" | "developer" => "system",
                         "assistant" => "assistant",
-                        "tool" => "tool",
                         _ => "user",
                     };
                     out.push_str("<|im_start|>");
@@ -591,8 +630,12 @@ impl Tokenizer {
                     out.push('\n');
                     out.push_str(content.trim());
                     out.push_str("<|im_end|>\n");
+                    i += 1;
                 }
                 out.push_str("<|im_start|>assistant\n");
+                if self.uses_qwen3_thinking_tags() {
+                    out.push_str("<think>\n\n</think>\n\n");
+                }
                 out
             }
         }
@@ -883,6 +926,7 @@ impl Tokenizer {
         let words = match self.pre_type {
             PreTokenizerType::Gpt2 => gpt2_pre_tokenize(text),
             PreTokenizerType::Llama3 => llama3_pre_tokenize(text),
+            PreTokenizerType::Qwen2 => qwen2_pre_tokenize(text),
             PreTokenizerType::Falcon3 => falcon3_pre_tokenize(text),
         };
 
@@ -1214,16 +1258,21 @@ fn is_other_llama3(ch: char) -> bool {
 // LLaMA3 / Falcon3 pre-tokenization
 // ---------------------------------------------------------------------------
 
-/// Split text using the LLaMA3 regex pattern (used by Falcon3, LLaMA3, etc.).
+/// Split text using the LLaMA3 regex pattern (`\p{N}{1,3}` 3-digit grouping).
 ///
 /// Pattern: `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
-///
-/// Key differences from GPT-2:
-/// - Case-insensitive contractions (`'S`, `'T`, `'Re`, etc.)
-/// - Numbers split into groups of 1-3 digits
-/// - Unicode letter class (`\p{L}`) instead of just ASCII alphabetic
-/// - Explicit `\r\n` handling in whitespace rules
 fn llama3_pre_tokenize(text: &str) -> Vec<String> {
+    llama3_like_pre_tokenize(text, 3)
+}
+
+/// Split text using the Qwen2 / Qwen3 regex pattern (identical to LLaMA3 except `\p{N}` splits individual digits).
+///
+/// Pattern: `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+fn qwen2_pre_tokenize(text: &str) -> Vec<String> {
+    llama3_like_pre_tokenize(text, 1)
+}
+
+fn llama3_like_pre_tokenize(text: &str, max_digits: usize) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
     let mut result = Vec::new();
@@ -1267,11 +1316,11 @@ fn llama3_pre_tokenize(text: &str) -> Vec<String> {
             continue;
         }
 
-        // 3. \p{N}{1,3} — digits in groups of 1-3 (no leading space attached in LLaMA3)
+        // 3. \p{N}{1,max_digits} — digits in groups of 1..=max_digits (1 for Qwen2/Qwen3, 3 for LLaMA3)
         if chars[i].is_numeric() {
             let start = i;
             let mut count = 0;
-            while i < n && chars[i].is_numeric() && count < 3 {
+            while i < n && chars[i].is_numeric() && count < max_digits {
                 i += 1;
                 count += 1;
             }
@@ -2047,5 +2096,83 @@ mod tests {
         assert!(ids.contains(&literal_nl_id));
         assert_eq!(tok.decode(&ids), "Paris.\n\nThus");
         assert_eq!(tok.decode_token_bytes(literal_nl_id, false), b"\n");
+    }
+
+    #[test]
+    fn qwen3_pretokenize_splits_individual_digits_formats_think_and_tool_responses() {
+        assert_eq!(
+            qwen2_pre_tokenize("Year 2026: 42"),
+            vec!["Year", " ", "2", "0", "2", "6", ":", " ", "4", "2"]
+        );
+
+        // Build Qwen3-like vocabulary where ID 0 = '!', ID 1 = '"', and `bos_token_id` defaults to `eos_token_id`.
+        let mut vocab = vec!["!".to_string(), "\"".to_string()];
+        let mut types = vec![TokenType::Normal, TokenType::Normal];
+        for b in 0..=255u8 {
+            let s = gpt2_byte_to_char(b).to_string();
+            if !vocab.contains(&s) {
+                vocab.push(s);
+                types.push(TokenType::Normal);
+            }
+        }
+        let im_start_id = vocab.len() as u32;
+        vocab.push("<|im_start|>".to_string());
+        types.push(TokenType::Control);
+        let im_end_id = vocab.len() as u32;
+        vocab.push("<|im_end|>".to_string());
+        types.push(TokenType::Control);
+        let think_id = vocab.len() as u32;
+        vocab.push("<think>".to_string());
+        types.push(TokenType::UserDefined);
+        let think_end_id = vocab.len() as u32;
+        vocab.push("</think>".to_string());
+        types.push(TokenType::UserDefined);
+        let tc_id = vocab.len() as u32;
+        vocab.push("<tool_call>".to_string());
+        types.push(TokenType::UserDefined);
+        let tc_end_id = vocab.len() as u32;
+        vocab.push("</tool_call>".to_string());
+        types.push(TokenType::UserDefined);
+
+        let mut tok = Tokenizer::from_parts_with_mode(
+            vocab,
+            vec![0.0; types.len()],
+            types,
+            im_end_id,
+            im_end_id,
+            BpeMode::Gpt2,
+            PreTokenizerType::Qwen2,
+            &[],
+        )
+        .unwrap();
+        tok.chat_template_raw = Some("<|im_start|>assistant\n<think>\n\n</think>\n\n".to_string());
+
+        // Token ID 1 (`"`) MUST NOT be treated as BOS!
+        assert_eq!(tok.decode_token_bytes(1, false), b"\"");
+        assert_eq!(tok.decode_token_bytes(tc_id, false), b"<tool_call>");
+        assert_eq!(tok.decode_token_bytes(tc_end_id, false), b"</tool_call>");
+
+        let formatted = tok.format_chat_messages(
+            ChatTemplate::ChatMl,
+            &[
+                ("user", "Fetch RSS"),
+                (
+                    "assistant",
+                    "<tool_call>\n{\"name\":\"WebFetch\",\"arguments\":{}}\n</tool_call>",
+                ),
+                ("tool", "{\"ok\":true}"),
+            ],
+        );
+        assert!(formatted.contains(
+            "<|im_start|>user\n<tool_response>\n{\"ok\":true}\n</tool_response><|im_end|>\n"
+        ));
+        assert!(formatted.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+
+        let ids = tok.encode(&formatted, tok.should_add_bos());
+        assert_eq!(ids.first().copied(), Some(im_start_id));
+        assert!(ids.contains(&think_id));
+        assert!(ids.contains(&think_end_id));
+        assert!(ids.contains(&tc_id));
+        assert!(ids.contains(&tc_end_id));
     }
 }

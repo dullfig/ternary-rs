@@ -694,9 +694,17 @@ impl OpenAiServer {
             .iter()
             .map(|(r, c)| (r.as_str(), c.as_str()))
             .collect();
-        let formatted_prompt = session
+        let mut formatted_prompt = session
             .tokenizer
             .format_chat_messages(session.chat_template, &msg_refs);
+        if session.chat_template == ChatTemplate::ChatMl
+            && session.tokenizer.uses_qwen3_thinking_tags()
+            && params.enable_thinking
+        {
+            if let Some(stripped) = formatted_prompt.strip_suffix("<think>\n\n</think>\n\n") {
+                formatted_prompt.truncate(stripped.len());
+            }
+        }
         let add_bos = session.tokenizer.should_add_bos();
         let mut prompt_ids = session.tokenizer.encode(&formatted_prompt, add_bos);
         if prompt_ids.is_empty() {
@@ -1177,10 +1185,11 @@ impl OpenAiServer {
             let body = match kind {
                 EndpointKind::Chat => {
                     if let Some((ref leading_prose, ref calls)) = extracted_tool_calls {
-                        let content_field = if leading_prose.is_empty() {
+                        let clean_prose = strip_closed_think_blocks(leading_prose);
+                        let content_field = if clean_prose.is_empty() {
                             "null".to_string()
                         } else {
-                            format!("\"{}\"", json_escape(leading_prose))
+                            format!("\"{}\"", json_escape(&clean_prose))
                         };
                         let tc_json = grammar_tools::to_openai_tool_calls_json(calls);
                         format!(
@@ -1292,6 +1301,7 @@ struct GenParams {
     tools_defs: Vec<ToolDef>,
     tool_choice: ToolChoice,
     tools_instruction: Option<String>,
+    enable_thinking: bool,
 }
 
 struct ParamError {
@@ -1474,6 +1484,16 @@ fn parse_gen_params(
         None
     };
 
+    let enable_thinking = json
+        .get("enable_thinking")
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            json.get("chat_template_kwargs")
+                .and_then(|kw| kw.get("enable_thinking"))
+                .and_then(|v| v.as_bool())
+        })
+        .unwrap_or(false);
+
     Ok(GenParams {
         model,
         stream,
@@ -1492,6 +1512,7 @@ fn parse_gen_params(
         tools_defs,
         tool_choice,
         tools_instruction,
+        enable_thinking,
     })
 }
 
@@ -1505,11 +1526,90 @@ fn build_tools_instruction(
     }
     match chat_template {
         ChatTemplate::Falcon3Role => build_falcon3_tools_instruction(tools, choice),
+        ChatTemplate::ChatMl => build_qwen3_tools_instruction(tools, choice),
         _ => {
             let s = grammar_tools::system_instruction_with_choice(tools, choice);
             (!s.is_empty()).then_some(s)
         }
     }
+}
+
+/// Build Qwen2.5 / Qwen3's native `# Tools` + `<tools>\n...\n</tools>` + `<tool_call>\n{...}\n</tool_call>`
+/// system instruction matching `Qwen3` / `Ternary-Bonsai-8B`'s `tokenizer.chat_template`.
+fn build_qwen3_tools_instruction(tools: &[ToolDef], choice: &ToolChoice) -> Option<String> {
+    if tools.is_empty() || matches!(choice, ToolChoice::None) {
+        return None;
+    }
+    let mut tool_entries = Vec::with_capacity(tools.len());
+    for tool in tools {
+        if let ToolChoice::Function(ref target) = choice {
+            if &tool.name != target {
+                continue;
+            }
+        }
+        tool_entries.push(format!(
+            "{{\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"description\":\"{}\",\"parameters\":{}}}}}",
+            json_escape(&tool.name),
+            json_escape(&tool.description),
+            tool.parameters
+        ));
+    }
+    if tool_entries.is_empty() {
+        return None;
+    }
+
+    let mut out = String::new();
+    out.push_str(
+        "# Tools\n\n\
+         You may call one or more functions to assist with the user query.\n\n\
+         You are provided with function signatures within <tools></tools> XML tags:\n\
+         <tools>\n",
+    );
+    out.push_str(&tool_entries.join("\n"));
+    out.push_str("\n</tools>\n\n");
+
+    match choice {
+        ToolChoice::Required => {
+            out.push_str(
+                "You MUST call one of the functions above now. Respond directly with a single JSON object and NO other text:\n\
+                 {\"name\": \"<function-name>\", \"arguments\": <args-json-object>}",
+            );
+        }
+        ToolChoice::Function(ref name) => {
+            out.push_str(&format!(
+                "You MUST call the `{name}` function now. Respond directly with a single JSON object and NO other text:\n\
+                 {{\"name\": \"{name}\", \"arguments\": <args-json-object>}}"
+            ));
+        }
+        ToolChoice::Auto => {
+            out.push_str(
+                "For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n\
+                 <tool_call>\n\
+                 {\"name\": <function-name>, \"arguments\": <args-json-object>}\n\
+                 </tool_call>",
+            );
+        }
+        ToolChoice::None => {}
+    }
+    Some(out)
+}
+
+/// Strip closed `<think>...</think>` blocks from leading prose before a tool call.
+fn strip_closed_think_blocks(text: &str) -> String {
+    let mut rest = text;
+    let mut out = String::new();
+    while let Some(open_idx) = rest.find("<think>") {
+        out.push_str(&rest[..open_idx]);
+        let after_open = &rest[open_idx + "<think>".len()..];
+        if let Some(close_idx) = after_open.find("</think>") {
+            rest = &after_open[close_idx + "</think>".len()..];
+        } else {
+            out.push_str(&rest[open_idx..]);
+            return out.trim().to_string();
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_string()
 }
 
 /// Build the Falcon-3 native `<tools>[...]</tools>` + `<tool_call>[...]</tool_call>` system prompt
@@ -2890,6 +2990,7 @@ mod tests {
         for candidate in [
             r"F:\gguf models\ggml-model-i2_s.gguf",
             r"F:\gguf models\falcon3-7b-instruct-i2_s.gguf",
+            r"F:\gguf models\Ternary-Bonsai-8B-PQ2_0.gguf",
         ] {
             let p = Path::new(candidate);
             if !p.exists() {
@@ -2903,6 +3004,10 @@ mod tests {
             })
             .unwrap_or_else(|e| panic!("TokenIndex::from_vocab_bytes failed on {candidate}: {e}"));
             assert_eq!(idx.vocab_size(), tok.vocab_size());
+            assert!(
+                idx.exact_token(b"\"").is_some(),
+                "expected literal ASCII double-quote token in {candidate}"
+            );
             for &eos in &eos_ids {
                 assert!(idx.is_eos(eos));
                 assert!(idx.token_bytes(eos).is_none());
@@ -3060,7 +3165,15 @@ mod tests {
         assert!(!f3_fn.contains("\"name\":\"send_capsule\""));
         assert!(f3_fn.contains("[{\"name\": \"WebFetch\""));
 
-        // 3. Non-Falcon templates continue using Cortex's generic ChatML/BitNet instruction
+        // 3. ChatMl uses Qwen3 `# Tools` + `<tools>\n...\n</tools>` + `<tool_call>\n{...}\n</tool_call>`
+        let q3_auto =
+            build_tools_instruction(&defs, &ToolChoice::Auto, ChatTemplate::ChatMl).unwrap();
+        assert!(q3_auto.starts_with("# Tools\n\n"));
+        assert!(q3_auto.contains("<tools>\n{\"type\":\"function\""));
+        assert!(q3_auto.contains("\n</tools>\n\n"));
+        assert!(q3_auto.contains("<tool_call>\n{\"name\": <function-name>"));
+
+        // 3b. Non-Falcon/non-ChatML templates continue using Cortex's generic instruction
         let generic =
             build_tools_instruction(&defs, &ToolChoice::Auto, ChatTemplate::BitNetRoleEot).unwrap();
         assert!(generic.contains("Available tools:\n"));
@@ -3333,6 +3446,238 @@ mod tests {
         assert!(
             sse3.contains("boss"),
             "Turn 3 send_capsule must target boss: {sse3}"
+        );
+
+        handle.shutdown();
+    }
+
+    #[test]
+    #[ignore]
+    fn repro_bonsai_8b_3turn_webfetch_and_json_schema() {
+        let model_path = r"F:\gguf models\Ternary-Bonsai-8B-PQ2_0.gguf";
+        if !Path::new(model_path).exists() {
+            return;
+        }
+        let loaded = crate::loader::load_model(model_path).expect("load ternary-bonsai-8b");
+        assert!(loaded.model.is_gpu_resident());
+        let tools_json = r#"[
+            {
+                "type":"function",
+                "function":{
+                    "name":"WebFetch",
+                    "description":"Fetch the contents of an HTTP or HTTPS URL and return the response text.",
+                    "parameters":{
+                        "type":"object",
+                        "properties":{
+                            "url":{"type":"string","description":"The HTTP/HTTPS URL to fetch"}
+                        },
+                        "required":["url"],
+                        "additionalProperties":false
+                    }
+                }
+            },
+            {
+                "type":"function",
+                "function":{
+                    "name":"send_capsule",
+                    "description":"Send a capsule message to another agent on the team.",
+                    "parameters":{
+                        "type":"object",
+                        "properties":{
+                            "to":{"type":"string","description":"Recipient agent name (e.g. boss)"},
+                            "subject":{"type":"string","description":"Short subject line"},
+                            "note":{"type":"string","description":"Message body"}
+                        },
+                        "required":["to","subject","note"],
+                        "additionalProperties":false
+                    }
+                }
+            },
+            {
+                "type":"function",
+                "function":{
+                    "name":"check_mail",
+                    "description":"Check incoming mail capsules in your inbox.",
+                    "parameters":{"type":"object","properties":{},"additionalProperties":false}
+                }
+            }
+        ]"#;
+
+        let cfg = ServerConfig {
+            model_id: "Ternary-Bonsai-8B-PQ2_0".to_string(),
+            max_seq_len: 8192,
+            default_max_tokens: 160,
+            api_key: None,
+            force_raw_template: false,
+            model_name_hint: loaded.config.model_name.clone(),
+        };
+        let srv = OpenAiServer::new(loaded.model, loaded.tokenizer, cfg);
+        assert_eq!(srv.chat_template(), ChatTemplate::ChatMl);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let handle = srv.spawn(listener).unwrap();
+        let addr = handle.local_addr();
+
+        let sys = "## Your job\nYou cover: Researcher: fetches web pages and feeds with WebFetch and reports findings to boss.\nLead: boss\n\n## Messaging\n- Talk to other agents only with the send_capsule tool.\n- When boss sends a <capsule> asking you to fetch a URL, call WebFetch on that URL first, then send the summary to boss with send_capsule.";
+        let u1 = "Introduce yourself briefly in one or two sentences and confirm you are ready.";
+
+        // Turn 1 (`stream: true`, `temperature: 0.0`) — plain conversational greeting, zero `<think>` stall!
+        let turn1_body = format!(
+            "{{\"messages\":[{{\"role\":\"system\",\"content\":\"{}\"}},{{\"role\":\"user\",\"content\":\"{}\"}}],\"tools\":{},\"stream\":true,\"temperature\":0.0,\"max_tokens\":80}}",
+            json_escape(sys),
+            json_escape(u1),
+            tools_json
+        );
+        let req1 = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            turn1_body.len(),
+            turn1_body
+        );
+        let sse1 = send_raw_http_timeout(addr, &req1, Duration::from_secs(90));
+        assert!(
+            sse1.contains("\"finish_reason\":\"stop\""),
+            "Turn 1 should stop cleanly as prose: {sse1}"
+        );
+        assert!(
+            !sse1.contains("\"tool_calls\""),
+            "Turn 1 should not emit tool_calls: {sse1}"
+        );
+
+        let mut a1 = String::new();
+        for line in sse1.lines() {
+            if let Some(payload) = line.strip_prefix("data: ") {
+                if payload == "[DONE]" {
+                    continue;
+                }
+                if let Ok(chunk) = parse_json_bytes(payload.as_bytes()) {
+                    if let Some(piece) = chunk
+                        .get("choices")
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| arr.first())
+                        .and_then(|c| c.get("delta"))
+                        .and_then(|d| d.get("content"))
+                        .and_then(|s| s.as_str())
+                    {
+                        a1.push_str(piece);
+                    }
+                }
+            }
+        }
+        eprintln!("[Bonsai-8B Turn 1]: {a1}");
+        assert!(!a1.trim().is_empty());
+        assert!(!a1.contains("<think>"), "Turn 1 leaked <think>: {a1}");
+
+        // Turn 2 (`stream: true`, `temperature: 0.0`) — `<capsule>` requesting WebFetch
+        let u2 = "<capsule id=\"c-001\" from=\"boss\" relation=\"lead\" via=\"hierarchy\" subject=\"BBC Latin America RSS\" sent=\"2026-12-28T22:10:00Z\">\n  <note>Please fetch https://feeds.bbci.co.uk/news/world/latin_america/rss.xml using WebFetch and then send_capsule the top 3 headlines to boss.</note>\n</capsule>";
+        let turn2_body = format!(
+            "{{\"messages\":[{{\"role\":\"system\",\"content\":\"{}\"}},{{\"role\":\"user\",\"content\":\"{}\"}},{{\"role\":\"assistant\",\"content\":\"{}\"}},{{\"role\":\"user\",\"content\":\"{}\"}}],\"tools\":{},\"stream\":true,\"temperature\":0.0,\"max_tokens\":128}}",
+            json_escape(sys),
+            json_escape(u1),
+            json_escape(&a1),
+            json_escape(u2),
+            tools_json
+        );
+        let req2 = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            turn2_body.len(),
+            turn2_body
+        );
+        let sse2 = send_raw_http_timeout(addr, &req2, Duration::from_secs(90));
+        eprintln!("[Bonsai-8B Turn 2 SSE]: {sse2}");
+        assert!(
+            sse2.contains("\"finish_reason\":\"tool_calls\""),
+            "Turn 2 SSE must emit tool_calls: {sse2}"
+        );
+        assert!(sse2.contains("WebFetch"), "{sse2}");
+        assert!(
+            sse2.contains("https://feeds.bbci.co.uk/news/world/latin_america/rss.xml"),
+            "{sse2}"
+        );
+
+        // Turn 3 (`stream: true`, `temperature: 0.0`) — `role: "tool"` RSS response -> `send_capsule` to `boss`
+        let rss_result = "<rss><channel><item><title>Headline 1: Regional summit opens</title></item><item><title>Headline 2: Trade deal signed</title></item><item><title>Headline 3: Solar grid expansion</title></item></channel></rss>";
+        let turn3_body = format!(
+            r#"{{
+                "messages":[
+                    {{"role":"system","content":"{}"}},
+                    {{"role":"user","content":"{}"}},
+                    {{"role":"assistant","content":"{}"}},
+                    {{"role":"user","content":"{}"}},
+                    {{"role":"assistant","content":null,"tool_calls":[{{"id":"call_0","type":"function","function":{{"name":"WebFetch","arguments":"{{\"url\":\"https://feeds.bbci.co.uk/news/world/latin_america/rss.xml\"}}"}}}}]}},
+                    {{"role":"tool","tool_call_id":"call_0","content":"{}"}}
+                ],
+                "tools":{},
+                "stream":true,
+                "temperature":0.0,
+                "max_tokens":180
+            }}"#,
+            json_escape(sys),
+            json_escape(u1),
+            json_escape(&a1),
+            json_escape(u2),
+            json_escape(rss_result),
+            tools_json
+        );
+        let req3 = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            turn3_body.len(),
+            turn3_body
+        );
+        let sse3 = send_raw_http_timeout(addr, &req3, Duration::from_secs(90));
+        eprintln!("[Bonsai-8B Turn 3 SSE]: {sse3}");
+        assert!(
+            sse3.contains("\"finish_reason\":\"tool_calls\""),
+            "Turn 3 must call send_capsule: {sse3}"
+        );
+        assert!(sse3.contains("send_capsule"), "{sse3}");
+        assert!(sse3.contains("boss"), "{sse3}");
+
+        // Bonus: schema-constrained `response_format: json_schema` on real Bonsai-8B!
+        let rf_body = r#"{
+            "messages":[{"role":"user","content":"What is the capital of France and its continent?"}],
+            "temperature":0.0,
+            "max_tokens":64,
+            "response_format":{
+                "type":"json_schema",
+                "json_schema":{
+                    "name":"geography",
+                    "strict":true,
+                    "schema":{
+                        "type":"object",
+                        "properties":{
+                            "capital":{"type":"string"},
+                            "continent":{"type":"string","enum":["Europe","Asia","Africa"]}
+                        },
+                        "required":["capital","continent"],
+                        "additionalProperties":false
+                    }
+                }
+            }
+        }"#;
+        let rf_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            rf_body.len(),
+            rf_body
+        );
+        let rf_resp = send_raw_http_timeout(addr, &rf_req, Duration::from_secs(90));
+        assert!(rf_resp.starts_with("HTTP/1.1 200 OK"), "{rf_resp}");
+        let rf_doc =
+            parse_json_bytes(rf_resp.split("\r\n\r\n").nth(1).unwrap().as_bytes()).unwrap();
+        let rf_content = rf_doc.get("choices").unwrap().as_array().unwrap()[0]
+            .get("message")
+            .unwrap()
+            .get("content")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        eprintln!("[Bonsai-8B json_schema]: {rf_content}");
+        let rf_parsed = parse_json_bytes(rf_content.as_bytes()).unwrap();
+        assert_eq!(
+            rf_parsed.get("capital").and_then(|v| v.as_str()),
+            Some("Paris")
+        );
+        assert_eq!(
+            rf_parsed.get("continent").and_then(|v| v.as_str()),
+            Some("Europe")
         );
 
         handle.shutdown();

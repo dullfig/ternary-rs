@@ -28,7 +28,7 @@ pub(crate) fn features_json_object() -> &'static str {
 /// Render the complete `GET /v1/capabilities` JSON payload matching Cortex PR #36.
 pub(crate) fn capabilities_json() -> String {
     format!(
-        "{{\"engine\":\"ternary-rs\",\"version\":\"{}\",\"formats\":[\"gguf\"],\"architectures\":[\"bitnet\",\"llama\",\"falcon3\"],\"quantizations\":[\"I2_S\",\"TQ1_0\",\"TQ2_0\"],\"features\":{}}}",
+        "{{\"engine\":\"ternary-rs\",\"version\":\"{}\",\"formats\":[\"gguf\"],\"architectures\":[\"bitnet\",\"llama\",\"falcon3\",\"qwen3\"],\"quantizations\":[\"I2_S\",\"TQ1_0\",\"TQ2_0\",\"Q2_0\",\"PQ2_0\"],\"features\":{}}}",
         json_escape(ENGINE_VERSION),
         features_json_object()
     )
@@ -282,6 +282,8 @@ fn probe_single_gguf(path: &Path, on_gpu: bool, usable_budget_bytes: u64) -> Str
 
     let architecture = if raw_arch.contains("bitnet") || has_sub_norms {
         "bitnet"
+    } else if raw_arch.starts_with("qwen") || pre_tok.starts_with("qwen") {
+        "qwen3"
     } else if pre_tok.contains("falcon") || model_name.to_ascii_lowercase().contains("falcon") {
         "falcon3"
     } else {
@@ -641,6 +643,13 @@ mod tests {
             f.write_all(&build_header_only_gguf("llama", 12)).unwrap(); // 12 = Q4_K
         }
 
+        // 4. Qwen3 + PrismML PQ2_0 GGUF (`supported: true`, `architecture: "qwen3"`, `quantization: "PQ2_0"`)
+        let bonsai_path = dir.path().join("ternary-bonsai-8b-pq2_0.gguf");
+        {
+            let mut f = File::create(&bonsai_path).unwrap();
+            f.write_all(&build_header_only_gguf("qwen3", 142)).unwrap(); // 142 = PQ2_0
+        }
+
         let raw_json = probe_json(Some(dir.path()), &[]);
         let parsed = parse_json_bytes(raw_json.as_bytes()).expect("valid probe JSON");
         assert_eq!(parsed.get("schema_version").unwrap().as_f64(), Some(1.0));
@@ -662,9 +671,9 @@ mod tests {
         }
 
         let models = parsed.get("models").unwrap().as_array().unwrap();
-        assert_eq!(models.len(), 3);
+        assert_eq!(models.len(), 4);
 
-        // Sorted alphabetically: `dense-f16.gguf`, `llama-q4_k.gguf`, `mini-bitnet-i2s.gguf`
+        // Sorted alphabetically: `dense-f16.gguf`, `llama-q4_k.gguf`, `mini-bitnet-i2s.gguf`, `ternary-bonsai-8b-pq2_0.gguf`
         assert_eq!(
             models[0].get("file_name").unwrap().as_str(),
             Some("dense-f16.gguf")
@@ -695,6 +704,20 @@ mod tests {
         assert_eq!(
             models[2].get("trained_context_length").unwrap().as_f64(),
             Some(4096.0)
+        );
+
+        assert_eq!(
+            models[3].get("file_name").unwrap().as_str(),
+            Some("ternary-bonsai-8b-pq2_0.gguf")
+        );
+        assert_eq!(models[3].get("supported").unwrap().as_bool(), Some(true));
+        assert_eq!(
+            models[3].get("quantization").unwrap().as_str(),
+            Some("PQ2_0")
+        );
+        assert_eq!(
+            models[3].get("architecture").unwrap().as_str(),
+            Some("qwen3")
         );
     }
 
