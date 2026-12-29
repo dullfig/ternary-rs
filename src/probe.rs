@@ -343,17 +343,14 @@ fn probe_single_gguf(path: &Path, on_gpu: bool, usable_budget_bytes: u64) -> Str
     };
     let scratch_mb = scratch_bytes.div_ceil(1024 * 1024);
 
-    // KV cache bytes per token (`f32` K + `f32` V across all layers).
-    let kv_bytes_per_token = n_layers * 2 * kv_dim * 4;
+    // KV cache bytes per token: packed IEEE `f16` (`2` B/elem) in VRAM on GPU, `f32` (`4` B/elem) on CPU.
+    let kv_elem_bytes: u64 = if on_gpu { 2 } else { 4 };
+    let kv_bytes_per_token = n_layers * 2 * kv_dim * kv_elem_bytes;
     let kv_mb_at_4096 = (kv_bytes_per_token * 4096).div_ceil(1024 * 1024);
     let kv_mb_at_8192 = (kv_bytes_per_token * 8192).div_ceil(1024 * 1024);
 
-    // Include long-context `scores_buf` (`MAX_GPU_BATCH * n_heads * max_seq * 4`) in per-position budget.
-    let scores_bytes_per_pos = if on_gpu {
-        MAX_GPU_BATCH * n_heads * 4
-    } else {
-        4 * n_heads
-    };
+    // 1-pass coalesced Online-Softmax WGSL attention uses shared SRAM only (`0` VRAM `scores_buf`).
+    let scores_bytes_per_pos = if on_gpu { 0 } else { 4 * n_heads };
     let per_pos_total_bytes = (kv_bytes_per_token + scores_bytes_per_pos).max(1);
 
     let fixed_bytes = gpu_weight_bytes.saturating_add(scratch_bytes);

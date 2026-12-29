@@ -153,6 +153,18 @@ impl MultiHeadAttention {
         self.o_sub_norm = Some(norm);
     }
 
+    /// Override the rotary position embedding table (e.g. with YaRN frequency interpolation and `mscale`).
+    pub fn set_rope(&mut self, rope: RoPE) {
+        assert_eq!(
+            rope.dim(),
+            self.head_dim,
+            "RoPE dim ({}) must match head_dim ({})",
+            rope.dim(),
+            self.head_dim
+        );
+        self.rope = rope;
+    }
+
     /// Set optional per-head query/key RMSNorm layers applied after Q/K projection and before RoPE (Qwen3).
     pub fn set_qk_norms(&mut self, q_norm: Option<RmsNorm>, k_norm: Option<RmsNorm>) {
         if let Some(ref qn) = q_norm {

@@ -698,17 +698,31 @@ struct RopeParams {
     head_dim: u32,
     rope_layout: u32, // 0 = Interleaved, 1 = Halved
     qkv_stride: u32,
-    _pad0: u32,
+    mscale: f32,
     _pad1: u32,
     _pad2: u32,
 }
 
 @group(0) @binding(0) var<storage, read_write> qkv_buf: array<f32>;
 @group(0) @binding(1) var<storage, read> inv_freq: array<f32>;
-@group(0) @binding(2) var<storage, read_write> k_cache: array<f32>;
-@group(0) @binding(3) var<storage, read_write> v_cache: array<f32>;
+@group(0) @binding(2) var<storage, read_write> k_cache: array<u32>;
+@group(0) @binding(3) var<storage, read_write> v_cache: array<u32>;
 @group(0) @binding(4) var<uniform> params: RopeParams;
 @group(0) @binding(5) var<uniform> step: StepParams;
+
+fn rotate_k_halved(kv_src_base: u32, j: u32, half: u32, pos: f32, mscale: f32) -> f32 {
+    if (j < half) {
+        let ang = pos * inv_freq[j];
+        let cj = cos(ang) * mscale;
+        let sj = sin(ang) * mscale;
+        return qkv_buf[kv_src_base + j] * cj - qkv_buf[kv_src_base + j + half] * sj;
+    }
+    let p = j - half;
+    let ang = pos * inv_freq[p];
+    let cj = cos(ang) * mscale;
+    let sj = sin(ang) * mscale;
+    return qkv_buf[kv_src_base + p] * sj + qkv_buf[kv_src_base + j] * cj;
+}
 
 @compute @workgroup_size(64)
 fn rope_kv_append(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -726,34 +740,50 @@ fn rope_kv_append(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let pos = f32(step.start_pos + t);
     let angle = pos * inv_freq[pair];
-    let c = cos(angle);
-    let s = sin(angle);
+    let c = cos(angle) * params.mscale;
+    let s = sin(angle) * params.mscale;
 
     let q_dim = params.n_heads * params.head_dim;
     let kv_dim = params.n_kv_heads * params.head_dim;
     let i0 = select(pair * 2u, pair, params.rope_layout == 1u);
     let i1 = select(pair * 2u + 1u, pair + half, params.rope_layout == 1u);
 
-    // Rotate Q in-place
+    // Rotate Q in-place (f32)
     let q_base = t * params.qkv_stride + head * params.head_dim;
     let q0 = qkv_buf[q_base + i0];
     let q1 = qkv_buf[q_base + i1];
     qkv_buf[q_base + i0] = q0 * c - q1 * s;
     qkv_buf[q_base + i1] = q0 * s + q1 * c;
 
-    // Rotate K and write both RoPE'd K and V directly into VRAM KV cache
+    // Rotate K and write packed IEEE f16 pairs (`2 × f16` per u32) into VRAM KV cache
     if (head < params.n_kv_heads) {
         let kv_src_base = t * params.qkv_stride + q_dim + head * params.head_dim;
         let v_src_base = kv_src_base + kv_dim;
-        let kv_dst_base = (step.start_pos + t) * kv_dim + head * params.head_dim;
+        let half_kv_dim = kv_dim >> 1u;
+        let kv_dst_u32 = (step.start_pos + t) * half_kv_dim + head * half + pair;
+        let j0 = pair * 2u;
+        let j1 = j0 + 1u;
 
-        let k0 = qkv_buf[kv_src_base + i0];
-        let k1 = qkv_buf[kv_src_base + i1];
-        k_cache[kv_dst_base + i0] = k0 * c - k1 * s;
-        k_cache[kv_dst_base + i1] = k0 * s + k1 * c;
+        var kr0: f32;
+        var kr1: f32;
+        if (params.rope_layout == 0u) {
+            let k0 = qkv_buf[kv_src_base + j0];
+            let k1 = qkv_buf[kv_src_base + j1];
+            kr0 = k0 * c - k1 * s;
+            kr1 = k0 * s + k1 * c;
+        } else {
+            kr0 = rotate_k_halved(kv_src_base, j0, half, pos, params.mscale);
+            kr1 = rotate_k_halved(kv_src_base, j1, half, pos, params.mscale);
+        }
 
-        v_cache[kv_dst_base + i0] = qkv_buf[v_src_base + i0];
-        v_cache[kv_dst_base + i1] = qkv_buf[v_src_base + i1];
+        let k_clamped = clamp(vec2<f32>(kr0, kr1), vec2<f32>(-65504.0), vec2<f32>(65504.0));
+        let v_clamped = clamp(
+            vec2<f32>(qkv_buf[v_src_base + j0], qkv_buf[v_src_base + j1]),
+            vec2<f32>(-65504.0),
+            vec2<f32>(65504.0),
+        );
+        k_cache[kv_dst_u32] = pack2x16float(k_clamped);
+        v_cache[kv_dst_u32] = pack2x16float(v_clamped);
     }
 }
 "#;
@@ -770,24 +800,20 @@ struct AttnParams {
     n_heads: u32,
     n_kv_heads: u32,
     head_dim: u32,
-    max_seq_len: u32,
     scale: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
 }
 
 @group(0) @binding(0) var<storage, read> q_buf: array<f32>;
-@group(0) @binding(1) var<storage, read> k_cache: array<f32>;
-@group(0) @binding(2) var<storage, read> v_cache: array<f32>;
-@group(0) @binding(3) var<storage, read_write> scores_buf: array<f32>;
-@group(0) @binding(4) var<storage, read_write> attn_out: array<f32>;
-@group(0) @binding(5) var<uniform> params: AttnParams;
-@group(0) @binding(6) var<uniform> step: StepParams;
+@group(0) @binding(1) var<storage, read> k_cache: array<u32>;
+@group(0) @binding(2) var<storage, read> v_cache: array<u32>;
+@group(0) @binding(3) var<storage, read_write> attn_out: array<f32>;
+@group(0) @binding(4) var<uniform> params: AttnParams;
+@group(0) @binding(5) var<uniform> step: StepParams;
 
 var<workgroup> shared_q: array<f32, 256>;
 var<workgroup> shared_red: array<f32, 128>;
-var<workgroup> shared_scores: array<f32, 256>;
+var<workgroup> tile_weights: array<f32, 32>;
+var<workgroup> tile_ctrl: array<f32, 3>;
 
 @compute @workgroup_size(128)
 fn gqa_attention(
@@ -797,14 +823,17 @@ fn gqa_attention(
     let qh = wid.x;
     let t = wid.y;
     let head_dim = params.head_dim;
+    let half_dim = head_dim >> 1u;
     let q_dim = params.n_heads * head_dim;
     let kv_dim = params.n_kv_heads * head_dim;
+    let half_kv_dim = kv_dim >> 1u;
     let qkv_stride = q_dim + 2u * kv_dim;
     let hpg = params.n_heads / params.n_kv_heads;
     let kv_h = qh / hpg;
+    let kv_head_u32 = kv_h * half_dim;
     let attend_len = step.start_pos + t + 1u;
 
-    // Cache query head vector in shared memory
+    // Cache query head vector in shared SRAM
     var d = lid;
     let q_off = t * qkv_stride + qh * head_dim;
     while (d < head_dim) {
@@ -813,21 +842,31 @@ fn gqa_attention(
     }
     workgroupBarrier();
 
-    if (attend_len <= 256u) {
-        // Coalesced short/medium-context fast path: 8 teams of 16 contiguous threads
-        // compute 8 Q·K dot products per step and keep scores entirely in shared SRAM.
-        let team = lid >> 4u;
-        let sub = lid & 15u;
-        var s_base: u32 = 0u;
-        while (s_base < attend_len) {
-            let s = s_base + team;
+    // 1-pass coalesced Online Softmax (Flash-Decoding / Flash-Attention tile in shared SRAM):
+    // Zero global `scores_buf`, 100% coalesced `u32` (`2 × f16`) reads on both K and V at any context length.
+    var acc: vec2<f32> = vec2<f32>(0.0, 0.0);
+    var m_running: f32 = -3.402823e38;
+    var l_running: f32 = 0.0;
+
+    let team = lid >> 4u;
+    let sub = lid & 15u;
+
+    var s_base: u32 = 0u;
+    while (s_base < attend_len) {
+        let tile_count = min(32u, attend_len - s_base);
+
+        // Phase 1: 4 coalesced 8-key waves (16 contiguous threads per key)
+        for (var wave: u32 = 0u; wave < 32u; wave += 8u) {
+            let slot = wave + team;
             var part: f32 = 0.0;
-            if (s < attend_len) {
-                let k_off = s * kv_dim + kv_h * head_dim;
-                var k = sub;
-                while (k < head_dim) {
-                    part += shared_q[k] * k_cache[k_off + k];
-                    k += 16u;
+            if (slot < tile_count) {
+                let k_base = (s_base + slot) * half_kv_dim + kv_head_u32;
+                var u = sub;
+                while (u < half_dim) {
+                    let kp = unpack2x16float(k_cache[k_base + u]);
+                    let qi = u << 1u;
+                    part += shared_q[qi] * kp.x + shared_q[qi + 1u] * kp.y;
+                    u += 16u;
                 }
             }
             shared_red[lid] = part;
@@ -839,120 +878,80 @@ fn gqa_attention(
             workgroupBarrier();
             if (sub < 2u) { shared_red[lid] += shared_red[lid + 2u]; }
             workgroupBarrier();
-            if (sub == 0u && s < attend_len) {
-                shared_scores[s] = (shared_red[lid] + shared_red[lid + 1u]) * params.scale;
-            }
-            workgroupBarrier();
-            s_base += 8u;
-        }
-
-        var local_max: f32 = -3.402823e38;
-        var s = lid;
-        while (s < attend_len) {
-            local_max = max(local_max, shared_scores[s]);
-            s += 128u;
-        }
-        shared_red[lid] = local_max;
-        workgroupBarrier();
-
-        for (var stride = 64u; stride > 0u; stride >>= 1u) {
-            if (lid < stride) {
-                shared_red[lid] = max(shared_red[lid], shared_red[lid + stride]);
+            if (sub == 0u) {
+                tile_weights[slot] = select(
+                    -3.402823e38,
+                    (shared_red[lid] + shared_red[lid + 1u]) * params.scale,
+                    slot < tile_count,
+                );
             }
             workgroupBarrier();
         }
-        let max_score = shared_red[0];
 
-        var local_sum: f32 = 0.0;
-        s = lid;
-        while (s < attend_len) {
-            let e = exp(shared_scores[s] - max_score);
-            shared_scores[s] = e;
-            local_sum += e;
-            s += 128u;
+        // Phase 2: Online softmax tile max + running rescale factor `alpha`
+        shared_red[lid] = select(-3.402823e38, tile_weights[lid], lid < tile_count);
+        workgroupBarrier();
+        if (lid < 16u) { shared_red[lid] = max(shared_red[lid], shared_red[lid + 16u]); }
+        workgroupBarrier();
+        if (lid < 8u)  { shared_red[lid] = max(shared_red[lid], shared_red[lid + 8u]); }
+        workgroupBarrier();
+        if (lid < 4u)  { shared_red[lid] = max(shared_red[lid], shared_red[lid + 4u]); }
+        workgroupBarrier();
+        if (lid < 2u)  { shared_red[lid] = max(shared_red[lid], shared_red[lid + 2u]); }
+        workgroupBarrier();
+        if (lid == 0u) {
+            let tile_max = max(shared_red[0u], shared_red[1u]);
+            let m_new = max(m_running, tile_max);
+            let alpha = select(exp(m_running - m_new), 0.0, m_running <= -3.4e38);
+            tile_ctrl[0u] = alpha;
+            tile_ctrl[1u] = m_new;
         }
-        shared_red[lid] = local_sum;
         workgroupBarrier();
 
-        for (var stride = 64u; stride > 0u; stride >>= 1u) {
-            if (lid < stride) {
-                shared_red[lid] += shared_red[lid + stride];
+        let alpha = tile_ctrl[0u];
+        let m_new = tile_ctrl[1u];
+
+        var w_entry: f32 = 0.0;
+        if (lid < tile_count) {
+            w_entry = exp(tile_weights[lid] - m_new);
+            tile_weights[lid] = w_entry;
+        }
+        shared_red[lid] = w_entry;
+        workgroupBarrier();
+        if (lid < 16u) { shared_red[lid] += shared_red[lid + 16u]; }
+        workgroupBarrier();
+        if (lid < 8u)  { shared_red[lid] += shared_red[lid + 8u]; }
+        workgroupBarrier();
+        if (lid < 4u)  { shared_red[lid] += shared_red[lid + 4u]; }
+        workgroupBarrier();
+        if (lid < 2u)  { shared_red[lid] += shared_red[lid + 2u]; }
+        workgroupBarrier();
+        if (lid == 0u) {
+            tile_ctrl[2u] = shared_red[0u] + shared_red[1u];
+        }
+        workgroupBarrier();
+
+        m_running = m_new;
+        l_running = l_running * alpha + tile_ctrl[2u];
+
+        // Phase 3: Coalesced f16 V pair accumulation across `lid < half_dim`
+        if (lid < half_dim) {
+            acc = acc * alpha;
+            for (var p: u32 = 0u; p < tile_count; p += 1u) {
+                let vp = unpack2x16float(v_cache[(s_base + p) * half_kv_dim + kv_head_u32 + lid]);
+                acc += tile_weights[p] * vp;
             }
-            workgroupBarrier();
-        }
-        let inv_sum = 1.0 / shared_red[0];
-
-        let out_off = t * q_dim + qh * head_dim;
-        d = lid;
-        while (d < head_dim) {
-            var acc: f32 = 0.0;
-            let kv_head_off = kv_h * head_dim + d;
-            for (var pos = 0u; pos < attend_len; pos += 1u) {
-                acc += shared_scores[pos] * v_cache[pos * kv_dim + kv_head_off];
-            }
-            attn_out[out_off + d] = acc * inv_sum;
-            d += 128u;
-        }
-        return;
-    }
-
-    // Long-context path (> 256 tokens): spill scores to global VRAM scores_buf
-    let score_base = (t * params.n_heads + qh) * params.max_seq_len;
-    var local_max: f32 = -3.402823e38;
-    var s = lid;
-    while (s < attend_len) {
-        let k_off = s * kv_dim + kv_h * head_dim;
-        var dot_val: f32 = 0.0;
-        for (var k = 0u; k < head_dim; k += 1u) {
-            dot_val += shared_q[k] * k_cache[k_off + k];
-        }
-        let sc = dot_val * params.scale;
-        scores_buf[score_base + s] = sc;
-        local_max = max(local_max, sc);
-        s += 128u;
-    }
-    shared_red[lid] = local_max;
-    workgroupBarrier();
-
-    for (var stride = 64u; stride > 0u; stride >>= 1u) {
-        if (lid < stride) {
-            shared_red[lid] = max(shared_red[lid], shared_red[lid + stride]);
         }
         workgroupBarrier();
-    }
-    let max_score = shared_red[0];
 
-    // Pass 2: exp(score - max) + sum reduction
-    var local_sum: f32 = 0.0;
-    s = lid;
-    while (s < attend_len) {
-        let e = exp(scores_buf[score_base + s] - max_score);
-        scores_buf[score_base + s] = e;
-        local_sum += e;
-        s += 128u;
+        s_base += 32u;
     }
-    shared_red[lid] = local_sum;
-    workgroupBarrier();
 
-    for (var stride = 64u; stride > 0u; stride >>= 1u) {
-        if (lid < stride) {
-            shared_red[lid] += shared_red[lid + stride];
-        }
-        workgroupBarrier();
-    }
-    let inv_sum = 1.0 / shared_red[0];
-
-    // Pass 3: Coalesced weighted V sum across head dimensions
-    let out_off = t * q_dim + qh * head_dim;
-    d = lid;
-    while (d < head_dim) {
-        var acc: f32 = 0.0;
-        let kv_head_off = kv_h * head_dim + d;
-        for (var pos = 0u; pos < attend_len; pos += 1u) {
-            acc += scores_buf[score_base + pos] * v_cache[pos * kv_dim + kv_head_off];
-        }
-        attn_out[out_off + d] = acc * inv_sum;
-        d += 128u;
+    if (lid < half_dim) {
+        let inv_l = select(1.0 / l_running, 0.0, l_running <= 0.0);
+        let out_off = t * q_dim + qh * head_dim + (lid << 1u);
+        attn_out[out_off] = acc.x * inv_l;
+        attn_out[out_off + 1u] = acc.y * inv_l;
     }
 }
 "#;
@@ -1120,7 +1119,7 @@ struct RopeParams {
     head_dim: u32,
     rope_layout: u32,
     qkv_stride: u32,
-    _pad0: u32,
+    mscale: f32,
     _pad1: u32,
     _pad2: u32,
 }
@@ -1131,11 +1130,7 @@ struct AttnParams {
     n_heads: u32,
     n_kv_heads: u32,
     head_dim: u32,
-    max_seq_len: u32,
     scale: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
 }
 
 #[repr(C)]
@@ -1275,7 +1270,6 @@ enum GpuOutputHead {
 
 struct GpuDynamicState {
     max_seq_len: usize,
-    scores_buf: wgpu::Buffer,
     layer_kv: Vec<GpuLayerKvState>,
 }
 
@@ -1470,9 +1464,8 @@ impl GpuModelRunner {
                 storage_entry(1, true),
                 storage_entry(2, true),
                 storage_entry(3, false),
-                storage_entry(4, false),
+                uniform_entry(4),
                 uniform_entry(5),
-                uniform_entry(6),
             ],
         );
 
@@ -1828,7 +1821,7 @@ impl GpuModelRunner {
                     head_dim: head_dim as u32,
                     rope_layout,
                     qkv_stride: (q_dim + 2 * kv_dim) as u32,
-                    _pad0: 0,
+                    mscale: rope.mscale(),
                     _pad1: 0,
                     _pad2: 0,
                 },
@@ -2362,27 +2355,23 @@ impl GpuModelRunner {
         qkv_buf: &wgpu::Buffer,
         attn_out_buf: &wgpu::Buffer,
         step_buf: &wgpu::Buffer,
-        n_heads: usize,
+        _n_heads: usize,
         n_kv_heads: usize,
         head_dim: usize,
         max_seq_len: usize,
     ) -> GpuDynamicState {
         let kv_dim = n_kv_heads * head_dim;
+        // Packed IEEE `f16` KV cache (`2` bytes per element = `kv_dim * 2` bytes per position).
+        let kv_bytes_per_layer = max_seq_len * kv_dim * 2;
         let rw_usage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_DST
             | wgpu::BufferUsages::COPY_SRC;
-        let scores_buf = create_buf(
-            device,
-            "gpu_attn_scores",
-            MAX_GPU_BATCH * n_heads * max_seq_len * 4,
-            rw_usage,
-        );
         let scale = 1.0 / (head_dim as f32).sqrt();
 
         let mut layer_kv = Vec::with_capacity(layers_static.len());
         for ls in layers_static {
-            let k_cache_buf = create_buf(device, "gpu_k_cache", max_seq_len * kv_dim * 4, rw_usage);
-            let v_cache_buf = create_buf(device, "gpu_v_cache", max_seq_len * kv_dim * 4, rw_usage);
+            let k_cache_buf = create_buf(device, "gpu_k_cache_f16", kv_bytes_per_layer, rw_usage);
+            let v_cache_buf = create_buf(device, "gpu_v_cache_f16", kv_bytes_per_layer, rw_usage);
 
             let rope_kv_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("rope_kv_bg"),
@@ -2405,11 +2394,7 @@ impl GpuModelRunner {
                     n_heads: ls.n_heads,
                     n_kv_heads: ls.n_kv_heads,
                     head_dim: ls.head_dim,
-                    max_seq_len: max_seq_len as u32,
                     scale,
-                    _pad0: 0.0,
-                    _pad1: 0.0,
-                    _pad2: 0.0,
                 },
             );
 
@@ -2420,10 +2405,9 @@ impl GpuModelRunner {
                     bg_entry(0, qkv_buf),
                     bg_entry(1, &k_cache_buf),
                     bg_entry(2, &v_cache_buf),
-                    bg_entry(3, &scores_buf),
-                    bg_entry(4, attn_out_buf),
-                    bg_entry(5, &attn_params_buf),
-                    bg_entry(6, step_buf),
+                    bg_entry(3, attn_out_buf),
+                    bg_entry(4, &attn_params_buf),
+                    bg_entry(5, step_buf),
                 ],
             });
 
@@ -2437,7 +2421,6 @@ impl GpuModelRunner {
 
         GpuDynamicState {
             max_seq_len,
-            scores_buf,
             layer_kv,
         }
     }
@@ -2447,13 +2430,46 @@ impl GpuModelRunner {
         dyn_state: &mut GpuDynamicState,
         needed_len: usize,
         keep_len: usize,
+        max_cap_hint: usize,
     ) {
         if needed_len <= dyn_state.max_seq_len {
             return;
         }
-        let new_max = needed_len.next_power_of_two().max(INITIAL_GPU_MAX_SEQ);
+        let target_max = needed_len
+            .next_power_of_two()
+            .max(INITIAL_GPU_MAX_SEQ)
+            .min(max_cap_hint.max(needed_len));
         let device = &self.ctx.device;
         let queue = &self.ctx.queue;
+        let copy_bytes = (keep_len * self.kv_dim * 2) as u64;
+        let rw_usage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC;
+
+        // Avoid holding old + new full-size KV caches in VRAM simultaneously (preventing WDDM
+        // PCIe shared-memory paging on 8 GiB cards): save only the active `[0..keep_len)` prefix
+        // (if any), release the old KV buffers and poll `Maintain::Wait`, then allocate `new_state`.
+        let saved_prefix: Vec<(wgpu::Buffer, wgpu::Buffer)> = if keep_len > 0 {
+            let mut backups = Vec::with_capacity(dyn_state.layer_kv.len());
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kv_prefix_backup"),
+            });
+            for old_kv in &dyn_state.layer_kv {
+                let kb = create_buf(device, "kv_k_prefix_tmp", copy_bytes as usize, rw_usage);
+                let vb = create_buf(device, "kv_v_prefix_tmp", copy_bytes as usize, rw_usage);
+                enc.copy_buffer_to_buffer(&old_kv.k_cache_buf, 0, &kb, 0, copy_bytes);
+                enc.copy_buffer_to_buffer(&old_kv.v_cache_buf, 0, &vb, 0, copy_bytes);
+                backups.push((kb, vb));
+            }
+            queue.submit(Some(enc.finish()));
+            device.poll(wgpu::Maintain::Wait);
+            backups
+        } else {
+            Vec::new()
+        };
+
+        dyn_state.layer_kv.clear();
+        device.poll(wgpu::Maintain::Wait);
 
         let new_state = Self::allocate_kv_state(
             device,
@@ -2467,32 +2483,22 @@ impl GpuModelRunner {
             self.n_heads,
             self.n_kv_heads,
             self.head_dim,
-            new_max,
+            target_max,
         );
 
-        if keep_len > 0 {
-            let copy_bytes = (keep_len * self.kv_dim * 4) as u64;
+        if !saved_prefix.is_empty() {
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("kv_cache_grow_copy"),
+                label: Some("kv_prefix_restore"),
             });
-            for (old_kv, new_kv) in dyn_state.layer_kv.iter().zip(new_state.layer_kv.iter()) {
-                enc.copy_buffer_to_buffer(
-                    &old_kv.k_cache_buf,
-                    0,
-                    &new_kv.k_cache_buf,
-                    0,
-                    copy_bytes,
-                );
-                enc.copy_buffer_to_buffer(
-                    &old_kv.v_cache_buf,
-                    0,
-                    &new_kv.v_cache_buf,
-                    0,
-                    copy_bytes,
-                );
+            for ((kb, vb), new_kv) in saved_prefix.iter().zip(new_state.layer_kv.iter()) {
+                enc.copy_buffer_to_buffer(kb, 0, &new_kv.k_cache_buf, 0, copy_bytes);
+                enc.copy_buffer_to_buffer(vb, 0, &new_kv.v_cache_buf, 0, copy_bytes);
             }
             queue.submit(Some(enc.finish()));
+            device.poll(wgpu::Maintain::Wait);
         }
+        drop(saved_prefix);
+        device.poll(wgpu::Maintain::Wait);
 
         *dyn_state = new_state;
     }
@@ -2508,16 +2514,37 @@ impl GpuModelRunner {
         cache: &mut ModelKvCache,
         last_only: bool,
     ) -> Vec<f32> {
+        self.forward_cached_with_progress(embedding, tokens, cache, last_only, None)
+    }
+
+    /// Execute a cached GPU forward pass while invoking an optional `(completed_tokens, total_tokens)`
+    /// progress callback periodically during multi-chunk prompt prefills (e.g. for SSE keepalives).
+    pub fn forward_cached_with_progress(
+        &self,
+        embedding: &EmbeddingTable,
+        tokens: &[u32],
+        cache: &mut ModelKvCache,
+        last_only: bool,
+        on_progress: Option<&mut dyn FnMut(usize, usize)>,
+    ) -> Vec<f32> {
         let start_pos = cache.seq_len();
+        let max_cap = cache.max_seq_len();
         let total_needed = start_pos + tokens.len();
         assert!(
-            total_needed <= cache.max_seq_len(),
+            total_needed <= max_cap,
             "KV cache overflow: {} + {} > {}",
             start_pos,
             tokens.len(),
-            cache.max_seq_len()
+            max_cap
         );
-        let logits = self.run_sequence(embedding, tokens, start_pos, last_only);
+        let logits = self.run_sequence(
+            embedding,
+            tokens,
+            start_pos,
+            max_cap,
+            last_only,
+            on_progress,
+        );
         cache.advance_gpu_seq_len(tokens.len());
         logits
     }
@@ -2535,7 +2562,7 @@ impl GpuModelRunner {
         // if start_pos == 0. When start_pos > 0, CPU path is used by caller so RoPE
         // relative-offset semantics match non-cached `forward(tokens, start_pos)`.
         debug_assert_eq!(start_pos, 0);
-        self.run_sequence(embedding, tokens, 0, last_only)
+        self.run_sequence(embedding, tokens, 0, tokens.len(), last_only, None)
     }
 
     fn run_sequence(
@@ -2543,13 +2570,20 @@ impl GpuModelRunner {
         embedding: &EmbeddingTable,
         tokens: &[u32],
         initial_pos: usize,
+        max_cap_hint: usize,
         last_only: bool,
+        mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
     ) -> Vec<f32> {
         let seq_len = tokens.len();
         assert!(seq_len > 0);
 
         let mut dyn_state = self.dynamic.lock().unwrap();
-        self.ensure_kv_capacity(&mut dyn_state, initial_pos + seq_len, initial_pos);
+        self.ensure_kv_capacity(
+            &mut dyn_state,
+            initial_pos + seq_len,
+            initial_pos,
+            max_cap_hint,
+        );
 
         let mut all_logits = if last_only {
             Vec::new()
@@ -2559,6 +2593,7 @@ impl GpuModelRunner {
 
         let mut emb_staging = vec![0.0f32; seq_len.min(MAX_GPU_BATCH) * self.embed_dim];
         let mut offset = 0usize;
+        let mut chunk_idx = 0usize;
 
         while offset < seq_len {
             let chunk_len = (seq_len - offset).min(MAX_GPU_BATCH);
@@ -2595,12 +2630,22 @@ impl GpuModelRunner {
             }
             if emit_logits {
                 all_logits.extend_from_slice(&chunk_logits);
+            } else {
+                chunk_idx += 1;
+                // Synchronize every 4 chunks (256 tokens) on long prefills so Windows WDDM never
+                // accumulates multi-second command queues (avoiding 2s TDR resets) and SSE clients
+                // can receive `: keepalive` heartbeats cleanly.
+                if chunk_idx.is_multiple_of(4) {
+                    self.ctx.device.poll(wgpu::Maintain::Wait);
+                    if let Some(ref mut cb) = on_progress {
+                        cb(offset + chunk_len, seq_len);
+                    }
+                }
             }
 
             offset += chunk_len;
         }
 
-        let _ = &dyn_state.scores_buf;
         all_logits
     }
 
@@ -3124,6 +3169,133 @@ mod tests {
                 decode_gpu[i],
                 decode_cpu[i]
             );
+        }
+    }
+
+    #[test]
+    fn gpu_vs_cpu_long_context_yarn_online_softmax_and_kv_resize_equivalence() {
+        use crate::compute::wgpu_backend::WgpuBackend;
+        use crate::compute::ComputeBackend;
+        use crate::layers::attention::MultiHeadAttention;
+        use crate::layers::model::TransformerModel;
+        use crate::layers::rope::RoPE;
+
+        let Some(wgpu_be) = WgpuBackend::try_new() else {
+            return;
+        };
+        let gpu_be: Arc<dyn ComputeBackend> = Arc::new(wgpu_be);
+        let cpu_be: Arc<dyn ComputeBackend> = crate::compute::detect_cpu_only();
+
+        let vocab_size = 132usize;
+        let embed_dim = 128usize;
+        let inter = 128usize;
+        let n_heads = 2usize;
+        let n_kv_heads = 2usize;
+        let head_dim = 64usize;
+
+        let make_w = |rows: usize, cols: usize, salt: usize| -> BitLinear {
+            let vals: Vec<Ternary> = (0..rows * cols)
+                .map(|i| match (i * 29 + salt) % 3 {
+                    0 => Ternary::Neg,
+                    1 => Ternary::Zero,
+                    _ => Ternary::Pos,
+                })
+                .collect();
+            BitLinear::new(TernaryTensor::pack(&vals, rows, cols), 0.025)
+        };
+
+        let build_model = |be: Arc<dyn ComputeBackend>| -> TransformerModel {
+            let mut q = make_w(embed_dim, embed_dim, 1);
+            let mut k = make_w(embed_dim, embed_dim, 2);
+            let mut v = make_w(embed_dim, embed_dim, 3);
+            let mut o = make_w(embed_dim, embed_dim, 4);
+            q.set_backend(be.clone());
+            k.set_backend(be.clone());
+            v.set_backend(be.clone());
+            o.set_backend(be.clone());
+
+            let mut attn = MultiHeadAttention::with_rope_layout(
+                q,
+                k,
+                v,
+                o,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                1_000_000.0,
+                RoPELayout::Halved,
+            );
+            attn.set_rope(RoPE::with_yarn(
+                head_dim,
+                1_000_000.0,
+                RoPELayout::Halved,
+                4.0,
+                512,
+                32.0,
+                1.0,
+                1.0,
+            ));
+
+            let mut gate = make_w(inter, embed_dim, 5);
+            let mut up = make_w(inter, embed_dim, 6);
+            let mut down = make_w(embed_dim, inter, 7);
+            gate.set_backend(be.clone());
+            up.set_backend(be.clone());
+            down.set_backend(be.clone());
+            let ffn = crate::layers::swiglu::SwiGLU::new(gate, up, down);
+
+            let block = TransformerBlock::new(
+                RmsNorm::new(vec![1.0; embed_dim], 1e-6),
+                attn,
+                RmsNorm::new(vec![1.0; embed_dim], 1e-6),
+                ffn,
+            );
+
+            let emb_f16: Vec<u16> = (0..vocab_size * embed_dim)
+                .map(|i| f32_to_f16((((i * 11 + 3) % 89) as f32 - 44.0) * 0.01))
+                .collect();
+            let emb = EmbeddingTable::from_f16(emb_f16, vocab_size, embed_dim);
+            TransformerModel::with_embedding_table(
+                emb,
+                vec![block],
+                RmsNorm::new(vec![1.0; embed_dim], 1e-6),
+                OutputProjection::TiedEmbedding,
+            )
+        };
+
+        let gpu_model = build_model(gpu_be);
+        let cpu_model = build_model(cpu_be);
+        assert!(gpu_model.is_gpu_resident());
+
+        // GPU `ModelKvCache` allocates 0 bytes of unused host `Vec<f32>` buffers!
+        let mut gpu_cache = gpu_model.create_kv_cache(2304);
+        assert_eq!(gpu_cache.memory_bytes(), 0);
+        let mut cpu_cache = cpu_model.create_kv_cache(2304);
+
+        // Step 1: Prefill 300 tokens (> 256 -> multiple 32-key Online-Softmax tiles + chunk sync)
+        let turn1: Vec<u32> = (0..300)
+            .map(|i| ((i * 7 + 3) % vocab_size) as u32)
+            .collect();
+        let mut progress_calls = 0usize;
+        let mut cb = |_done: usize, _tot: usize| progress_calls += 1;
+        let g1 = gpu_model.forward_cached_last_with_progress(&turn1, &mut gpu_cache, Some(&mut cb));
+        let c1 = cpu_model.forward_cached_last(&turn1, &mut cpu_cache);
+        assert_eq!(progress_calls, 1, "expected 1 progress sync at 256 tokens");
+        for i in 0..vocab_size {
+            let diff = (g1[i] - c1[i]).abs();
+            assert!(diff < 2e-3, "300-tok YaRN prefill diff[{i}] = {diff}");
+        }
+
+        // Step 2: Append 1850 more tokens (total 2150 > INITIAL_GPU_MAX_SEQ = 2048), exercising
+        // zero-overlap `ensure_kv_capacity` prefix backup/restore (`keep_len = 300`)!
+        let turn2: Vec<u32> = (0..1850)
+            .map(|i| ((i * 13 + 19) % vocab_size) as u32)
+            .collect();
+        let g2 = gpu_model.forward_cached_last(&turn2, &mut gpu_cache);
+        let c2 = cpu_model.forward_cached_last(&turn2, &mut cpu_cache);
+        for i in 0..vocab_size {
+            let diff = (g2[i] - c2[i]).abs();
+            assert!(diff < 2e-3, "2150-tok KV-resize prefill diff[{i}] = {diff}");
         }
     }
 }
