@@ -1,4 +1,4 @@
-# Ternary-rs API (v2.0.0)
+# Ternary-rs API (v4.0.0)
 
 ## Overview
 Pure-Rust 1.58-bit ternary LLM inference engine (`BitNet b1.58`, `Falcon-3 1.58-bit`) and OpenAI-compatible HTTP/1.1 & SSE server. The crate root (`src/lib.rs`) is the sole public API surface of `ternary-rs`. All SIMD (`AVX-512`, `AVX2`, `ARM64 NEON`), `wgpu`/WGSL compute shaders, packed tensor storage, and individual neural-network layers are private modules behind these exports.
@@ -1385,10 +1385,10 @@ std::env::set_var(ROPE_LAYOUT_ENV, "halved");
 ```
 
 ## Changes since the last version
-v2.0.0 (docs only)
+v4.0.0 (docs only)
 
-- Added: `GgmlType.Q2_0`, `GgmlType.PQ2_0`.
-- Changed: Updated documentation for `SamplerConfig`, `ModelConfig.head_dim`, and `ROPE_LAYOUT_ENV`, and refreshed signatures for `GgufError.TensorShapeMismatch` and `GgufError.MetadataTypeMismatch`.
+- Added: none.
+- Changed: none.
 - Removed: none.
 
 ## Not part of the API

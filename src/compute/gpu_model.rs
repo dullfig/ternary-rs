@@ -9,8 +9,9 @@
 use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
+use vram_heap::{DeviceBudget, MemoryTier, VramAllocation, VramHeap, COPY_BUFFER_ALIGNMENT};
 
-use crate::compute::wgpu_backend::WgpuContext;
+use crate::compute::wgpu_backend::{poll_device_wait, write_alloc_padded4, WgpuContext};
 use crate::layers::bitlinear::BitLinear;
 use crate::layers::kv_cache::ModelKvCache;
 use crate::layers::model::OutputProjection;
@@ -1225,8 +1226,152 @@ fn pack_fused_projections(
 }
 
 // ---------------------------------------------------------------------------
-// Pre-built GPU BindGroups per Layer & Output Head
+// Pre-built GPU BindGroups per Layer & Output Head (`vram-heap`-backed)
 // ---------------------------------------------------------------------------
+
+/// Result of attempting to initialize the VRAM-resident `GpuModelRunner`.
+pub(crate) enum GpuInitOutcome {
+    /// Model weights, workspaces, and initial KV cache are resident in GPU VRAM.
+    Ready(Box<GpuModelRunner>),
+    /// Model dimensions or configured backend do not use the resident GPU runner.
+    NotEligible,
+    /// Model weights/workspaces/KV exceed the `vram-heap` `DeviceBudget` (caller should fall back to CPU SIMD).
+    OutOfVramBudget,
+}
+
+type KvRoleSlabs = (Vec<VramAllocation>, Vec<Arc<VramHeap>>, u64);
+type SavedKvPrefix = (Vec<(VramAllocation, VramAllocation)>, Arc<VramHeap>);
+
+#[inline]
+fn align_up(byte_len: u64, align: u64) -> u64 {
+    byte_len.max(16).div_ceil(align) * align
+}
+
+/// Multi-slab static `RO` weight allocator backed by `VramHeap::new_in_budget`.
+struct WeightSlabAllocator {
+    budget: Arc<DeviceBudget>,
+    storage_align: u64,
+    max_slab_bytes: u64,
+    remaining_bytes: u64,
+    slabs: Vec<Arc<VramHeap>>,
+    committed_bytes: u64,
+}
+
+impl WeightSlabAllocator {
+    fn new(
+        device: &wgpu::Device,
+        budget: Arc<DeviceBudget>,
+        storage_align: u64,
+        expected_total_bytes: u64,
+    ) -> Self {
+        let max_slab_bytes = device
+            .limits()
+            .max_buffer_size
+            .min(1024 * 1024 * 1024)
+            .max(storage_align);
+        Self {
+            budget,
+            storage_align,
+            max_slab_bytes,
+            remaining_bytes: expected_total_bytes,
+            slabs: Vec::new(),
+            committed_bytes: 0,
+        }
+    }
+
+    fn upload_bytes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        bytes: &[u8],
+    ) -> Result<VramAllocation, vram_heap::Error> {
+        let size = align_up(bytes.len() as u64, self.storage_align);
+        if let Some(last) = self.slabs.last() {
+            if last.can_fit(size, self.storage_align) {
+                let alloc = last.allocate_static(size, self.storage_align, label)?;
+                self.remaining_bytes = self.remaining_bytes.saturating_sub(size);
+                write_alloc_padded4(&alloc, queue, bytes);
+                return Ok(alloc);
+            }
+        }
+
+        let slab_cap = self
+            .remaining_bytes
+            .max(size)
+            .min(self.max_slab_bytes)
+            .max(size);
+        let slab = VramHeap::new_in_budget(
+            device,
+            &self.budget,
+            MemoryTier::DeviceLocal,
+            slab_cap,
+            "gpu_weights_slab",
+        )?;
+        self.committed_bytes += slab_cap;
+        let alloc = slab.allocate_static(size, self.storage_align, label)?;
+        self.slabs.push(slab);
+        self.remaining_bytes = self.remaining_bytes.saturating_sub(size);
+        write_alloc_padded4(&alloc, queue, bytes);
+        Ok(alloc)
+    }
+
+    fn upload_f32(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        floats: &[f32],
+    ) -> Result<VramAllocation, vram_heap::Error> {
+        self.upload_bytes(device, queue, label, slice_as_bytes(floats))
+    }
+}
+
+/// Static `UNIFORM` parameter slab backed by `VramHeap::new_in_budget`.
+struct UniformSlabAllocator {
+    heap: Arc<VramHeap>,
+    uniform_align: u64,
+}
+
+impl UniformSlabAllocator {
+    fn new(
+        device: &wgpu::Device,
+        budget: &Arc<DeviceBudget>,
+        uniform_align: u64,
+        slot_budget: usize,
+    ) -> Result<Self, vram_heap::Error> {
+        let cap = (slot_budget.max(4) as u64) * uniform_align;
+        let heap = VramHeap::new_in_budget(
+            device,
+            budget,
+            MemoryTier::DeviceLocal,
+            cap,
+            "gpu_uniform_params",
+        )?;
+        Ok(Self {
+            heap,
+            uniform_align,
+        })
+    }
+
+    fn upload<T: Copy>(
+        &self,
+        queue: &wgpu::Queue,
+        label: &str,
+        val: &T,
+    ) -> Result<VramAllocation, vram_heap::Error> {
+        let bytes = as_bytes(val);
+        let size = align_up(bytes.len() as u64, self.uniform_align);
+        let alloc = self.heap.allocate_static(size, self.uniform_align, label)?;
+        write_alloc_padded4(&alloc, queue, bytes);
+        Ok(alloc)
+    }
+
+    fn alloc_uninit(&self, label: &str, byte_len: usize) -> Result<VramAllocation, vram_heap::Error> {
+        let size = align_up(byte_len as u64, self.uniform_align);
+        self.heap.allocate_static(size, self.uniform_align, label)
+    }
+}
 
 struct GpuLayerStatic {
     attn_norm_bg: wgpu::BindGroup,
@@ -1240,17 +1385,18 @@ struct GpuLayerStatic {
     down_prep_bg: wgpu::BindGroup,
     down_bg: wgpu::BindGroup,
 
-    // Stored buffers needed if KV cache grows dynamically
-    inv_freq_buf: wgpu::Buffer,
-    rope_params_buf: wgpu::Buffer,
+    // Stored static allocations needed when KV cache grows dynamically
+    inv_freq_alloc: VramAllocation,
+    rope_params_alloc: VramAllocation,
+    attn_params_alloc: VramAllocation,
     n_heads: u32,
     n_kv_heads: u32,
     head_dim: u32,
 }
 
 struct GpuLayerKvState {
-    k_cache_buf: wgpu::Buffer,
-    v_cache_buf: wgpu::Buffer,
+    k_cache_alloc: VramAllocation,
+    v_cache_alloc: VramAllocation,
     rope_kv_bg: wgpu::BindGroup,
     gqa_attn_bg: wgpu::BindGroup,
 }
@@ -1270,10 +1416,12 @@ enum GpuOutputHead {
 
 struct GpuDynamicState {
     max_seq_len: usize,
+    committed_bytes: u64,
     layer_kv: Vec<GpuLayerKvState>,
+    _kv_heaps: Vec<Arc<VramHeap>>,
 }
 
-/// GPU-resident transformer execution engine.
+/// GPU-resident transformer execution engine (`device-probe` + `vram-heap`).
 pub struct GpuModelRunner {
     ctx: Arc<WgpuContext>,
     embed_dim: usize,
@@ -1284,6 +1432,8 @@ pub struct GpuModelRunner {
     n_heads: usize,
     n_kv_heads: usize,
     head_dim: usize,
+    storage_align: u64,
+    static_committed_bytes: u64,
 
     // Pipelines
     pipe_norm_quant: wgpu::ComputePipeline,
@@ -1299,18 +1449,20 @@ pub struct GpuModelRunner {
     bgl_rope_kv: wgpu::BindGroupLayout,
     bgl_gqa_attn: wgpu::BindGroupLayout,
 
-    // Shared workspace buffers in VRAM
-    hidden_buf: wgpu::Buffer,
-    // Concatenated Q|K|V and Gate|Up workspaces, token-major.
-    qkv_buf: wgpu::Buffer,
-    attn_out_buf: wgpu::Buffer,
-    logits_buf: wgpu::Buffer,
-    staging_logits_buf: wgpu::Buffer,
-    step_buf: wgpu::Buffer,
+    // Shared workspace sub-allocations in VRAM (declared before backing `_resident_heaps` for clean drop order)
+    hidden_alloc: VramAllocation,
+    qkv_alloc: VramAllocation,
+    attn_out_alloc: VramAllocation,
+    logits_alloc: VramAllocation,
+    staging_logits_alloc: VramAllocation,
+    step_alloc: VramAllocation,
 
     layers_static: Vec<GpuLayerStatic>,
     output_head: GpuOutputHead,
     dynamic: Mutex<GpuDynamicState>,
+
+    // Backing `VramHeap` lanes kept alive for the lifetime of the resident model
+    _resident_heaps: Vec<Arc<VramHeap>>,
 }
 
 impl std::fmt::Debug for GpuModelRunner {
@@ -1326,10 +1478,23 @@ impl std::fmt::Debug for GpuModelRunner {
 }
 
 impl GpuModelRunner {
+    /// Total VRAM bytes currently committed across this runner's static and KV `vram-heap` lanes.
+    #[cfg(test)]
+    pub(crate) fn vram_committed_bytes(&self) -> u64 {
+        self.static_committed_bytes + self.dynamic.lock().unwrap().committed_bytes
+    }
+
+    /// Number of active `VramHeap` lanes owned by this runner (static + KV).
+    #[cfg(test)]
+    pub(crate) fn vram_lane_count(&self) -> usize {
+        self._resident_heaps.len() + self.dynamic.lock().unwrap()._kv_heaps.len()
+    }
+
     /// Attempt to upload a `TransformerModel`'s weights to VRAM and build a single-pass runner.
     ///
-    /// Returns `None` if dimensions are not multiples of 128 (`Interleaved128` requirement)
-    /// or if no `WgpuContext` is available.
+    /// Returns `None` if dimensions are not multiples of 128 (`Interleaved128` requirement),
+    /// if no `WgpuContext` is available, or if the model exceeds the GPU's `DeviceBudget`.
+    #[allow(dead_code)]
     pub fn try_new(
         embedding: &EmbeddingTable,
         blocks: &[TransformerBlock],
@@ -1338,11 +1503,37 @@ impl GpuModelRunner {
         vocab_size: usize,
         embed_dim: usize,
     ) -> Option<Self> {
+        match Self::try_init(
+            embedding,
+            blocks,
+            final_norm,
+            output_proj,
+            vocab_size,
+            embed_dim,
+        ) {
+            GpuInitOutcome::Ready(r) => Some(*r),
+            GpuInitOutcome::NotEligible | GpuInitOutcome::OutOfVramBudget => None,
+        }
+    }
+
+    /// Attempt to upload a `TransformerModel`'s weights into budgeted `VramHeap` lanes,
+    /// distinguishing non-eligible shapes/backends from `DeviceBudget` exhaustion.
+    pub(crate) fn try_init(
+        embedding: &EmbeddingTable,
+        blocks: &[TransformerBlock],
+        final_norm: &RmsNorm,
+        output_proj: &OutputProjection,
+        vocab_size: usize,
+        embed_dim: usize,
+    ) -> GpuInitOutcome {
         // Check that blocks were actually wired to the `wgpu` backend
-        let (_, first_attn, _, first_ffn, _, _) = blocks.first()?.components();
+        let Some(first_block) = blocks.first() else {
+            return GpuInitOutcome::NotEligible;
+        };
+        let (_, first_attn, _, first_ffn, _, _) = first_block.components();
         let (q0, _, _, _) = first_attn.projections();
         if q0.effective_backend().name() != "wgpu" {
-            return None;
+            return GpuInitOutcome::NotEligible;
         }
 
         let n_heads = first_attn.n_heads();
@@ -1364,17 +1555,68 @@ impl GpuModelRunner {
             || head_dim > 256
             || !head_dim.is_multiple_of(2)
         {
-            return None;
+            return GpuInitOutcome::NotEligible;
         }
         if let OutputProjection::Linear(proj) = output_proj {
             if !proj.weights().is_interleaved_128() {
-                return None;
+                return GpuInitOutcome::NotEligible;
             }
         }
 
-        let ctx = WgpuContext::global()?;
+        let Some(ctx) = WgpuContext::global() else {
+            return GpuInitOutcome::NotEligible;
+        };
+
+        match Self::try_init_on_context(
+            ctx,
+            embedding,
+            blocks,
+            final_norm,
+            output_proj,
+            vocab_size,
+            embed_dim,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            q_dim,
+            kv_dim,
+            intermediate,
+        ) {
+            Ok(runner) => GpuInitOutcome::Ready(Box::new(runner)),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "vram-heap budget or device limit exceeded while initializing GpuModelRunner"
+                );
+                GpuInitOutcome::OutOfVramBudget
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_init_on_context(
+        ctx: Arc<WgpuContext>,
+        embedding: &EmbeddingTable,
+        blocks: &[TransformerBlock],
+        final_norm: &RmsNorm,
+        output_proj: &OutputProjection,
+        vocab_size: usize,
+        embed_dim: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        intermediate: usize,
+    ) -> Result<Self, vram_heap::Error> {
         let device = &ctx.device;
         let queue = &ctx.queue;
+        let storage_align = (device.limits().min_storage_buffer_offset_alignment as u64).max(16);
+        let uniform_align = (device.limits().min_uniform_buffer_offset_alignment as u64).max(256);
+        let max_binding_bytes = (ctx.profile.max_storage_buffer_binding_size as usize)
+            .min(device.limits().max_storage_buffer_binding_size as usize)
+            .min(device.limits().max_buffer_size as usize)
+            .min(F16_HEAD_MAX_CHUNK_BYTES);
 
         // Compile the WGSL pipelines
         let (pipe_norm_quant, bgl_norm_quant) = Self::build_pipeline(
@@ -1415,8 +1657,8 @@ impl GpuModelRunner {
             });
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("ternary_matvec_decode"),
-                bind_group_layouts: &[&bgl_matmul],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&bgl_matmul)],
+                ..Default::default()
             });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("ternary_matvec_decode"),
@@ -1489,202 +1731,173 @@ impl GpuModelRunner {
             ],
         );
 
-        // Allocate shared VRAM activation buffers sized for MAX_GPU_BATCH
+        // Carve non-conflicting workspace lanes in `vram-heap` (`wgpu` 29 tracks read vs read_write per buffer):
+        // - `ws_even_heap`: `hidden_alloc` + `attn_out_alloc` + `logits_alloc`
+        // - `ws_odd_heap`: `qkv_alloc` + `gate_up_alloc`
+        // - `ws_normed_heap`: `final_normed_alloc` + `dummy_norm_out_alloc`
+        // - `ws_act_q_heap`: `act_q_alloc` + `dummy_quant_alloc`
+        // - `ws_act_scale_heap`: `act_scale_alloc` + `dummy_scale_alloc`
+        // - `readback_heap` (`HostReadback`): `staging_logits_alloc`
         let max_dim = embed_dim.max(q_dim).max(intermediate);
-        let rw_usage = wgpu::BufferUsages::STORAGE
-            | wgpu::BufferUsages::COPY_DST
-            | wgpu::BufferUsages::COPY_SRC;
+        let hidden_bytes = align_up((MAX_GPU_BATCH * embed_dim * 4) as u64, storage_align);
+        let attn_out_bytes = align_up((MAX_GPU_BATCH * q_dim * 4) as u64, storage_align);
+        let logits_raw_bytes = (MAX_GPU_BATCH * vocab_size * 4) as u64;
+        let logits_bytes = align_up(logits_raw_bytes, storage_align);
 
-        let hidden_buf = create_buf(
-            device,
-            "gpu_hidden",
-            MAX_GPU_BATCH * embed_dim * 4,
-            rw_usage,
+        let qkv_bytes = align_up(
+            (MAX_GPU_BATCH * (q_dim + 2 * kv_dim) * 4) as u64,
+            storage_align,
         );
-        let final_normed_buf = create_buf(
+        let gate_up_bytes = align_up((MAX_GPU_BATCH * 2 * intermediate * 4) as u64, storage_align);
+
+        let final_normed_bytes = align_up((MAX_GPU_BATCH * embed_dim * 4) as u64, storage_align);
+        let dummy_bytes = align_up(16, storage_align);
+        let act_q_bytes = align_up((MAX_GPU_BATCH * max_dim) as u64, storage_align);
+        let act_scale_bytes = align_up((MAX_GPU_BATCH * 4) as u64, storage_align);
+        let staging_bytes = logits_raw_bytes
+            .max(16)
+            .div_ceil(COPY_BUFFER_ALIGNMENT)
+            * COPY_BUFFER_ALIGNMENT;
+
+        let mut resident_heaps: Vec<Arc<VramHeap>> = Vec::new();
+        let mut static_committed_bytes: u64 = 0;
+
+        let ws_even_cap = hidden_bytes + attn_out_bytes + logits_bytes;
+        let ws_even_heap = VramHeap::new_in_budget(
             device,
+            &ctx.budget,
+            MemoryTier::DeviceLocal,
+            ws_even_cap,
+            "gpu_ws_even",
+        )?;
+        static_committed_bytes += ws_even_cap;
+        let hidden_alloc =
+            ws_even_heap.allocate_static(hidden_bytes, storage_align, "gpu_hidden")?;
+        let attn_out_alloc =
+            ws_even_heap.allocate_static(attn_out_bytes, storage_align, "gpu_attn_out")?;
+        let logits_alloc =
+            ws_even_heap.allocate_static(logits_bytes, storage_align, "gpu_logits")?;
+        resident_heaps.push(ws_even_heap);
+
+        let ws_odd_cap = qkv_bytes + gate_up_bytes;
+        let ws_odd_heap = VramHeap::new_in_budget(
+            device,
+            &ctx.budget,
+            MemoryTier::DeviceLocal,
+            ws_odd_cap,
+            "gpu_ws_odd",
+        )?;
+        static_committed_bytes += ws_odd_cap;
+        let qkv_alloc =
+            ws_odd_heap.allocate_static(qkv_bytes, storage_align, "gpu_qkv_fused")?;
+        let gate_up_alloc =
+            ws_odd_heap.allocate_static(gate_up_bytes, storage_align, "gpu_gate_up_fused")?;
+        resident_heaps.push(ws_odd_heap);
+
+        let ws_normed_cap = final_normed_bytes + dummy_bytes;
+        let ws_normed_heap = VramHeap::new_in_budget(
+            device,
+            &ctx.budget,
+            MemoryTier::DeviceLocal,
+            ws_normed_cap,
+            "gpu_ws_normed",
+        )?;
+        static_committed_bytes += ws_normed_cap;
+        let final_normed_alloc = ws_normed_heap.allocate_static(
+            final_normed_bytes,
+            storage_align,
             "gpu_final_normed",
-            MAX_GPU_BATCH * embed_dim * 4,
-            rw_usage,
-        );
-        let dummy_norm_out = create_buf(device, "gpu_dummy_norm_out", 16, rw_usage);
-        let dummy_weight_buf = upload_f32(device, queue, "gpu_dummy_w", &[1.0f32; 4]);
-        let dummy_quant_buf = create_buf(device, "gpu_dummy_q", 16, rw_usage);
-        let dummy_scale_buf = create_buf(device, "gpu_dummy_s", 16, rw_usage);
+        )?;
+        let dummy_norm_out =
+            ws_normed_heap.allocate_static(dummy_bytes, storage_align, "gpu_dummy_norm_out")?;
+        resident_heaps.push(ws_normed_heap);
 
-        let act_q_buf = create_buf(device, "gpu_act_q", MAX_GPU_BATCH * max_dim, rw_usage);
-        let act_scale_buf = create_buf(device, "gpu_act_scale", MAX_GPU_BATCH * 4, rw_usage);
-        let qkv_buf = create_buf(
+        let ws_act_q_cap = act_q_bytes + dummy_bytes;
+        let ws_act_q_heap = VramHeap::new_in_budget(
             device,
-            "gpu_qkv_fused",
-            MAX_GPU_BATCH * (q_dim + 2 * kv_dim) * 4,
-            rw_usage,
-        );
-        let attn_out_buf = create_buf(device, "gpu_attn_out", MAX_GPU_BATCH * q_dim * 4, rw_usage);
-        let gate_up_buf = create_buf(
-            device,
-            "gpu_gate_up_fused",
-            MAX_GPU_BATCH * 2 * intermediate * 4,
-            rw_usage,
-        );
+            &ctx.budget,
+            MemoryTier::DeviceLocal,
+            ws_act_q_cap,
+            "gpu_ws_act_q",
+        )?;
+        static_committed_bytes += ws_act_q_cap;
+        let act_q_alloc =
+            ws_act_q_heap.allocate_static(act_q_bytes, storage_align, "gpu_act_q")?;
+        let dummy_quant_alloc =
+            ws_act_q_heap.allocate_static(dummy_bytes, storage_align, "gpu_dummy_q")?;
+        resident_heaps.push(ws_act_q_heap);
 
-        let logits_bytes = MAX_GPU_BATCH * vocab_size * 4;
-        let logits_buf = create_buf(device, "gpu_logits", logits_bytes, rw_usage);
-        let staging_logits_buf = create_buf(
+        let ws_act_scale_cap = act_scale_bytes + dummy_bytes;
+        let ws_act_scale_heap = VramHeap::new_in_budget(
             device,
+            &ctx.budget,
+            MemoryTier::DeviceLocal,
+            ws_act_scale_cap,
+            "gpu_ws_act_scale",
+        )?;
+        static_committed_bytes += ws_act_scale_cap;
+        let act_scale_alloc =
+            ws_act_scale_heap.allocate_static(act_scale_bytes, storage_align, "gpu_act_scale")?;
+        let dummy_scale_alloc =
+            ws_act_scale_heap.allocate_static(dummy_bytes, storage_align, "gpu_dummy_s")?;
+        resident_heaps.push(ws_act_scale_heap);
+
+        let readback_heap = VramHeap::new_in_budget(
+            device,
+            &ctx.budget,
+            MemoryTier::HostReadback,
+            staging_bytes,
+            "gpu_logits_readback",
+        )?;
+        static_committed_bytes += staging_bytes;
+        let staging_logits_alloc = readback_heap.allocate_static(
+            staging_bytes,
+            COPY_BUFFER_ALIGNMENT,
             "gpu_logits_staging",
-            logits_bytes,
-            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        );
-        let step_buf = create_buf(
+        )?;
+        resident_heaps.push(readback_heap);
+
+        // Allocate dedicated `UNIFORM` slab (`step_alloc` + all static layer & output chunk params)
+        let out_chunk_est = {
+            let min_row_bytes = (embed_dim / 4).max(1);
+            let max_rows = ((max_binding_bytes / min_row_bytes).max(8)) & !7usize;
+            vocab_size.div_ceil(max_rows.max(8)).max(1)
+        };
+        let uniform_slots = 4 + blocks.len() * 14 + out_chunk_est * 4;
+        let uniforms = UniformSlabAllocator::new(
             device,
-            "gpu_step_params",
-            std::mem::size_of::<StepParams>(),
-            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            &ctx.budget,
+            uniform_align,
+            uniform_slots,
+        )?;
+        static_committed_bytes += uniforms.heap.stats().total_size;
+        let step_alloc =
+            uniforms.alloc_uninit("gpu_step_params", std::mem::size_of::<StepParams>())?;
+
+        // Pre-calculate exact aligned static `RO` weight payload so `WeightSlabAllocator` reserves exact slabs
+        let expected_weight_bytes = Self::estimate_static_weight_bytes(
+            blocks,
+            output_proj,
+            vocab_size,
+            embed_dim,
+            q_dim,
+            kv_dim,
+            intermediate,
+            head_dim,
+            max_binding_bytes,
+            storage_align,
         );
-
-        let make_norm_quant_bg = |input_b: &wgpu::Buffer,
-                                  norm_opt: Option<&RmsNorm>,
-                                  normed_out_b: &wgpu::Buffer,
-                                  q_out_b: &wgpu::Buffer,
-                                  s_out_b: &wgpu::Buffer,
-                                  dim: usize,
-                                  mode: u32,
-                                  input_stride: usize| {
-            let (w_buf_owned, eps) = match norm_opt {
-                Some(n) => (
-                    Some(upload_f32(device, queue, "norm_w", n.weight())),
-                    n.eps(),
-                ),
-                None => (None, 1e-5),
-            };
-            let p_buf = upload_uniform(
-                device,
-                queue,
-                "norm_quant_params",
-                &NormQuantParams {
-                    dim: dim as u32,
-                    mode,
-                    eps,
-                    input_stride: input_stride as u32,
-                },
-            );
-            let w_ref = w_buf_owned.as_ref().unwrap_or(&dummy_weight_buf);
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("norm_quant_bg"),
-                layout: &bgl_norm_quant,
-                entries: &[
-                    bg_entry(0, input_b),
-                    bg_entry(1, w_ref),
-                    bg_entry(2, normed_out_b),
-                    bg_entry(3, q_out_b),
-                    bg_entry(4, s_out_b),
-                    bg_entry(5, &p_buf),
-                    bg_entry(6, &step_buf),
-                ],
-            })
-        };
-
-        let make_matmul_bg =
-            |proj: &BitLinear, out_b: &wgpu::Buffer, accumulate_mode: u32, residual_scale: f32| {
-                let w_buf = upload_bytes(device, queue, "ternary_w", proj.weights().packed_data());
-                let block_scales_opt = proj
-                    .weights()
-                    .subblock64_scales_f16()
-                    .map(pack_subblock64_scales_u32);
-                let has_block_scales = u32::from(block_scales_opt.is_some());
-                let block_scales_owned = block_scales_opt.as_ref().map(|sc_u32| {
-                    upload_bytes(
-                        device,
-                        queue,
-                        "ternary_block_scales",
-                        slice_as_bytes(sc_u32),
-                    )
-                });
-                let block_scales_ref = block_scales_owned.as_ref().unwrap_or(&dummy_quant_buf);
-                let rows_u32 = proj.out_features() as u32;
-                let p_buf = upload_uniform(
-                    device,
-                    queue,
-                    "matmul_params",
-                    &MatmulParams {
-                        rows: rows_u32,
-                        cols: proj.in_features() as u32,
-                        accumulate_mode,
-                        residual_scale,
-                        has_block_scales,
-                        row_offset: 0,
-                        out_stride: rows_u32,
-                        _pad0: 0,
-                    },
-                );
-                let row_scales = vec![proj.weight_scale(); proj.out_features().div_ceil(4)];
-                let row_scales_buf = upload_f32(device, queue, "row_weight_scales", &row_scales);
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("matmul_bg"),
-                    layout: &bgl_matmul,
-                    entries: &[
-                        bg_entry(0, &w_buf),
-                        bg_entry(1, &act_q_buf),
-                        bg_entry(2, &act_scale_buf),
-                        bg_entry(3, out_b),
-                        bg_entry(4, &p_buf),
-                        bg_entry(5, &step_buf),
-                        bg_entry(6, &row_scales_buf),
-                        bg_entry(7, block_scales_ref),
-                    ],
-                })
-            };
-
-        let make_fused_matmul_bg = |projections: &[&BitLinear], out_b: &wgpu::Buffer| {
-            let (packed, row_scales, block_scales_opt, total_rows) =
-                pack_fused_projections(projections);
-            let w_buf = upload_bytes(device, queue, "fused_ternary_w", &packed);
-            let row_scales_buf = upload_f32(device, queue, "fused_row_weight_scales", &row_scales);
-            let has_block_scales = u32::from(block_scales_opt.is_some());
-            let block_scales_owned = block_scales_opt.as_ref().map(|sc_u32| {
-                upload_bytes(
-                    device,
-                    queue,
-                    "fused_ternary_block_scales",
-                    slice_as_bytes(sc_u32),
-                )
-            });
-            let block_scales_ref = block_scales_owned.as_ref().unwrap_or(&dummy_quant_buf);
-            let rows_u32 = total_rows as u32;
-            let p_buf = upload_uniform(
-                device,
-                queue,
-                "fused_matmul_params",
-                &MatmulParams {
-                    rows: rows_u32,
-                    cols: projections[0].in_features() as u32,
-                    accumulate_mode: 0,
-                    residual_scale: 1.0,
-                    has_block_scales,
-                    row_offset: 0,
-                    out_stride: rows_u32,
-                    _pad0: 0,
-                },
-            );
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("fused_matmul_bg"),
-                layout: &bgl_matmul,
-                entries: &[
-                    bg_entry(0, &w_buf),
-                    bg_entry(1, &act_q_buf),
-                    bg_entry(2, &act_scale_buf),
-                    bg_entry(3, out_b),
-                    bg_entry(4, &p_buf),
-                    bg_entry(5, &step_buf),
-                    bg_entry(6, &row_scales_buf),
-                    bg_entry(7, block_scales_ref),
-                ],
-            })
-        };
+        let mut weights = WeightSlabAllocator::new(
+            device,
+            ctx.budget.clone(),
+            storage_align,
+            expected_weight_bytes,
+        );
+        let dummy_ro_alloc = weights.upload_f32(device, queue, "gpu_dummy_ro_w", &[1.0f32; 4])?;
 
         // Upload all decoder blocks, flushing staged PCIe transfers periodically so wgpu's
         // internal staging belt does not accumulate hundreds of MBs at once.
+        let attn_scale = 1.0 / (head_dim as f32).sqrt();
         let mut layers_static = Vec::with_capacity(blocks.len());
         for (layer_idx, block) in blocks.iter().enumerate() {
             let (attn_norm, attn, ffn_norm, ffn, attn_res_scale, ffn_res_scale) =
@@ -1692,26 +1905,48 @@ impl GpuModelRunner {
             let (q_proj, k_proj, v_proj, o_proj) = attn.projections();
             let (gate_proj, up_proj, down_proj) = ffn.projections();
 
-            let attn_norm_bg = make_norm_quant_bg(
-                &hidden_buf,
+            let attn_norm_bg = Self::make_norm_quant_bg(
+                device,
+                queue,
+                &bgl_norm_quant,
+                &mut weights,
+                &uniforms,
+                &dummy_ro_alloc,
+                &step_alloc,
+                &hidden_alloc,
                 Some(attn_norm),
                 &dummy_norm_out,
-                &act_q_buf,
-                &act_scale_buf,
+                &act_q_alloc,
+                &act_scale_alloc,
                 embed_dim,
                 0,
                 embed_dim,
-            );
-            let qkv_bg = make_fused_matmul_bg(&[q_proj, k_proj, v_proj], &qkv_buf);
+            )?;
+            let qkv_bg = Self::make_fused_matmul_bg(
+                device,
+                queue,
+                &bgl_matmul,
+                &mut weights,
+                &uniforms,
+                &dummy_ro_alloc,
+                &act_q_alloc,
+                &act_scale_alloc,
+                &step_alloc,
+                &[q_proj, k_proj, v_proj],
+                &qkv_alloc,
+            )?;
 
             let (q_norm_opt, k_norm_opt) = attn.qk_norms();
             let qk_norm_bg = if q_norm_opt.is_some() || k_norm_opt.is_some() {
-                let qw_owned =
-                    q_norm_opt.map(|n| upload_f32(device, queue, "q_norm_w", n.weight()));
-                let kw_owned =
-                    k_norm_opt.map(|n| upload_f32(device, queue, "k_norm_w", n.weight()));
-                let p_buf = upload_uniform(
-                    device,
+                let qw_owned = match q_norm_opt {
+                    Some(n) => Some(weights.upload_f32(device, queue, "q_norm_w", n.weight())?),
+                    None => None,
+                };
+                let kw_owned = match k_norm_opt {
+                    Some(n) => Some(weights.upload_f32(device, queue, "k_norm_w", n.weight())?),
+                    None => None,
+                };
+                let p_alloc = uniforms.upload(
                     queue,
                     "qk_norm_params",
                     &QkNormParams {
@@ -1724,18 +1959,18 @@ impl GpuModelRunner {
                         q_eps: q_norm_opt.map_or(1e-6, |n| n.eps()),
                         k_eps: k_norm_opt.map_or(1e-6, |n| n.eps()),
                     },
-                );
-                let qw_ref = qw_owned.as_ref().unwrap_or(&dummy_weight_buf);
-                let kw_ref = kw_owned.as_ref().unwrap_or(&dummy_weight_buf);
+                )?;
+                let qw_ref = qw_owned.as_ref().unwrap_or(&dummy_ro_alloc);
+                let kw_ref = kw_owned.as_ref().unwrap_or(&dummy_ro_alloc);
                 Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("qk_norm_bg"),
                     layout: &bgl_qk_norm,
                     entries: &[
-                        bg_entry(0, &qkv_buf),
+                        bg_entry(0, &qkv_alloc),
                         bg_entry(1, qw_ref),
                         bg_entry(2, kw_ref),
-                        bg_entry(3, &p_buf),
-                        bg_entry(4, &step_buf),
+                        bg_entry(3, &p_alloc),
+                        bg_entry(4, &step_alloc),
                     ],
                 }))
             } else {
@@ -1743,36 +1978,75 @@ impl GpuModelRunner {
             };
 
             let o_prep_mode = if attn.o_sub_norm().is_some() { 0 } else { 1 };
-            let o_prep_bg = make_norm_quant_bg(
-                &attn_out_buf,
+            let o_prep_bg = Self::make_norm_quant_bg(
+                device,
+                queue,
+                &bgl_norm_quant,
+                &mut weights,
+                &uniforms,
+                &dummy_ro_alloc,
+                &step_alloc,
+                &attn_out_alloc,
                 attn.o_sub_norm(),
                 &dummy_norm_out,
-                &act_q_buf,
-                &act_scale_buf,
+                &act_q_alloc,
+                &act_scale_alloc,
                 q_dim,
                 o_prep_mode,
                 q_dim,
-            );
-            let o_bg = make_matmul_bg(o_proj, &hidden_buf, 1, attn_res_scale);
+            )?;
+            let o_bg = Self::make_matmul_bg(
+                device,
+                queue,
+                &bgl_matmul,
+                &mut weights,
+                &uniforms,
+                &dummy_ro_alloc,
+                &act_q_alloc,
+                &act_scale_alloc,
+                &step_alloc,
+                o_proj,
+                &hidden_alloc,
+                1,
+                attn_res_scale,
+            )?;
 
-            let ffn_norm_bg = make_norm_quant_bg(
-                &hidden_buf,
+            let ffn_norm_bg = Self::make_norm_quant_bg(
+                device,
+                queue,
+                &bgl_norm_quant,
+                &mut weights,
+                &uniforms,
+                &dummy_ro_alloc,
+                &step_alloc,
+                &hidden_alloc,
                 Some(ffn_norm),
                 &dummy_norm_out,
-                &act_q_buf,
-                &act_scale_buf,
+                &act_q_alloc,
+                &act_scale_alloc,
                 embed_dim,
                 0,
                 embed_dim,
-            );
-            let gate_up_bg = make_fused_matmul_bg(&[gate_proj, up_proj], &gate_up_buf);
+            )?;
+            let gate_up_bg = Self::make_fused_matmul_bg(
+                device,
+                queue,
+                &bgl_matmul,
+                &mut weights,
+                &uniforms,
+                &dummy_ro_alloc,
+                &act_q_alloc,
+                &act_scale_alloc,
+                &step_alloc,
+                &[gate_proj, up_proj],
+                &gate_up_alloc,
+            )?;
 
             let act_type = match ffn.activation() {
                 GateActivation::SiLU => 0u32,
                 GateActivation::ReLU2 => 1u32,
             };
-            let act_params_buf = upload_uniform(
-                device,
+            let act_params_alloc = uniforms.upload(
                 queue,
                 "act_params",
                 &ActParams {
@@ -1781,38 +2055,59 @@ impl GpuModelRunner {
                     _pad0: 0,
                     _pad1: 0,
                 },
-            );
+            )?;
             let act_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("act_bg"),
                 layout: &bgl_gated_act,
                 entries: &[
-                    bg_entry(0, &gate_up_buf),
-                    bg_entry(1, &act_params_buf),
-                    bg_entry(2, &step_buf),
+                    bg_entry(0, &gate_up_alloc),
+                    bg_entry(1, &act_params_alloc),
+                    bg_entry(2, &step_alloc),
                 ],
             });
 
             let down_prep_mode = if ffn.sub_norm().is_some() { 0 } else { 1 };
-            let down_prep_bg = make_norm_quant_bg(
-                &gate_up_buf,
+            let down_prep_bg = Self::make_norm_quant_bg(
+                device,
+                queue,
+                &bgl_norm_quant,
+                &mut weights,
+                &uniforms,
+                &dummy_ro_alloc,
+                &step_alloc,
+                &gate_up_alloc,
                 ffn.sub_norm(),
                 &dummy_norm_out,
-                &act_q_buf,
-                &act_scale_buf,
+                &act_q_alloc,
+                &act_scale_alloc,
                 intermediate,
                 down_prep_mode,
                 2 * intermediate,
-            );
-            let down_bg = make_matmul_bg(down_proj, &hidden_buf, 1, ffn_res_scale);
+            )?;
+            let down_bg = Self::make_matmul_bg(
+                device,
+                queue,
+                &bgl_matmul,
+                &mut weights,
+                &uniforms,
+                &dummy_ro_alloc,
+                &act_q_alloc,
+                &act_scale_alloc,
+                &step_alloc,
+                down_proj,
+                &hidden_alloc,
+                1,
+                ffn_res_scale,
+            )?;
 
             let rope = attn.rope();
-            let inv_freq_buf = upload_f32(device, queue, "rope_inv_freq", rope.inv_freq());
+            let inv_freq_alloc =
+                weights.upload_f32(device, queue, "rope_inv_freq", rope.inv_freq())?;
             let rope_layout = match rope.layout() {
                 RoPELayout::Interleaved => 0u32,
                 RoPELayout::Halved => 1u32,
             };
-            let rope_params_buf = upload_uniform(
-                device,
+            let rope_params_alloc = uniforms.upload(
                 queue,
                 "rope_params",
                 &RopeParams {
@@ -1825,7 +2120,17 @@ impl GpuModelRunner {
                     _pad1: 0,
                     _pad2: 0,
                 },
-            );
+            )?;
+            let attn_params_alloc = uniforms.upload(
+                queue,
+                "attn_params",
+                &AttnParams {
+                    n_heads: n_heads as u32,
+                    n_kv_heads: n_kv_heads as u32,
+                    head_dim: head_dim as u32,
+                    scale: attn_scale,
+                },
+            )?;
 
             layers_static.push(GpuLayerStatic {
                 attn_norm_bg,
@@ -1838,8 +2143,9 @@ impl GpuModelRunner {
                 act_bg,
                 down_prep_bg,
                 down_bg,
-                inv_freq_buf,
-                rope_params_buf,
+                inv_freq_alloc,
+                rope_params_alloc,
+                attn_params_alloc,
                 n_heads: n_heads as u32,
                 n_kv_heads: n_kv_heads as u32,
                 head_dim: head_dim as u32,
@@ -1853,31 +2159,42 @@ impl GpuModelRunner {
         // Upload output projection head (chunked ternary or chunked packed IEEE f16)
         let output_head = match output_proj {
             OutputProjection::Linear(proj) => {
-                let final_norm_quant_all_bg = make_norm_quant_bg(
-                    &hidden_buf,
+                let final_norm_quant_all_bg = Self::make_norm_quant_bg(
+                    device,
+                    queue,
+                    &bgl_norm_quant,
+                    &mut weights,
+                    &uniforms,
+                    &dummy_ro_alloc,
+                    &step_alloc,
+                    &hidden_alloc,
                     Some(final_norm),
                     &dummy_norm_out,
-                    &act_q_buf,
-                    &act_scale_buf,
+                    &act_q_alloc,
+                    &act_scale_alloc,
                     embed_dim,
                     0,
                     embed_dim,
-                );
-                let final_norm_quant_last_bg = make_norm_quant_bg(
-                    &hidden_buf,
+                )?;
+                let final_norm_quant_last_bg = Self::make_norm_quant_bg(
+                    device,
+                    queue,
+                    &bgl_norm_quant,
+                    &mut weights,
+                    &uniforms,
+                    &dummy_ro_alloc,
+                    &step_alloc,
+                    &hidden_alloc,
                     Some(final_norm),
                     &dummy_norm_out,
-                    &act_q_buf,
-                    &act_scale_buf,
+                    &act_q_alloc,
+                    &act_scale_alloc,
                     embed_dim,
                     4,
                     embed_dim,
-                );
+                )?;
 
                 let bytes_per_row = embed_dim / 4;
-                let max_binding_bytes = (device.limits().max_storage_buffer_binding_size as usize)
-                    .min(device.limits().max_buffer_size as usize)
-                    .min(F16_HEAD_MAX_CHUNK_BYTES);
                 let max_rows_per_chunk = ((max_binding_bytes / bytes_per_row).max(8)) & !7usize;
                 let max_rows_per_chunk = max_rows_per_chunk.max(8);
 
@@ -1891,29 +2208,32 @@ impl GpuModelRunner {
                     let chunk_rows = (vocab_size - row_offset).min(max_rows_per_chunk);
                     let w_slice = &packed_all
                         [row_offset * bytes_per_row..(row_offset + chunk_rows) * bytes_per_row];
-                    let w_buf = upload_bytes(device, queue, "out_ternary_w_chunk", w_slice);
+                    let w_alloc =
+                        weights.upload_bytes(device, queue, "out_ternary_w_chunk", w_slice)?;
 
                     let row_scales = vec![proj.weight_scale(); chunk_rows.div_ceil(4)];
-                    let row_scales_buf =
-                        upload_f32(device, queue, "out_row_weight_scales", &row_scales);
+                    let row_scales_alloc =
+                        weights.upload_f32(device, queue, "out_row_weight_scales", &row_scales)?;
 
-                    let chunk_bsc_owned = sub_scales_all.map(|sc| {
-                        let sc_slice =
-                            &sc[row_offset * sb_per_row..(row_offset + chunk_rows) * sb_per_row];
-                        let sc_u32 = pack_subblock64_scales_u32(sc_slice);
-                        upload_bytes(
-                            device,
-                            queue,
-                            "out_ternary_block_scales_chunk",
-                            slice_as_bytes(&sc_u32),
-                        )
-                    });
+                    let chunk_bsc_owned = match sub_scales_all {
+                        Some(sc) => {
+                            let sc_slice = &sc
+                                [row_offset * sb_per_row..(row_offset + chunk_rows) * sb_per_row];
+                            let sc_u32 = pack_subblock64_scales_u32(sc_slice);
+                            Some(weights.upload_bytes(
+                                device,
+                                queue,
+                                "out_ternary_block_scales_chunk",
+                                slice_as_bytes(&sc_u32),
+                            )?)
+                        }
+                        None => None,
+                    };
                     let has_block_scales = u32::from(chunk_bsc_owned.is_some());
-                    let chunk_bsc_ref = chunk_bsc_owned.as_ref().unwrap_or(&dummy_quant_buf);
+                    let chunk_bsc_ref = chunk_bsc_owned.as_ref().unwrap_or(&dummy_ro_alloc);
 
-                    let make_out_bg = |mode: u32| {
-                        let p_buf = upload_uniform(
-                            device,
+                    let make_out_bg = |mode: u32| -> Result<wgpu::BindGroup, vram_heap::Error> {
+                        let p_alloc = uniforms.upload(
                             queue,
                             "out_matmul_params",
                             &MatmulParams {
@@ -1926,24 +2246,24 @@ impl GpuModelRunner {
                                 out_stride: vocab_size as u32,
                                 _pad0: 0,
                             },
-                        );
-                        device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        )?;
+                        Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
                             label: Some("out_matmul_chunk_bg"),
                             layout: &bgl_matmul,
                             entries: &[
-                                bg_entry(0, &w_buf),
-                                bg_entry(1, &act_q_buf),
-                                bg_entry(2, &act_scale_buf),
-                                bg_entry(3, &logits_buf),
-                                bg_entry(4, &p_buf),
-                                bg_entry(5, &step_buf),
-                                bg_entry(6, &row_scales_buf),
+                                bg_entry(0, &w_alloc),
+                                bg_entry(1, &act_q_alloc),
+                                bg_entry(2, &act_scale_alloc),
+                                bg_entry(3, &logits_alloc),
+                                bg_entry(4, &p_alloc),
+                                bg_entry(5, &step_alloc),
+                                bg_entry(6, &row_scales_alloc),
                                 bg_entry(7, chunk_bsc_ref),
                             ],
-                        })
+                        }))
                     };
 
-                    chunks.push((chunk_rows as u32, make_out_bg(0), make_out_bg(2)));
+                    chunks.push((chunk_rows as u32, make_out_bg(0)?, make_out_bg(2)?));
                     row_offset += chunk_rows;
                 }
 
@@ -1956,75 +2276,91 @@ impl GpuModelRunner {
             OutputProjection::Float(tensor) => Self::build_f16_head_from_f32(
                 device,
                 queue,
+                &bgl_norm_quant,
                 &bgl_f16_out,
-                &make_norm_quant_bg,
-                &hidden_buf,
+                &mut weights,
+                &uniforms,
+                &dummy_ro_alloc,
+                &hidden_alloc,
                 final_norm,
-                &final_normed_buf,
-                &dummy_quant_buf,
-                &dummy_scale_buf,
-                &logits_buf,
-                &step_buf,
+                &final_normed_alloc,
+                &dummy_quant_alloc,
+                &dummy_scale_alloc,
+                &logits_alloc,
+                &step_alloc,
                 tensor.data(),
                 vocab_size,
                 embed_dim,
-            ),
+                max_binding_bytes,
+            )?,
             OutputProjection::FloatTable(table) => Self::build_f16_head_from_table(
                 device,
                 queue,
+                &bgl_norm_quant,
                 &bgl_f16_out,
-                &make_norm_quant_bg,
-                &hidden_buf,
+                &mut weights,
+                &uniforms,
+                &dummy_ro_alloc,
+                &hidden_alloc,
                 final_norm,
-                &final_normed_buf,
-                &dummy_quant_buf,
-                &dummy_scale_buf,
-                &logits_buf,
-                &step_buf,
+                &final_normed_alloc,
+                &dummy_quant_alloc,
+                &dummy_scale_alloc,
+                &logits_alloc,
+                &step_alloc,
                 table,
                 vocab_size,
                 embed_dim,
-            ),
+                max_binding_bytes,
+            )?,
             OutputProjection::TiedEmbedding => Self::build_f16_head_from_table(
                 device,
                 queue,
+                &bgl_norm_quant,
                 &bgl_f16_out,
-                &make_norm_quant_bg,
-                &hidden_buf,
+                &mut weights,
+                &uniforms,
+                &dummy_ro_alloc,
+                &hidden_alloc,
                 final_norm,
-                &final_normed_buf,
-                &dummy_quant_buf,
-                &dummy_scale_buf,
-                &logits_buf,
-                &step_buf,
+                &final_normed_alloc,
+                &dummy_quant_alloc,
+                &dummy_scale_alloc,
+                &logits_alloc,
+                &step_alloc,
                 embedding,
                 vocab_size,
                 embed_dim,
-            ),
+                max_binding_bytes,
+            )?,
         };
+
+        static_committed_bytes += weights.committed_bytes;
+        resident_heaps.push(uniforms.heap);
+        resident_heaps.extend(weights.slabs);
 
         let dynamic = Self::allocate_kv_state(
             device,
-            queue,
+            &ctx.budget,
+            storage_align,
             &bgl_rope_kv,
             &bgl_gqa_attn,
             &layers_static,
-            &qkv_buf,
-            &attn_out_buf,
-            &step_buf,
-            n_heads,
+            &qkv_alloc,
+            &attn_out_alloc,
+            &step_alloc,
             n_kv_heads,
             head_dim,
             INITIAL_GPU_MAX_SEQ,
-        );
+        )?;
 
         // Ensure all staged model weights and uniform buffers finish transferring to VRAM
         // during model initialization (reclaiming host staging memory immediately) rather
         // than deferring ~1.18 GB of PCIe uploads onto the first prompt prefill submission.
         queue.submit(std::iter::empty());
-        device.poll(wgpu::Maintain::Wait);
+        poll_device_wait(device);
 
-        Some(Self {
+        Ok(Self {
             ctx,
             embed_dim,
             q_dim,
@@ -2034,6 +2370,8 @@ impl GpuModelRunner {
             n_heads,
             n_kv_heads,
             head_dim,
+            storage_align,
+            static_committed_bytes,
             pipe_norm_quant,
             pipe_matvec,
             pipe_matmul,
@@ -2044,63 +2382,348 @@ impl GpuModelRunner {
             pipe_f16_out,
             bgl_rope_kv,
             bgl_gqa_attn,
-            hidden_buf,
-            qkv_buf,
-            attn_out_buf,
-            logits_buf,
-            staging_logits_buf,
-            step_buf,
+            hidden_alloc,
+            qkv_alloc,
+            attn_out_alloc,
+            logits_alloc,
+            staging_logits_alloc,
+            step_alloc,
             layers_static,
             output_head,
             dynamic: Mutex::new(dynamic),
+            _resident_heaps: resident_heaps,
         })
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_f16_head_from_table<F>(
+    fn estimate_static_weight_bytes(
+        blocks: &[TransformerBlock],
+        output_proj: &OutputProjection,
+        vocab_size: usize,
+        embed_dim: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        intermediate: usize,
+        head_dim: usize,
+        max_binding_bytes: usize,
+        storage_align: u64,
+    ) -> u64 {
+        let mut total = align_up(16, storage_align); // dummy_ro_alloc
+        let qkv_rows = q_dim + 2 * kv_dim;
+        let gu_rows = 2 * intermediate;
+        let n_emb_blocks = embed_dim / INTERLEAVE_WIDTH;
+
+        for block in blocks {
+            let (_, attn, _, ffn, _, _) = block.components();
+            let (q_proj, k_proj, v_proj, o_proj) = attn.projections();
+            let (gate_proj, up_proj, down_proj) = ffn.projections();
+
+            total += align_up((embed_dim * 4) as u64, storage_align); // attn_norm
+            total += align_up((qkv_rows * (embed_dim / 4)) as u64, storage_align);
+            total += align_up((qkv_rows.div_ceil(4) * 4) as u64, storage_align);
+            if q_proj.weights().has_block_scales()
+                || k_proj.weights().has_block_scales()
+                || v_proj.weights().has_block_scales()
+            {
+                total += align_up((qkv_rows * n_emb_blocks * 4) as u64, storage_align);
+            }
+
+            let (qn, kn) = attn.qk_norms();
+            if qn.is_some() {
+                total += align_up((head_dim * 4) as u64, storage_align);
+            }
+            if kn.is_some() {
+                total += align_up((head_dim * 4) as u64, storage_align);
+            }
+            if attn.o_sub_norm().is_some() {
+                total += align_up((q_dim * 4) as u64, storage_align);
+            }
+
+            total += align_up(o_proj.weights().packed_data().len() as u64, storage_align);
+            total += align_up((o_proj.out_features().div_ceil(4) * 4) as u64, storage_align);
+            if let Some(sc) = o_proj.weights().subblock64_scales_f16() {
+                total += align_up((sc.len() * 2) as u64, storage_align);
+            }
+
+            total += align_up((embed_dim * 4) as u64, storage_align); // ffn_norm
+            total += align_up((gu_rows * (embed_dim / 4)) as u64, storage_align);
+            total += align_up((gu_rows.div_ceil(4) * 4) as u64, storage_align);
+            if gate_proj.weights().has_block_scales() || up_proj.weights().has_block_scales() {
+                total += align_up((gu_rows * n_emb_blocks * 4) as u64, storage_align);
+            }
+
+            if ffn.sub_norm().is_some() {
+                total += align_up((intermediate * 4) as u64, storage_align);
+            }
+
+            total += align_up(down_proj.weights().packed_data().len() as u64, storage_align);
+            total += align_up(
+                (down_proj.out_features().div_ceil(4) * 4) as u64,
+                storage_align,
+            );
+            if let Some(sc) = down_proj.weights().subblock64_scales_f16() {
+                total += align_up((sc.len() * 2) as u64, storage_align);
+            }
+
+            total += align_up((attn.rope().inv_freq().len() * 4) as u64, storage_align);
+        }
+
+        // Output head (`final_norm` × 2 + chunks)
+        total += 2 * align_up((embed_dim * 4) as u64, storage_align);
+        match output_proj {
+            OutputProjection::Linear(proj) => {
+                let bytes_per_row = embed_dim / 4;
+                let max_rows_per_chunk = ((max_binding_bytes / bytes_per_row).max(8)) & !7usize;
+                let max_rows_per_chunk = max_rows_per_chunk.max(8);
+                let mut row_offset = 0usize;
+                while row_offset < vocab_size {
+                    let chunk_rows = (vocab_size - row_offset).min(max_rows_per_chunk);
+                    total += align_up((chunk_rows * bytes_per_row) as u64, storage_align);
+                    total += align_up((chunk_rows.div_ceil(4) * 4) as u64, storage_align);
+                    if proj.weights().has_block_scales() {
+                        total += align_up((chunk_rows * n_emb_blocks * 4) as u64, storage_align);
+                    }
+                    row_offset += chunk_rows;
+                }
+            }
+            OutputProjection::Float(_)
+            | OutputProjection::FloatTable(_)
+            | OutputProjection::TiedEmbedding => {
+                let bytes_per_row = embed_dim * 2;
+                let max_rows_per_chunk = (max_binding_bytes / bytes_per_row).max(1) & !7usize;
+                let max_rows_per_chunk = max_rows_per_chunk.max(8);
+                let mut row_offset = 0usize;
+                while row_offset < vocab_size {
+                    let chunk_rows = (vocab_size - row_offset).min(max_rows_per_chunk);
+                    total += align_up((chunk_rows * bytes_per_row) as u64, storage_align);
+                    row_offset += chunk_rows;
+                }
+            }
+        }
+
+        total + 64 * 1024
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_norm_quant_bg(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        bgl_norm_quant: &wgpu::BindGroupLayout,
+        weights: &mut WeightSlabAllocator,
+        uniforms: &UniformSlabAllocator,
+        dummy_ro_alloc: &VramAllocation,
+        step_alloc: &VramAllocation,
+        input_b: &VramAllocation,
+        norm_opt: Option<&RmsNorm>,
+        normed_out_b: &VramAllocation,
+        q_out_b: &VramAllocation,
+        s_out_b: &VramAllocation,
+        dim: usize,
+        mode: u32,
+        input_stride: usize,
+    ) -> Result<wgpu::BindGroup, vram_heap::Error> {
+        let (w_alloc_owned, eps) = match norm_opt {
+            Some(n) => (
+                Some(weights.upload_f32(device, queue, "norm_w", n.weight())?),
+                n.eps(),
+            ),
+            None => (None, 1e-5),
+        };
+        let p_alloc = uniforms.upload(
+            queue,
+            "norm_quant_params",
+            &NormQuantParams {
+                dim: dim as u32,
+                mode,
+                eps,
+                input_stride: input_stride as u32,
+            },
+        )?;
+        let w_ref = w_alloc_owned.as_ref().unwrap_or(dummy_ro_alloc);
+        Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("norm_quant_bg"),
+            layout: bgl_norm_quant,
+            entries: &[
+                bg_entry(0, input_b),
+                bg_entry(1, w_ref),
+                bg_entry(2, normed_out_b),
+                bg_entry(3, q_out_b),
+                bg_entry(4, s_out_b),
+                bg_entry(5, &p_alloc),
+                bg_entry(6, step_alloc),
+            ],
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_matmul_bg(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bgl_matmul: &wgpu::BindGroupLayout,
+        weights: &mut WeightSlabAllocator,
+        uniforms: &UniformSlabAllocator,
+        dummy_ro_alloc: &VramAllocation,
+        act_q_alloc: &VramAllocation,
+        act_scale_alloc: &VramAllocation,
+        step_alloc: &VramAllocation,
+        proj: &BitLinear,
+        out_b: &VramAllocation,
+        accumulate_mode: u32,
+        residual_scale: f32,
+    ) -> Result<wgpu::BindGroup, vram_heap::Error> {
+        let w_alloc =
+            weights.upload_bytes(device, queue, "ternary_w", proj.weights().packed_data())?;
+        let block_scales_opt = proj
+            .weights()
+            .subblock64_scales_f16()
+            .map(pack_subblock64_scales_u32);
+        let has_block_scales = u32::from(block_scales_opt.is_some());
+        let block_scales_owned = match block_scales_opt {
+            Some(ref sc_u32) => Some(weights.upload_bytes(
+                device,
+                queue,
+                "ternary_block_scales",
+                slice_as_bytes(sc_u32),
+            )?),
+            None => None,
+        };
+        let block_scales_ref = block_scales_owned.as_ref().unwrap_or(dummy_ro_alloc);
+        let rows_u32 = proj.out_features() as u32;
+        let p_alloc = uniforms.upload(
+            queue,
+            "matmul_params",
+            &MatmulParams {
+                rows: rows_u32,
+                cols: proj.in_features() as u32,
+                accumulate_mode,
+                residual_scale,
+                has_block_scales,
+                row_offset: 0,
+                out_stride: rows_u32,
+                _pad0: 0,
+            },
+        )?;
+        let row_scales = vec![proj.weight_scale(); proj.out_features().div_ceil(4)];
+        let row_scales_alloc =
+            weights.upload_f32(device, queue, "row_weight_scales", &row_scales)?;
+        Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("matmul_bg"),
+            layout: bgl_matmul,
+            entries: &[
+                bg_entry(0, &w_alloc),
+                bg_entry(1, act_q_alloc),
+                bg_entry(2, act_scale_alloc),
+                bg_entry(3, out_b),
+                bg_entry(4, &p_alloc),
+                bg_entry(5, step_alloc),
+                bg_entry(6, &row_scales_alloc),
+                bg_entry(7, block_scales_ref),
+            ],
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_fused_matmul_bg(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bgl_matmul: &wgpu::BindGroupLayout,
+        weights: &mut WeightSlabAllocator,
+        uniforms: &UniformSlabAllocator,
+        dummy_ro_alloc: &VramAllocation,
+        act_q_alloc: &VramAllocation,
+        act_scale_alloc: &VramAllocation,
+        step_alloc: &VramAllocation,
+        projections: &[&BitLinear],
+        out_b: &VramAllocation,
+    ) -> Result<wgpu::BindGroup, vram_heap::Error> {
+        let (packed, row_scales, block_scales_opt, total_rows) =
+            pack_fused_projections(projections);
+        let w_alloc = weights.upload_bytes(device, queue, "fused_ternary_w", &packed)?;
+        let row_scales_alloc =
+            weights.upload_f32(device, queue, "fused_row_weight_scales", &row_scales)?;
+        let has_block_scales = u32::from(block_scales_opt.is_some());
+        let block_scales_owned = match block_scales_opt {
+            Some(ref sc_u32) => Some(weights.upload_bytes(
+                device,
+                queue,
+                "fused_ternary_block_scales",
+                slice_as_bytes(sc_u32),
+            )?),
+            None => None,
+        };
+        let block_scales_ref = block_scales_owned.as_ref().unwrap_or(dummy_ro_alloc);
+        let rows_u32 = total_rows as u32;
+        let p_alloc = uniforms.upload(
+            queue,
+            "fused_matmul_params",
+            &MatmulParams {
+                rows: rows_u32,
+                cols: projections[0].in_features() as u32,
+                accumulate_mode: 0,
+                residual_scale: 1.0,
+                has_block_scales,
+                row_offset: 0,
+                out_stride: rows_u32,
+                _pad0: 0,
+            },
+        )?;
+        Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fused_matmul_bg"),
+            layout: bgl_matmul,
+            entries: &[
+                bg_entry(0, &w_alloc),
+                bg_entry(1, act_q_alloc),
+                bg_entry(2, act_scale_alloc),
+                bg_entry(3, out_b),
+                bg_entry(4, &p_alloc),
+                bg_entry(5, step_alloc),
+                bg_entry(6, &row_scales_alloc),
+                bg_entry(7, block_scales_ref),
+            ],
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_f16_head_from_table(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bgl_norm_quant: &wgpu::BindGroupLayout,
         bgl_f16_out: &wgpu::BindGroupLayout,
-        make_norm_quant_bg: &F,
-        hidden_buf: &wgpu::Buffer,
+        weights: &mut WeightSlabAllocator,
+        uniforms: &UniformSlabAllocator,
+        dummy_ro_alloc: &VramAllocation,
+        hidden_alloc: &VramAllocation,
         final_norm: &RmsNorm,
-        final_normed_buf: &wgpu::Buffer,
-        dummy_quant_buf: &wgpu::Buffer,
-        dummy_scale_buf: &wgpu::Buffer,
-        logits_buf: &wgpu::Buffer,
-        step_buf: &wgpu::Buffer,
+        final_normed_alloc: &VramAllocation,
+        dummy_quant_alloc: &VramAllocation,
+        dummy_scale_alloc: &VramAllocation,
+        logits_alloc: &VramAllocation,
+        step_alloc: &VramAllocation,
         table: &EmbeddingTable,
         vocab_size: usize,
         embed_dim: usize,
-    ) -> GpuOutputHead
-    where
-        F: Fn(
-            &wgpu::Buffer,
-            Option<&RmsNorm>,
-            &wgpu::Buffer,
-            &wgpu::Buffer,
-            &wgpu::Buffer,
-            usize,
-            u32,
-            usize,
-        ) -> wgpu::BindGroup,
-    {
+        max_binding_bytes: usize,
+    ) -> Result<GpuOutputHead, vram_heap::Error> {
         if let Some(weights_f16) = table.as_f16_slice() {
             return Self::build_f16_head_from_f16(
                 device,
                 queue,
+                bgl_norm_quant,
                 bgl_f16_out,
-                make_norm_quant_bg,
-                hidden_buf,
+                weights,
+                uniforms,
+                dummy_ro_alloc,
+                hidden_alloc,
                 final_norm,
-                final_normed_buf,
-                dummy_quant_buf,
-                dummy_scale_buf,
-                logits_buf,
-                step_buf,
+                final_normed_alloc,
+                dummy_quant_alloc,
+                dummy_scale_alloc,
+                logits_alloc,
+                step_alloc,
                 weights_f16,
                 vocab_size,
                 embed_dim,
+                max_binding_bytes,
             );
         }
 
@@ -2110,80 +2733,87 @@ impl GpuModelRunner {
         Self::build_f16_head_from_f32(
             device,
             queue,
+            bgl_norm_quant,
             bgl_f16_out,
-            make_norm_quant_bg,
-            hidden_buf,
+            weights,
+            uniforms,
+            dummy_ro_alloc,
+            hidden_alloc,
             final_norm,
-            final_normed_buf,
-            dummy_quant_buf,
-            dummy_scale_buf,
-            logits_buf,
-            step_buf,
+            final_normed_alloc,
+            dummy_quant_alloc,
+            dummy_scale_alloc,
+            logits_alloc,
+            step_alloc,
             weights_f32,
             vocab_size,
             embed_dim,
+            max_binding_bytes,
         )
     }
 
-    /// Upload pre-packed IEEE 754 `f16` (`u16`) vocabulary weights directly to VRAM chunks
+    /// Upload pre-packed IEEE 754 `f16` (`u16`) vocabulary weights directly to `vram-heap` slabs
     /// without materializing a temporary `f32` or repacked `Vec<u32>` table on little-endian hosts.
     #[allow(clippy::too_many_arguments)]
-    fn build_f16_head_from_f16<F>(
+    fn build_f16_head_from_f16(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        bgl_norm_quant: &wgpu::BindGroupLayout,
         bgl_f16_out: &wgpu::BindGroupLayout,
-        make_norm_quant_bg: &F,
-        hidden_buf: &wgpu::Buffer,
+        weights: &mut WeightSlabAllocator,
+        uniforms: &UniformSlabAllocator,
+        dummy_ro_alloc: &VramAllocation,
+        hidden_alloc: &VramAllocation,
         final_norm: &RmsNorm,
-        final_normed_buf: &wgpu::Buffer,
-        dummy_quant_buf: &wgpu::Buffer,
-        dummy_scale_buf: &wgpu::Buffer,
-        logits_buf: &wgpu::Buffer,
-        step_buf: &wgpu::Buffer,
+        final_normed_alloc: &VramAllocation,
+        dummy_quant_alloc: &VramAllocation,
+        dummy_scale_alloc: &VramAllocation,
+        logits_alloc: &VramAllocation,
+        step_alloc: &VramAllocation,
         weights_f16: &[u16],
         vocab_size: usize,
         embed_dim: usize,
-    ) -> GpuOutputHead
-    where
-        F: Fn(
-            &wgpu::Buffer,
-            Option<&RmsNorm>,
-            &wgpu::Buffer,
-            &wgpu::Buffer,
-            &wgpu::Buffer,
-            usize,
-            u32,
-            usize,
-        ) -> wgpu::BindGroup,
-    {
+        max_binding_bytes: usize,
+    ) -> Result<GpuOutputHead, vram_heap::Error> {
         assert!(embed_dim.is_multiple_of(2));
         assert_eq!(weights_f16.len(), vocab_size * embed_dim);
 
-        let final_norm_all_bg = make_norm_quant_bg(
-            hidden_buf,
+        let final_norm_all_bg = Self::make_norm_quant_bg(
+            device,
+            queue,
+            bgl_norm_quant,
+            weights,
+            uniforms,
+            dummy_ro_alloc,
+            step_alloc,
+            hidden_alloc,
             Some(final_norm),
-            final_normed_buf,
-            dummy_quant_buf,
-            dummy_scale_buf,
+            final_normed_alloc,
+            dummy_quant_alloc,
+            dummy_scale_alloc,
             embed_dim,
             2,
             embed_dim,
-        );
-        let final_norm_last_bg = make_norm_quant_bg(
-            hidden_buf,
+        )?;
+        let final_norm_last_bg = Self::make_norm_quant_bg(
+            device,
+            queue,
+            bgl_norm_quant,
+            weights,
+            uniforms,
+            dummy_ro_alloc,
+            step_alloc,
+            hidden_alloc,
             Some(final_norm),
-            final_normed_buf,
-            dummy_quant_buf,
-            dummy_scale_buf,
+            final_normed_alloc,
+            dummy_quant_alloc,
+            dummy_scale_alloc,
             embed_dim,
             3,
             embed_dim,
-        );
+        )?;
 
         let bytes_per_row = embed_dim * 2;
-        let max_binding_bytes = (device.limits().max_storage_buffer_binding_size as usize)
-            .min(device.limits().max_buffer_size as usize)
-            .min(F16_HEAD_MAX_CHUNK_BYTES);
         let max_rows_per_chunk = (max_binding_bytes / bytes_per_row).max(1) & !7usize;
         let max_rows_per_chunk = max_rows_per_chunk.max(8);
 
@@ -2195,24 +2825,24 @@ impl GpuModelRunner {
                 &weights_f16[row_offset * embed_dim..(row_offset + chunk_rows) * embed_dim];
 
             #[cfg(target_endian = "little")]
-            let w_buf = upload_bytes(device, queue, "f16_vocab_chunk", slice_as_bytes(slice_u16));
+            let w_alloc =
+                weights.upload_bytes(device, queue, "f16_vocab_chunk", slice_as_bytes(slice_u16))?;
 
             #[cfg(not(target_endian = "little"))]
-            let w_buf = {
+            let w_alloc = {
                 let packed_chunk: Vec<u32> = slice_u16
                     .chunks_exact(2)
                     .map(|pair| (pair[0] as u32) | ((pair[1] as u32) << 16))
                     .collect();
-                upload_bytes(
+                weights.upload_bytes(
                     device,
                     queue,
                     "f16_vocab_chunk",
                     slice_as_bytes(&packed_chunk),
-                )
+                )?
             };
 
-            let p_buf = upload_uniform(
-                device,
+            let p_alloc = uniforms.upload(
                 queue,
                 "f16_proj_params",
                 &F16ProjParams {
@@ -2221,16 +2851,16 @@ impl GpuModelRunner {
                     total_vocab: vocab_size as u32,
                     embed_dim: embed_dim as u32,
                 },
-            );
+            )?;
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("f16_out_bg"),
                 layout: bgl_f16_out,
                 entries: &[
-                    bg_entry(0, &w_buf),
-                    bg_entry(1, final_normed_buf),
-                    bg_entry(2, logits_buf),
-                    bg_entry(3, &p_buf),
-                    bg_entry(4, step_buf),
+                    bg_entry(0, &w_alloc),
+                    bg_entry(1, final_normed_alloc),
+                    bg_entry(2, logits_alloc),
+                    bg_entry(3, &p_alloc),
+                    bg_entry(4, step_alloc),
                 ],
             });
             chunks.push((chunk_rows as u32, bg));
@@ -2238,70 +2868,73 @@ impl GpuModelRunner {
             row_offset += chunk_rows;
         }
 
-        GpuOutputHead::F16Chunks {
+        Ok(GpuOutputHead::F16Chunks {
             final_norm_all_bg,
             final_norm_last_bg,
             chunks,
-        }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_f16_head_from_f32<F>(
+    fn build_f16_head_from_f32(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        bgl_norm_quant: &wgpu::BindGroupLayout,
         bgl_f16_out: &wgpu::BindGroupLayout,
-        make_norm_quant_bg: &F,
-        hidden_buf: &wgpu::Buffer,
+        weights: &mut WeightSlabAllocator,
+        uniforms: &UniformSlabAllocator,
+        dummy_ro_alloc: &VramAllocation,
+        hidden_alloc: &VramAllocation,
         final_norm: &RmsNorm,
-        final_normed_buf: &wgpu::Buffer,
-        dummy_quant_buf: &wgpu::Buffer,
-        dummy_scale_buf: &wgpu::Buffer,
-        logits_buf: &wgpu::Buffer,
-        step_buf: &wgpu::Buffer,
+        final_normed_alloc: &VramAllocation,
+        dummy_quant_alloc: &VramAllocation,
+        dummy_scale_alloc: &VramAllocation,
+        logits_alloc: &VramAllocation,
+        step_alloc: &VramAllocation,
         weights_f32: &[f32],
         vocab_size: usize,
         embed_dim: usize,
-    ) -> GpuOutputHead
-    where
-        F: Fn(
-            &wgpu::Buffer,
-            Option<&RmsNorm>,
-            &wgpu::Buffer,
-            &wgpu::Buffer,
-            &wgpu::Buffer,
-            usize,
-            u32,
-            usize,
-        ) -> wgpu::BindGroup,
-    {
-        let final_norm_all_bg = make_norm_quant_bg(
-            hidden_buf,
+        max_binding_bytes: usize,
+    ) -> Result<GpuOutputHead, vram_heap::Error> {
+        let final_norm_all_bg = Self::make_norm_quant_bg(
+            device,
+            queue,
+            bgl_norm_quant,
+            weights,
+            uniforms,
+            dummy_ro_alloc,
+            step_alloc,
+            hidden_alloc,
             Some(final_norm),
-            final_normed_buf,
-            dummy_quant_buf,
-            dummy_scale_buf,
+            final_normed_alloc,
+            dummy_quant_alloc,
+            dummy_scale_alloc,
             embed_dim,
             2,
             embed_dim,
-        );
-        let final_norm_last_bg = make_norm_quant_bg(
-            hidden_buf,
+        )?;
+        let final_norm_last_bg = Self::make_norm_quant_bg(
+            device,
+            queue,
+            bgl_norm_quant,
+            weights,
+            uniforms,
+            dummy_ro_alloc,
+            step_alloc,
+            hidden_alloc,
             Some(final_norm),
-            final_normed_buf,
-            dummy_quant_buf,
-            dummy_scale_buf,
+            final_normed_alloc,
+            dummy_quant_alloc,
+            dummy_scale_alloc,
             embed_dim,
             3,
             embed_dim,
-        );
+        )?;
 
         let packed_u32 = pack_f32_matrix_to_f16_u32(weights_f32, vocab_size, embed_dim);
         let half_cols = embed_dim / 2;
         let bytes_per_row = half_cols * 4;
 
-        let max_binding_bytes = (device.limits().max_storage_buffer_binding_size as usize)
-            .min(device.limits().max_buffer_size as usize)
-            .min(F16_HEAD_MAX_CHUNK_BYTES);
         let max_rows_per_chunk = (max_binding_bytes / bytes_per_row).max(1) & !7usize;
         let max_rows_per_chunk = max_rows_per_chunk.max(8);
 
@@ -2311,9 +2944,9 @@ impl GpuModelRunner {
             let chunk_rows = (vocab_size - row_offset).min(max_rows_per_chunk);
             let slice_u32 =
                 &packed_u32[row_offset * half_cols..(row_offset + chunk_rows) * half_cols];
-            let w_buf = upload_bytes(device, queue, "f16_vocab_chunk", slice_as_bytes(slice_u32));
-            let p_buf = upload_uniform(
-                device,
+            let w_alloc =
+                weights.upload_bytes(device, queue, "f16_vocab_chunk", slice_as_bytes(slice_u32))?;
+            let p_alloc = uniforms.upload(
                 queue,
                 "f16_proj_params",
                 &F16ProjParams {
@@ -2322,107 +2955,150 @@ impl GpuModelRunner {
                     total_vocab: vocab_size as u32,
                     embed_dim: embed_dim as u32,
                 },
-            );
+            )?;
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("f16_out_bg"),
                 layout: bgl_f16_out,
                 entries: &[
-                    bg_entry(0, &w_buf),
-                    bg_entry(1, final_normed_buf),
-                    bg_entry(2, logits_buf),
-                    bg_entry(3, &p_buf),
-                    bg_entry(4, step_buf),
+                    bg_entry(0, &w_alloc),
+                    bg_entry(1, final_normed_alloc),
+                    bg_entry(2, logits_alloc),
+                    bg_entry(3, &p_alloc),
+                    bg_entry(4, step_alloc),
                 ],
             });
             chunks.push((chunk_rows as u32, bg));
             row_offset += chunk_rows;
         }
 
-        GpuOutputHead::F16Chunks {
+        Ok(GpuOutputHead::F16Chunks {
             final_norm_all_bg,
             final_norm_last_bg,
             chunks,
+        })
+    }
+
+    fn allocate_kv_role_slabs(
+        device: &wgpu::Device,
+        budget: &Arc<DeviceBudget>,
+        n_layers: usize,
+        layer_kv_bytes: u64,
+        storage_align: u64,
+        role_label: &str,
+    ) -> Result<KvRoleSlabs, vram_heap::Error> {
+        let max_buf = device.limits().max_buffer_size;
+        let layers_per_slab = ((max_buf / layer_kv_bytes.max(1)) as usize).max(1);
+        let mut allocs = Vec::with_capacity(n_layers);
+        let mut heaps = Vec::new();
+        let mut committed = 0u64;
+        let mut idx = 0usize;
+        while idx < n_layers {
+            let count = (n_layers - idx).min(layers_per_slab);
+            let slab_cap = layer_kv_bytes * (count as u64);
+            let heap = VramHeap::new_in_budget(
+                device,
+                budget,
+                MemoryTier::DeviceLocal,
+                slab_cap,
+                role_label,
+            )?;
+            committed += slab_cap;
+            for _ in 0..count {
+                let a = heap.allocate_static(layer_kv_bytes, storage_align, role_label)?;
+                allocs.push(a);
+            }
+            heaps.push(heap);
+            idx += count;
         }
+        Ok((allocs, heaps, committed))
     }
 
     #[allow(clippy::too_many_arguments)]
     fn allocate_kv_state(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        budget: &Arc<DeviceBudget>,
+        storage_align: u64,
         bgl_rope_kv: &wgpu::BindGroupLayout,
         bgl_gqa_attn: &wgpu::BindGroupLayout,
         layers_static: &[GpuLayerStatic],
-        qkv_buf: &wgpu::Buffer,
-        attn_out_buf: &wgpu::Buffer,
-        step_buf: &wgpu::Buffer,
-        _n_heads: usize,
+        qkv_alloc: &VramAllocation,
+        attn_out_alloc: &VramAllocation,
+        step_alloc: &VramAllocation,
         n_kv_heads: usize,
         head_dim: usize,
         max_seq_len: usize,
-    ) -> GpuDynamicState {
+    ) -> Result<GpuDynamicState, vram_heap::Error> {
         let kv_dim = n_kv_heads * head_dim;
         // Packed IEEE `f16` KV cache (`2` bytes per element = `kv_dim * 2` bytes per position).
-        let kv_bytes_per_layer = max_seq_len * kv_dim * 2;
-        let rw_usage = wgpu::BufferUsages::STORAGE
-            | wgpu::BufferUsages::COPY_DST
-            | wgpu::BufferUsages::COPY_SRC;
-        let scale = 1.0 / (head_dim as f32).sqrt();
+        let layer_kv_bytes = align_up((max_seq_len * kv_dim * 2) as u64, storage_align);
+        let n_layers = layers_static.len();
 
-        let mut layer_kv = Vec::with_capacity(layers_static.len());
-        for ls in layers_static {
-            let k_cache_buf = create_buf(device, "gpu_k_cache_f16", kv_bytes_per_layer, rw_usage);
-            let v_cache_buf = create_buf(device, "gpu_v_cache_f16", kv_bytes_per_layer, rw_usage);
+        // Separate `K` and `V` `VramHeap` lanes so `SHADER_ROPE_KV` binds `k_cache` (RW) and
+        // `v_cache` (RW) on distinct backing `wgpu::Buffer`s.
+        let (k_allocs, mut kv_heaps, k_committed) = Self::allocate_kv_role_slabs(
+            device,
+            budget,
+            n_layers,
+            layer_kv_bytes,
+            storage_align,
+            "gpu_k_cache_f16",
+        )?;
+        let (v_allocs, v_heaps, v_committed) = Self::allocate_kv_role_slabs(
+            device,
+            budget,
+            n_layers,
+            layer_kv_bytes,
+            storage_align,
+            "gpu_v_cache_f16",
+        )?;
+        kv_heaps.extend(v_heaps);
 
+        let mut layer_kv = Vec::with_capacity(n_layers);
+        for ((ls, k_cache_alloc), v_cache_alloc) in layers_static
+            .iter()
+            .zip(k_allocs.into_iter())
+            .zip(v_allocs.into_iter())
+        {
             let rope_kv_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("rope_kv_bg"),
                 layout: bgl_rope_kv,
                 entries: &[
-                    bg_entry(0, qkv_buf),
-                    bg_entry(1, &ls.inv_freq_buf),
-                    bg_entry(2, &k_cache_buf),
-                    bg_entry(3, &v_cache_buf),
-                    bg_entry(4, &ls.rope_params_buf),
-                    bg_entry(5, step_buf),
+                    bg_entry(0, qkv_alloc),
+                    bg_entry(1, &ls.inv_freq_alloc),
+                    bg_entry(2, &k_cache_alloc),
+                    bg_entry(3, &v_cache_alloc),
+                    bg_entry(4, &ls.rope_params_alloc),
+                    bg_entry(5, step_alloc),
                 ],
             });
-
-            let attn_params_buf = upload_uniform(
-                device,
-                queue,
-                "attn_params",
-                &AttnParams {
-                    n_heads: ls.n_heads,
-                    n_kv_heads: ls.n_kv_heads,
-                    head_dim: ls.head_dim,
-                    scale,
-                },
-            );
 
             let gqa_attn_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("gqa_attn_bg"),
                 layout: bgl_gqa_attn,
                 entries: &[
-                    bg_entry(0, qkv_buf),
-                    bg_entry(1, &k_cache_buf),
-                    bg_entry(2, &v_cache_buf),
-                    bg_entry(3, attn_out_buf),
-                    bg_entry(4, &attn_params_buf),
-                    bg_entry(5, step_buf),
+                    bg_entry(0, qkv_alloc),
+                    bg_entry(1, &k_cache_alloc),
+                    bg_entry(2, &v_cache_alloc),
+                    bg_entry(3, attn_out_alloc),
+                    bg_entry(4, &ls.attn_params_alloc),
+                    bg_entry(5, step_alloc),
                 ],
             });
 
             layer_kv.push(GpuLayerKvState {
-                k_cache_buf,
-                v_cache_buf,
+                k_cache_alloc,
+                v_cache_alloc,
                 rope_kv_bg,
                 gqa_attn_bg,
             });
         }
 
-        GpuDynamicState {
+        Ok(GpuDynamicState {
             max_seq_len,
+            committed_bytes: k_committed + v_committed,
             layer_kv,
-        }
+            _kv_heaps: kv_heaps,
+        })
     }
 
     fn ensure_kv_capacity(
@@ -2435,70 +3111,152 @@ impl GpuModelRunner {
         if needed_len <= dyn_state.max_seq_len {
             return;
         }
-        let target_max = needed_len
+        let device = &self.ctx.device;
+        let queue = &self.ctx.queue;
+        let n_layers = self.layers_static.len();
+        let n_layers_u64 = n_layers as u64;
+
+        let kv_total_for = |seq: usize| -> u64 {
+            2 * n_layers_u64 * align_up((seq * self.kv_dim * 2) as u64, self.storage_align)
+        };
+
+        let available_for_kv = self.ctx.budget.remaining() + dyn_state.committed_bytes;
+        let mut target_max = needed_len
             .next_power_of_two()
             .max(INITIAL_GPU_MAX_SEQ)
             .min(max_cap_hint.max(needed_len));
-        let device = &self.ctx.device;
-        let queue = &self.ctx.queue;
-        let copy_bytes = (keep_len * self.kv_dim * 2) as u64;
-        let rw_usage = wgpu::BufferUsages::STORAGE
-            | wgpu::BufferUsages::COPY_DST
-            | wgpu::BufferUsages::COPY_SRC;
+        if kv_total_for(target_max) > available_for_kv && kv_total_for(needed_len) <= available_for_kv
+        {
+            let mut lo = needed_len;
+            let mut hi = target_max;
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                if kv_total_for(mid) <= available_for_kv {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            target_max = lo;
+        }
+
+        let copy_bytes = ((keep_len * self.kv_dim * 2) as u64)
+            .div_ceil(COPY_BUFFER_ALIGNMENT)
+            * COPY_BUFFER_ALIGNMENT;
 
         // Avoid holding old + new full-size KV caches in VRAM simultaneously (preventing WDDM
-        // PCIe shared-memory paging on 8 GiB cards): save only the active `[0..keep_len)` prefix
-        // (if any), release the old KV buffers and poll `Maintain::Wait`, then allocate `new_state`.
-        let saved_prefix: Vec<(wgpu::Buffer, wgpu::Buffer)> = if keep_len > 0 {
-            let mut backups = Vec::with_capacity(dyn_state.layer_kv.len());
-            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("kv_prefix_backup"),
-            });
-            for old_kv in &dyn_state.layer_kv {
-                let kb = create_buf(device, "kv_k_prefix_tmp", copy_bytes as usize, rw_usage);
-                let vb = create_buf(device, "kv_v_prefix_tmp", copy_bytes as usize, rw_usage);
-                enc.copy_buffer_to_buffer(&old_kv.k_cache_buf, 0, &kb, 0, copy_bytes);
-                enc.copy_buffer_to_buffer(&old_kv.v_cache_buf, 0, &vb, 0, copy_bytes);
-                backups.push((kb, vb));
-            }
-            queue.submit(Some(enc.finish()));
-            device.poll(wgpu::Maintain::Wait);
-            backups
-        } else {
-            Vec::new()
-        };
+        // PCIe shared-memory paging on 8 GiB cards) and avoid `wgpu` 29 `SameSourceDestinationBuffer`
+        // by copying the active `[0..keep_len)` prefix into a distinct temporary `VramHeap` lane,
+        // waiting for the GPU copy, dropping old KV heaps (returning their reservation to
+        // `DeviceBudget`), and then allocating the grown KV heaps.
+        let saved_prefix: Option<SavedKvPrefix> =
+            if keep_len > 0 && copy_bytes > 0 {
+                let slot_bytes = align_up(copy_bytes, COPY_BUFFER_ALIGNMENT.max(16));
+                let backup_cap = slot_bytes * 2 * n_layers_u64;
+                let backup_heap = match VramHeap::new_in_budget(
+                    device,
+                    &self.ctx.budget,
+                    MemoryTier::DeviceLocal,
+                    backup_cap,
+                    "kv_prefix_backup",
+                ) {
+                    Ok(h) => h,
+                    Err(vram_heap::Error::BudgetExceeded { .. }) => VramHeap::new(
+                        device,
+                        MemoryTier::DeviceLocal,
+                        backup_cap,
+                        "kv_prefix_backup",
+                    )
+                    .expect("failed to allocate temporary KV prefix backup buffer"),
+                    Err(e) => panic!("failed to allocate temporary KV prefix backup heap: {e}"),
+                };
 
+                let mut backups = Vec::with_capacity(n_layers);
+                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("kv_prefix_backup"),
+                });
+                for old_kv in &dyn_state.layer_kv {
+                    let kb = backup_heap
+                        .allocate_static(slot_bytes, COPY_BUFFER_ALIGNMENT, "kv_k_prefix_tmp")
+                        .expect("backup_heap sized for all layer K prefixes");
+                    let vb = backup_heap
+                        .allocate_static(slot_bytes, COPY_BUFFER_ALIGNMENT, "kv_v_prefix_tmp")
+                        .expect("backup_heap sized for all layer V prefixes");
+                    enc.copy_buffer_to_buffer(
+                        old_kv.k_cache_alloc.buffer(),
+                        old_kv.k_cache_alloc.offset(),
+                        kb.buffer(),
+                        kb.offset(),
+                        copy_bytes,
+                    );
+                    enc.copy_buffer_to_buffer(
+                        old_kv.v_cache_alloc.buffer(),
+                        old_kv.v_cache_alloc.offset(),
+                        vb.buffer(),
+                        vb.offset(),
+                        copy_bytes,
+                    );
+                    backups.push((kb, vb));
+                }
+                queue.submit(Some(enc.finish()));
+                poll_device_wait(device);
+                Some((backups, backup_heap))
+            } else {
+                None
+            };
+
+        // Release old KV allocations & backing heaps back to `DeviceBudget` after GPU copy completes.
         dyn_state.layer_kv.clear();
-        device.poll(wgpu::Maintain::Wait);
+        dyn_state._kv_heaps.clear();
+        dyn_state.committed_bytes = 0;
+        poll_device_wait(device);
 
         let new_state = Self::allocate_kv_state(
             device,
-            queue,
+            &self.ctx.budget,
+            self.storage_align,
             &self.bgl_rope_kv,
             &self.bgl_gqa_attn,
             &self.layers_static,
-            &self.qkv_buf,
-            &self.attn_out_buf,
-            &self.step_buf,
-            self.n_heads,
+            &self.qkv_alloc,
+            &self.attn_out_alloc,
+            &self.step_alloc,
             self.n_kv_heads,
             self.head_dim,
             target_max,
-        );
+        )
+        .unwrap_or_else(|e| {
+            panic!(
+                "insufficient GPU vram-heap budget to grow KV cache to {target_max} tokens: {e}"
+            )
+        });
 
-        if !saved_prefix.is_empty() {
+        if let Some((backups, backup_heap)) = saved_prefix {
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("kv_prefix_restore"),
             });
-            for ((kb, vb), new_kv) in saved_prefix.iter().zip(new_state.layer_kv.iter()) {
-                enc.copy_buffer_to_buffer(kb, 0, &new_kv.k_cache_buf, 0, copy_bytes);
-                enc.copy_buffer_to_buffer(vb, 0, &new_kv.v_cache_buf, 0, copy_bytes);
+            for ((kb, vb), new_kv) in backups.iter().zip(new_state.layer_kv.iter()) {
+                enc.copy_buffer_to_buffer(
+                    kb.buffer(),
+                    kb.offset(),
+                    new_kv.k_cache_alloc.buffer(),
+                    new_kv.k_cache_alloc.offset(),
+                    copy_bytes,
+                );
+                enc.copy_buffer_to_buffer(
+                    vb.buffer(),
+                    vb.offset(),
+                    new_kv.v_cache_alloc.buffer(),
+                    new_kv.v_cache_alloc.offset(),
+                    copy_bytes,
+                );
             }
             queue.submit(Some(enc.finish()));
-            device.poll(wgpu::Maintain::Wait);
+            poll_device_wait(device);
+            drop(backups);
+            drop(backup_heap);
+            poll_device_wait(device);
         }
-        drop(saved_prefix);
-        device.poll(wgpu::Maintain::Wait);
 
         *dyn_state = new_state;
     }
@@ -2636,7 +3394,7 @@ impl GpuModelRunner {
                 // accumulates multi-second command queues (avoiding 2s TDR resets) and SSE clients
                 // can receive `: keepalive` heartbeats cleanly.
                 if chunk_idx.is_multiple_of(4) {
-                    self.ctx.device.poll(wgpu::Maintain::Wait);
+                    poll_device_wait(&self.ctx.device);
                     if let Some(ref mut cb) = on_progress {
                         cb(offset + chunk_len, seq_len);
                     }
@@ -2676,8 +3434,8 @@ impl GpuModelRunner {
             active_out_tokens: active_out_tokens as u32,
         };
 
-        queue.write_buffer(&self.hidden_buf, 0, slice_as_bytes(emb_slice));
-        queue.write_buffer(&self.step_buf, 0, as_bytes(&step));
+        write_alloc_padded4(&self.hidden_alloc, queue, slice_as_bytes(emb_slice));
+        write_alloc_padded4(&self.step_alloc, queue, as_bytes(&step));
 
         let b_u32 = batch_size as u32;
         let is_decode = batch_size == 1;
@@ -2837,15 +3595,25 @@ impl GpuModelRunner {
         }
 
         let read_bytes = (active_out_tokens * self.vocab_size * 4) as u64;
-        encoder.copy_buffer_to_buffer(&self.logits_buf, 0, &self.staging_logits_buf, 0, read_bytes);
+        encoder.copy_buffer_to_buffer(
+            self.logits_alloc.buffer(),
+            self.logits_alloc.offset(),
+            self.staging_logits_alloc.buffer(),
+            self.staging_logits_alloc.offset(),
+            read_bytes,
+        );
         queue.submit(Some(encoder.finish()));
 
-        let slice = self.staging_logits_buf.slice(..read_bytes);
+        let start = self.staging_logits_alloc.offset();
+        let slice = self
+            .staging_logits_alloc
+            .buffer()
+            .slice(start..start + read_bytes);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             tx.send(res).ok();
         });
-        device.poll(wgpu::Maintain::Wait);
+        poll_device_wait(device);
         rx.recv()
             .expect("GPU logits readback channel closed")
             .expect("GPU logits staging buffer map failed");
@@ -2861,7 +3629,7 @@ impl GpuModelRunner {
             );
         }
         drop(mapped);
-        self.staging_logits_buf.unmap();
+        self.staging_logits_alloc.buffer().unmap();
 
         out
     }
@@ -2882,8 +3650,8 @@ impl GpuModelRunner {
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(entry_point),
-            bind_group_layouts: &[&bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bgl)],
+            ..Default::default()
         });
         let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(entry_point),
@@ -2927,82 +3695,11 @@ fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn bg_entry(binding: u32, buf: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+fn bg_entry(binding: u32, alloc: &VramAllocation) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry {
         binding,
-        resource: buf.as_entire_binding(),
+        resource: alloc.binding(),
     }
-}
-
-fn create_buf(
-    device: &wgpu::Device,
-    label: &str,
-    byte_len: usize,
-    usage: wgpu::BufferUsages,
-) -> wgpu::Buffer {
-    let aligned = byte_len.max(16).div_ceil(4) * 4;
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: aligned as u64,
-        usage,
-        mapped_at_creation: false,
-    })
-}
-
-fn upload_bytes(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    label: &str,
-    bytes: &[u8],
-) -> wgpu::Buffer {
-    let aligned = bytes.len().max(4).div_ceil(4) * 4;
-    let buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: aligned as u64,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    if bytes.len() == aligned {
-        queue.write_buffer(&buf, 0, bytes);
-    } else {
-        let mut padded = bytes.to_vec();
-        padded.resize(aligned, 0);
-        queue.write_buffer(&buf, 0, &padded);
-    }
-    buf
-}
-
-fn upload_f32(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    label: &str,
-    floats: &[f32],
-) -> wgpu::Buffer {
-    upload_bytes(device, queue, label, slice_as_bytes(floats))
-}
-
-fn upload_uniform<T: Copy>(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    label: &str,
-    val: &T,
-) -> wgpu::Buffer {
-    let bytes = as_bytes(val);
-    let aligned = bytes.len().max(16).div_ceil(16) * 16;
-    let buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: aligned as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    if bytes.len() == aligned {
-        queue.write_buffer(&buf, 0, bytes);
-    } else {
-        let mut padded = bytes.to_vec();
-        padded.resize(aligned, 0);
-        queue.write_buffer(&buf, 0, &padded);
-    }
-    buf
 }
 
 #[cfg(test)]
@@ -3297,5 +3994,149 @@ mod tests {
             let diff = (g2[i] - c2[i]).abs();
             assert!(diff < 2e-3, "2150-tok KV-resize prefill diff[{i}] = {diff}");
         }
+    }
+
+    #[test]
+    fn vram_heap_budget_accounting_reclaim_and_budget_exceeded_handling() {
+        use crate::compute::wgpu_backend::WgpuBackend;
+        use crate::compute::ComputeBackend;
+        use crate::layers::attention::MultiHeadAttention;
+        use crate::layers::model::TransformerModel;
+
+        let Some(ctx) = WgpuContext::global() else {
+            return;
+        };
+        let Some(wgpu_be) = WgpuBackend::try_new() else {
+            return;
+        };
+        let gpu_be: Arc<dyn ComputeBackend> = Arc::new(wgpu_be);
+
+        let vocab_size = 128usize;
+        let embed_dim = 128usize;
+        let inter = 128usize;
+        let n_heads = 2usize;
+        let n_kv_heads = 2usize;
+        let head_dim = 64usize;
+
+        let make_w = |rows: usize, cols: usize, salt: usize| -> BitLinear {
+            let vals: Vec<Ternary> = (0..rows * cols)
+                .map(|i| match (i * 17 + salt) % 3 {
+                    0 => Ternary::Neg,
+                    1 => Ternary::Zero,
+                    _ => Ternary::Pos,
+                })
+                .collect();
+            BitLinear::with_backend(TernaryTensor::pack(&vals, rows, cols), 0.02, gpu_be.clone())
+        };
+
+        let build_parts = || {
+            let attn = MultiHeadAttention::with_rope_layout(
+                make_w(embed_dim, embed_dim, 1),
+                make_w(embed_dim, embed_dim, 2),
+                make_w(embed_dim, embed_dim, 3),
+                make_w(embed_dim, embed_dim, 4),
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                10_000.0,
+                RoPELayout::Interleaved,
+            );
+            let ffn = crate::layers::swiglu::SwiGLU::new(
+                make_w(inter, embed_dim, 5),
+                make_w(inter, embed_dim, 6),
+                make_w(embed_dim, inter, 7),
+            );
+            let block = TransformerBlock::new(
+                RmsNorm::new(vec![1.0; embed_dim], 1e-5),
+                attn,
+                RmsNorm::new(vec![1.0; embed_dim], 1e-5),
+                ffn,
+            );
+            let emb_f16: Vec<u16> = (0..vocab_size * embed_dim)
+                .map(|i| f32_to_f16(((i % 31) as f32 - 15.0) * 0.01))
+                .collect();
+            let emb = EmbeddingTable::from_f16(emb_f16, vocab_size, embed_dim);
+            let norm = RmsNorm::new(vec![1.0; embed_dim], 1e-5);
+            (emb, vec![block], norm)
+        };
+
+        // 1. Live `DeviceBudget` tracks exact `VramHeap` commitment and reclaims 100% on drop
+        let baseline_committed = ctx.budget.committed();
+        {
+            let (emb, blocks, norm) = build_parts();
+            let runner = match GpuModelRunner::try_init(
+                &emb,
+                &blocks,
+                &norm,
+                &OutputProjection::TiedEmbedding,
+                vocab_size,
+                embed_dim,
+            ) {
+                GpuInitOutcome::Ready(r) => *r,
+                _ => panic!("expected GpuModelRunner::try_init to succeed under global budget"),
+            };
+            let runner_bytes = runner.vram_committed_bytes();
+            assert!(runner_bytes > 0);
+            assert!(
+                runner.vram_lane_count() >= 10,
+                "expected distinct workspace, uniform, weight, readback, and K/V VramHeap lanes"
+            );
+            assert_eq!(ctx.budget.committed(), baseline_committed + runner_bytes);
+
+            let mut cache = ModelKvCache::new_unallocated(1, n_kv_heads, head_dim, 4096);
+            let logits = runner.forward_cached(&emb, &[1, 2, 3, 4], &mut cache, true);
+            assert_eq!(logits.len(), vocab_size);
+        }
+        assert_eq!(
+            ctx.budget.committed(),
+            baseline_committed,
+            "dropping GpuModelRunner must return 100% of reserved VramHeap bytes to DeviceBudget"
+        );
+
+        // 2. Undersized `DeviceBudget` fails cleanly with `BudgetExceeded` and releases partial lanes
+        let tiny_budget = DeviceBudget::explicit(64 * 1024); // 64 KiB < workspace + weights + KV
+        let (emb, blocks, norm) = build_parts();
+        let constrained_ctx = Arc::new(WgpuContext {
+            device: ctx.device.clone(),
+            queue: ctx.queue.clone(),
+            profile: ctx.profile.clone(),
+            budget: tiny_budget.clone(),
+            adapter_name: ctx.adapter_name.clone(),
+            is_discrete: ctx.is_discrete,
+        });
+        let res = GpuModelRunner::try_init_on_context(
+            constrained_ctx,
+            &emb,
+            &blocks,
+            &norm,
+            &OutputProjection::TiedEmbedding,
+            vocab_size,
+            embed_dim,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            n_heads * head_dim,
+            n_kv_heads * head_dim,
+            inter,
+        );
+        assert!(
+            matches!(res, Err(vram_heap::Error::BudgetExceeded { .. })),
+            "expected Error::BudgetExceeded on undersized DeviceBudget"
+        );
+        assert_eq!(
+            tiny_budget.committed(),
+            0,
+            "partial VramHeap allocations must unwind to 0 committed bytes on failure"
+        );
+
+        // 3. Full `TransformerModel` still runs cleanly
+        let (emb2, blocks2, norm2) = build_parts();
+        let model = TransformerModel::with_embedding_table(
+            emb2,
+            blocks2,
+            norm2,
+            OutputProjection::TiedEmbedding,
+        );
+        assert!(model.is_gpu_resident());
     }
 }

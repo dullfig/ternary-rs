@@ -10,14 +10,16 @@ categories = ["science", "mathematics"]
 
 [features]
 default = ["gpu"]
-gpu = ["wgpu", "pollster"]
+gpu = ["wgpu", "pollster", "device-probe", "vram-heap"]
 
 [dependencies]
 thiserror = "2"
 tracing = "0.1"
 rayon = "1"
 cortex-grammar = { git = "https://github.com/dullfig/cortex", branch = "main" }
-wgpu = { version = "24", optional = true }
+device-probe = { git = "https://github.com/dullfig/device-probe.git", tag = "api-v3.0.0", optional = true }
+vram-heap = { git = "https://github.com/dullfig/vram-heap.git", tag = "api-v1.0.0", optional = true }
+wgpu = { version = "29", default-features = false, features = ["vulkan", "wgsl"], optional = true }
 pollster = { version = "0.4", optional = true }
 
 [dev-dependencies]
