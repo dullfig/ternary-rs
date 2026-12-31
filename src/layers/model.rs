@@ -552,14 +552,36 @@ impl TransformerModel {
         }
 
         #[cfg(feature = "gpu")]
-        let gpu_runner = crate::compute::gpu_model::GpuModelRunner::try_new(
+        let mut blocks = blocks;
+        #[cfg(feature = "gpu")]
+        let mut output_proj = output_proj;
+
+        #[cfg(feature = "gpu")]
+        let gpu_runner = match crate::compute::gpu_model::GpuModelRunner::try_init(
             &embedding,
             &blocks,
             &final_norm,
             &output_proj,
             vocab_size,
             embed_dim,
-        );
+        ) {
+            crate::compute::gpu_model::GpuInitOutcome::Ready(runner) => Some(*runner),
+            crate::compute::gpu_model::GpuInitOutcome::NotEligible => None,
+            crate::compute::gpu_model::GpuInitOutcome::OutOfVramBudget => {
+                let cpu_be = crate::compute::detect_cpu_only();
+                tracing::warn!(
+                    fallback_backend = cpu_be.name(),
+                    "model exceeds GPU vram-heap DeviceBudget; falling back cleanly to multi-core CPU SIMD"
+                );
+                for block in &mut blocks {
+                    block.set_backend(cpu_be.clone());
+                }
+                if let OutputProjection::Linear(ref mut proj) = output_proj {
+                    proj.set_backend(cpu_be);
+                }
+                None
+            }
+        };
 
         let uses_gpu_runner = {
             #[cfg(feature = "gpu")]

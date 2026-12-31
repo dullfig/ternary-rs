@@ -1,20 +1,52 @@
-//! wgpu compute backend — VRAM-cached, warp-coalesced WGSL ternary matvec.
+//! wgpu compute backend — `device-probe` Vulkan selection + `vram-heap`-backed WGSL ternary matvec.
 //!
 //! Features:
-//! - Shared process-wide `WgpuContext` initialized once using `wgpu::Backends::PRIMARY`
-//!   and full `adapter.limits()` (supporting multi-hundred-MB storage buffers).
-//! - Automatic **VRAM weight caching** keyed by `TernaryTensor::id()`, eliminating
-//!   repeated PCIe uploads and buffer allocations across calls.
-//! - Persistent reusable GPU activation, output, staging, and uniform buffers.
-//! - **8-rows-per-workgroup warp-coalesced WGSL kernel** for `Interleaved128` matrices:
-//!   each warp (32 threads) streams 128 contiguous bytes (512 ternary weights = 16 per
-//!   `u32`) per iteration with branchless `(code - 1)` arithmetic and `extractBits`.
+//! - Shared process-wide `WgpuContext` initialized once via
+//!   `device_probe::select_best_measured(WorkloadHint::BandwidthBound)` (Vulkan-only, rejecting
+//!   software emulation adapters, binding full `adapter.limits()`) paired with a shared
+//!   `vram_heap::DeviceBudget` derived from live `VK_EXT_memory_budget` free VRAM.
+//! - Automatic **VRAM weight caching** keyed by `TernaryTensor::id()` inside `VramHeap` slabs,
+//!   eliminating repeated PCIe uploads and per-call `wgpu::Device::create_buffer` allocations.
+//! - Separate `VramHeap` lanes for activations, outputs, uniform params, and host readback so
+//!   `wgpu` 29 whole-buffer read vs read-write usage tracking never conflicts.
+//! - **8-rows-per-workgroup warp-coalesced WGSL kernel** for `Interleaved128` matrices.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use vram_heap::{DeviceBudget, MemoryTier, VramAllocation, VramHeap, COPY_BUFFER_ALIGNMENT};
+
+use super::device::usable_vram_from_profile;
 use super::ComputeBackend;
 use crate::tensor::TernaryTensor;
+
+/// Synchronously block until all submitted work on `device` finishes (`wgpu` 29 `PollType::Wait`).
+#[inline]
+pub(crate) fn poll_device_wait(device: &wgpu::Device) {
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
+}
+
+/// Write an arbitrary byte slice into a `VramAllocation` without unaligned tail writes
+/// (`wgpu::Queue::write_buffer` requires 4-byte `COPY_BUFFER_ALIGNMENT` lengths).
+pub(crate) fn write_alloc_padded4(alloc: &VramAllocation, queue: &wgpu::Queue, bytes: &[u8]) {
+    if bytes.is_empty() {
+        alloc.write(queue, &[0u8; 4]);
+        return;
+    }
+    let prefix_len = bytes.len() & !3usize;
+    if prefix_len > 0 {
+        alloc.write(queue, &bytes[..prefix_len]);
+    }
+    let rem = bytes.len() - prefix_len;
+    if rem > 0 {
+        let mut tail = [0u8; 4];
+        tail[..rem].copy_from_slice(&bytes[prefix_len..]);
+        alloc.write_at(queue, prefix_len as u64, &tail);
+    }
+}
 
 /// WGSL compute shader supporting both fast 8-row/WG warp-coalesced `Interleaved128`
 /// matrices and arbitrary non-aligned sequential matrices.
@@ -162,10 +194,12 @@ fn ternary_matvec_sequential(
 }
 "#;
 
-/// Shared process-wide wgpu device & queue so backends and `GpuModelRunner` share one device.
+/// Shared process-wide `wgpu` device, queue, `device-probe` profile, and `vram-heap` budget.
 pub struct WgpuContext {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
+    pub profile: device_probe::DeviceProfile,
+    pub budget: Arc<DeviceBudget>,
     pub adapter_name: String,
     pub is_discrete: bool,
 }
@@ -178,65 +212,102 @@ impl WgpuContext {
     }
 
     fn init() -> Option<Arc<Self>> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
-            ..Default::default()
-        });
+        let sel =
+            match device_probe::select_best_measured(device_probe::WorkloadHint::BandwidthBound) {
+                Ok(sel) => sel,
+                Err(
+                    err @ (device_probe::Error::NoAdapters { .. }
+                    | device_probe::Error::OnlySoftwareAdapters { .. }
+                    | device_probe::Error::DeviceRequest { .. }),
+                ) => {
+                    tracing::info!(
+                        error = %err,
+                        "device-probe rejected or found no hardware GPU; staying on CPU SIMD"
+                    );
+                    return None;
+                }
+                #[allow(unreachable_patterns)]
+                Err(err) => {
+                    tracing::info!(
+                        error = %err,
+                        "device-probe selection returned error; staying on CPU SIMD"
+                    );
+                    return None;
+                }
+            };
 
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))?;
+        let is_discrete = sel.profile.device_type == device_probe::DeviceType::DiscreteGpu;
+        let usable_bytes = usable_vram_from_profile(&sel.profile);
+        if usable_bytes == 0 {
+            tracing::warn!(
+                adapter = %sel.profile.adapter_name,
+                "GPU reports 0 free VRAM bytes; falling back to CPU SIMD"
+            );
+            return None;
+        }
+        let budget = DeviceBudget::explicit(usable_bytes);
+        let adapter_name = sel.profile.adapter_name.clone();
 
-        let info = adapter.get_info();
-        let is_discrete = info.device_type == wgpu::DeviceType::DiscreteGpu;
         tracing::info!(
-            name = %info.name,
-            backend = ?info.backend,
-            device_type = ?info.device_type,
-            "wgpu adapter selected"
+            name = %adapter_name,
+            backend = ?sel.profile.backend,
+            device_type = ?sel.profile.device_type,
+            measured_bandwidth_gbps = ?sel.profile.measured_bandwidth_gbps,
+            measured_f32_tflops = ?sel.profile.measured_f32_tflops,
+            vram_total_bytes = ?sel.profile.vram_total_bytes,
+            vram_available_bytes = ?sel.profile.vram_available_bytes,
+            usable_budget_mb = usable_bytes / (1024 * 1024),
+            "device-probe GPU selected and vram-heap DeviceBudget initialized"
         );
 
-        // Request adapter's full storage & buffer size limits so large vocab/KV buffers succeed
-        let adapter_limits = adapter.limits();
-        let required_limits = wgpu::Limits {
-            max_buffer_size: adapter_limits.max_buffer_size,
-            max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
-            max_storage_buffers_per_shader_stage: adapter_limits
-                .max_storage_buffers_per_shader_stage,
-            max_compute_workgroup_storage_size: adapter_limits.max_compute_workgroup_storage_size,
-            ..wgpu::Limits::default()
-        };
-
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("ternary-rs"),
-                required_features: wgpu::Features::empty(),
-                required_limits,
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ))
-        .ok()?;
-
         Some(Arc::new(Self {
-            device,
-            queue,
-            adapter_name: info.name,
+            device: sel.device,
+            queue: sel.queue,
+            profile: sel.profile,
+            budget,
+            adapter_name,
             is_discrete,
         }))
     }
 }
 
+/// Single-allocation `VramHeap` lane whose `VramAllocation` drops before its backing `Arc<VramHeap>`.
+struct OwnedLane {
+    alloc: VramAllocation,
+    _heap: Arc<VramHeap>,
+    cap: u64,
+}
+
+impl OwnedLane {
+    fn new(
+        device: &wgpu::Device,
+        budget: &Arc<DeviceBudget>,
+        tier: MemoryTier,
+        byte_cap: u64,
+        align: u64,
+        label: &str,
+    ) -> Option<Self> {
+        let cap = byte_cap.max(16).div_ceil(align) * align;
+        let heap = VramHeap::new_in_budget(device, budget, tier, cap, label).ok()?;
+        let alloc = heap.allocate_static(cap, align, label).ok()?;
+        Some(Self {
+            alloc,
+            _heap: heap,
+            cap,
+        })
+    }
+}
+
 struct ReusableScratch {
-    act_buf: wgpu::Buffer,
-    act_cap: u64,
-    out_buf: wgpu::Buffer,
-    out_cap: u64,
-    staging_buf: wgpu::Buffer,
-    staging_cap: u64,
-    params_buf: wgpu::Buffer,
+    act: Option<OwnedLane>,
+    out: Option<OwnedLane>,
+    staging: Option<OwnedLane>,
+    params: OwnedLane,
+}
+
+struct WeightSlabCache {
+    slabs: Vec<Arc<VramHeap>>,
+    entries: HashMap<u64, Arc<VramAllocation>>,
 }
 
 #[repr(C)]
@@ -256,13 +327,14 @@ impl Params {
     }
 }
 
-/// GPU compute backend using wgpu with automatic VRAM weight caching.
+/// GPU compute backend using `wgpu` 29 with `vram-heap` weight caching and workspace lanes.
 pub struct WgpuBackend {
     ctx: Arc<WgpuContext>,
     pipeline_interleaved: wgpu::ComputePipeline,
     pipeline_sequential: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
-    weight_cache: Mutex<HashMap<u64, Arc<wgpu::Buffer>>>,
+    storage_align: u64,
+    weight_cache: Mutex<WeightSlabCache>,
     scratch: Mutex<ReusableScratch>,
 }
 
@@ -273,10 +345,12 @@ impl std::fmt::Debug for WgpuBackend {
 }
 
 impl WgpuBackend {
-    /// Try to create a wgpu backend (shares the global `WgpuContext`).
+    /// Try to create a wgpu backend (shares the global `WgpuContext` and `DeviceBudget`).
     pub fn try_new() -> Option<Self> {
         let ctx = WgpuContext::global()?;
         let device = &ctx.device;
+        let storage_align = (device.limits().min_storage_buffer_offset_alignment as u64).max(16);
+        let uniform_align = (device.limits().min_uniform_buffer_offset_alignment as u64).max(256);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ternary_matvec"),
@@ -331,8 +405,8 @@ impl WgpuBackend {
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ternary_matvec_pipeline_layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            ..Default::default()
         });
 
         let pipeline_interleaved =
@@ -358,33 +432,38 @@ impl WgpuBackend {
         let init_act_cap = 16 * 1024u64;
         let init_out_cap = 64 * 1024u64;
         let scratch = ReusableScratch {
-            act_buf: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("wgpu_act_scratch"),
-                size: init_act_cap,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            act_cap: init_act_cap,
-            out_buf: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("wgpu_out_scratch"),
-                size: init_out_cap,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            }),
-            out_cap: init_out_cap,
-            staging_buf: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("wgpu_staging_scratch"),
-                size: init_out_cap,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            staging_cap: init_out_cap,
-            params_buf: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("wgpu_params_scratch"),
-                size: std::mem::size_of::<Params>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
+            act: Some(OwnedLane::new(
+                device,
+                &ctx.budget,
+                MemoryTier::DeviceLocal,
+                init_act_cap,
+                storage_align,
+                "wgpu_act_scratch",
+            )?),
+            out: Some(OwnedLane::new(
+                device,
+                &ctx.budget,
+                MemoryTier::DeviceLocal,
+                init_out_cap,
+                storage_align,
+                "wgpu_out_scratch",
+            )?),
+            staging: Some(OwnedLane::new(
+                device,
+                &ctx.budget,
+                MemoryTier::HostReadback,
+                init_out_cap,
+                COPY_BUFFER_ALIGNMENT,
+                "wgpu_staging_scratch",
+            )?),
+            params: OwnedLane::new(
+                device,
+                &ctx.budget,
+                MemoryTier::DeviceLocal,
+                std::mem::size_of::<Params>() as u64,
+                uniform_align,
+                "wgpu_params_scratch",
+            )?,
         };
 
         Some(Self {
@@ -392,7 +471,11 @@ impl WgpuBackend {
             pipeline_interleaved,
             pipeline_sequential,
             bind_group_layout,
-            weight_cache: Mutex::new(HashMap::new()),
+            storage_align,
+            weight_cache: Mutex::new(WeightSlabCache {
+                slabs: Vec::new(),
+                entries: HashMap::new(),
+            }),
             scratch: Mutex::new(scratch),
         })
     }
@@ -411,36 +494,58 @@ impl WgpuBackend {
         &self.ctx
     }
 
-    /// Fetch or upload a weight tensor's VRAM buffer (cached permanently by `weights.id()`).
-    fn get_or_upload_weights(&self, weights: &TernaryTensor) -> Arc<wgpu::Buffer> {
+    /// Fetch or upload a weight tensor's `VramAllocation` (cached permanently by `weights.id()`).
+    fn get_or_upload_weights(&self, weights: &TernaryTensor) -> Arc<VramAllocation> {
         let id = weights.id();
-        if let Some(buf) = self.weight_cache.lock().unwrap().get(&id).cloned() {
-            return buf;
+        let mut cache = self.weight_cache.lock().unwrap();
+        if let Some(alloc) = cache.entries.get(&id).cloned() {
+            return alloc;
         }
 
         let raw = weights.packed_data();
-        let aligned_len = raw.len().div_ceil(4) * 4;
-        let buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cached_ternary_weights"),
-            size: aligned_len.max(4) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let aligned_len = (raw.len().max(16) as u64).div_ceil(self.storage_align) * self.storage_align;
 
-        if raw.len().is_multiple_of(4) {
-            self.ctx.queue.write_buffer(&buf, 0, raw);
+        let alloc = if let Some(last) = cache.slabs.last() {
+            if last.can_fit(aligned_len, self.storage_align) {
+                last.allocate_static(aligned_len, self.storage_align, "cached_ternary_weights")
+                    .ok()
+            } else {
+                None
+            }
         } else {
-            let mut padded = raw.to_vec();
-            padded.resize(aligned_len, 0);
-            self.ctx.queue.write_buffer(&buf, 0, &padded);
-        }
+            None
+        };
 
-        let arc_buf = Arc::new(buf);
-        self.weight_cache
-            .lock()
-            .unwrap()
-            .insert(id, arc_buf.clone());
-        arc_buf
+        let alloc = match alloc {
+            Some(a) => a,
+            None => {
+                let default_slab = (16 * 1024 * 1024u64).max(aligned_len);
+                let slab_cap = self
+                    .ctx
+                    .budget
+                    .remaining()
+                    .min(default_slab)
+                    .max(aligned_len);
+                let slab = VramHeap::new_in_budget(
+                    &self.ctx.device,
+                    &self.ctx.budget,
+                    MemoryTier::DeviceLocal,
+                    slab_cap,
+                    "wgpu_be_weights_slab",
+                )
+                .expect("insufficient VRAM budget for WgpuBackend weight slab");
+                let a = slab
+                    .allocate_static(aligned_len, self.storage_align, "cached_ternary_weights")
+                    .expect("fresh VramHeap slab must fit weight tensor");
+                cache.slabs.push(slab);
+                a
+            }
+        };
+
+        write_alloc_padded4(&alloc, &self.ctx.queue, raw);
+        let arc_alloc = Arc::new(alloc);
+        cache.entries.insert(id, arc_alloc.clone());
+        arc_alloc
     }
 
     fn pack_activations_into(input: &[i8], dst: &mut Vec<u8>) {
@@ -469,7 +574,7 @@ impl ComputeBackend for WgpuBackend {
             return vec![0i32; rows];
         }
 
-        let weight_buf = self.get_or_upload_weights(weights);
+        let weight_alloc = self.get_or_upload_weights(weights);
         let mut act_bytes = Vec::new();
         Self::pack_activations_into(input, &mut act_bytes);
         let act_size = act_bytes.len() as u64;
@@ -479,38 +584,58 @@ impl ComputeBackend for WgpuBackend {
         let device = &self.ctx.device;
         let queue = &self.ctx.queue;
 
-        if scratch.act_cap < act_size {
+        if scratch.act.as_ref().map_or(0, |l| l.cap) < act_size {
+            scratch.act = None;
             let new_cap = act_size.next_power_of_two();
-            scratch.act_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("wgpu_act_scratch"),
-                size: new_cap,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            scratch.act_cap = new_cap;
+            scratch.act = Some(
+                OwnedLane::new(
+                    device,
+                    &self.ctx.budget,
+                    MemoryTier::DeviceLocal,
+                    new_cap,
+                    self.storage_align,
+                    "wgpu_act_scratch",
+                )
+                .expect("VRAM budget exceeded growing WgpuBackend activation scratch"),
+            );
         }
-        if scratch.out_cap < output_size {
+        if scratch.out.as_ref().map_or(0, |l| l.cap) < output_size {
+            scratch.out = None;
             let new_cap = output_size.next_power_of_two();
-            scratch.out_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("wgpu_out_scratch"),
-                size: new_cap,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            scratch.out_cap = new_cap;
+            scratch.out = Some(
+                OwnedLane::new(
+                    device,
+                    &self.ctx.budget,
+                    MemoryTier::DeviceLocal,
+                    new_cap,
+                    self.storage_align,
+                    "wgpu_out_scratch",
+                )
+                .expect("VRAM budget exceeded growing WgpuBackend output scratch"),
+            );
         }
-        if scratch.staging_cap < output_size {
+        if scratch.staging.as_ref().map_or(0, |l| l.cap) < output_size {
+            scratch.staging = None;
             let new_cap = output_size.next_power_of_two();
-            scratch.staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("wgpu_staging_scratch"),
-                size: new_cap,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            scratch.staging_cap = new_cap;
+            scratch.staging = Some(
+                OwnedLane::new(
+                    device,
+                    &self.ctx.budget,
+                    MemoryTier::HostReadback,
+                    new_cap,
+                    COPY_BUFFER_ALIGNMENT,
+                    "wgpu_staging_scratch",
+                )
+                .expect("VRAM budget exceeded growing WgpuBackend staging scratch"),
+            );
         }
 
-        queue.write_buffer(&scratch.act_buf, 0, &act_bytes);
+        let act_alloc = &scratch.act.as_ref().unwrap().alloc;
+        let out_alloc = &scratch.out.as_ref().unwrap().alloc;
+        let staging_alloc = &scratch.staging.as_ref().unwrap().alloc;
+        let params_alloc = &scratch.params.alloc;
+
+        act_alloc.write(queue, &act_bytes);
 
         let is_interleaved = weights.is_interleaved_128();
         let params = Params {
@@ -519,7 +644,7 @@ impl ComputeBackend for WgpuBackend {
             interleaved: u32::from(is_interleaved),
             _pad: 0,
         };
-        queue.write_buffer(&scratch.params_buf, 0, params.as_bytes());
+        params_alloc.write(queue, params.as_bytes());
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ternary_matvec_bind"),
@@ -527,19 +652,19 @@ impl ComputeBackend for WgpuBackend {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: weight_buf.as_entire_binding(),
+                    resource: weight_alloc.binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: scratch.act_buf.as_entire_binding(),
+                    resource: act_alloc.binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: scratch.out_buf.as_entire_binding(),
+                    resource: out_alloc.binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: scratch.params_buf.as_entire_binding(),
+                    resource: params_alloc.binding(),
                 },
             ],
         });
@@ -564,15 +689,22 @@ impl ComputeBackend for WgpuBackend {
             }
         }
 
-        encoder.copy_buffer_to_buffer(&scratch.out_buf, 0, &scratch.staging_buf, 0, output_size);
+        encoder.copy_buffer_to_buffer(
+            out_alloc.buffer(),
+            out_alloc.offset(),
+            staging_alloc.buffer(),
+            staging_alloc.offset(),
+            output_size,
+        );
         queue.submit(Some(encoder.finish()));
 
-        let slice = scratch.staging_buf.slice(..output_size);
+        let start = staging_alloc.offset();
+        let slice = staging_alloc.buffer().slice(start..start + output_size);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
             tx.send(result).ok();
         });
-        device.poll(wgpu::Maintain::Wait);
+        poll_device_wait(device);
         rx.recv()
             .expect("GPU readback failed")
             .expect("buffer map failed");
@@ -584,7 +716,7 @@ impl ComputeBackend for WgpuBackend {
             .collect();
 
         drop(data);
-        scratch.staging_buf.unmap();
+        staging_alloc.buffer().unmap();
 
         result
     }
@@ -615,6 +747,16 @@ mod tests {
     fn get_backend() -> Option<&'static WgpuBackend> {
         static BACKEND: OnceLock<Option<WgpuBackend>> = OnceLock::new();
         BACKEND.get_or_init(WgpuBackend::try_new).as_ref()
+    }
+
+    #[test]
+    fn device_probe_and_vram_budget_are_initialized() {
+        let Some(ctx) = WgpuContext::global() else {
+            return;
+        };
+        assert!(!ctx.profile.is_software_fallback);
+        assert!(ctx.profile.max_storage_buffer_binding_size > 0);
+        assert!(ctx.budget.total() > 0);
     }
 
     #[test]
@@ -676,7 +818,6 @@ mod tests {
         let Some(backend) = get_backend() else { return };
         let scalar = crate::compute::scalar::ScalarBackend;
 
-        // 67 rows (non-multiple of 8) × 128 cols (Interleaved128)
         let rows = 67;
         let cols = 128;
         let mut weights_i8 = Vec::with_capacity(rows * cols);
@@ -698,7 +839,6 @@ mod tests {
         let cpu_result = scalar.ternary_matvec(&w, &activations);
         assert_eq!(gpu_result, cpu_result);
 
-        // Second call exercises VRAM weight cache hit
         let gpu_cached = backend.ternary_matvec(&w, &activations);
         assert_eq!(gpu_cached, cpu_result);
     }

@@ -6,7 +6,9 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use crate::compute::device::{GpuDeviceType, HardwareInfo};
+use crate::compute::device::{
+    compute_usable_vram_bytes, GpuDeviceType, HardwareInfo, DEFAULT_FALLBACK_VRAM_BYTES,
+};
 use crate::compute::BACKEND_ENV;
 use crate::gguf::{GgmlType, GgufError, GgufFile};
 use crate::server::json_escape;
@@ -48,7 +50,7 @@ pub(crate) fn probe_json(models_dir: Option<&Path>, model_files: &[PathBuf]) -> 
     let hw_gpus: Vec<_> = hw
         .gpus
         .iter()
-        .filter(|g| g.device_type != GpuDeviceType::Software)
+        .filter(|g| g.device_type != GpuDeviceType::Software && !g.is_software_fallback)
         .collect();
 
     let forced_backend = std::env::var(BACKEND_ENV)
@@ -82,7 +84,7 @@ pub(crate) fn probe_json(models_dir: Option<&Path>, model_files: &[PathBuf]) -> 
         "cpu"
     };
 
-    let os_vram_reserve_mb: u64 = if selected_gpu_index.is_some() {
+    let mut os_vram_reserve_mb: u64 = if selected_gpu_index.is_some() {
         if os == "windows" {
             1024
         } else {
@@ -97,11 +99,20 @@ pub(crate) fn probe_json(models_dir: Option<&Path>, model_files: &[PathBuf]) -> 
 
     for (idx, g) in hw_gpus.iter().enumerate() {
         let vram_total_mb = g.vram_bytes / (1024 * 1024);
-        let vram_usable_mb = vram_total_mb.saturating_sub(os_vram_reserve_mb);
+        let usable_bytes = compute_usable_vram_bytes(
+            (g.vram_bytes > 0).then_some(g.vram_bytes),
+            g.vram_available_bytes,
+            DEFAULT_FALLBACK_VRAM_BYTES,
+        );
+        let vram_usable_mb = usable_bytes / (1024 * 1024);
         let is_discrete = g.device_type == GpuDeviceType::Discrete;
-        let is_software_fallback = g.device_type == GpuDeviceType::Software;
-        if selected_gpu_index == Some(idx) && vram_usable_mb > 0 {
-            selected_usable_bytes = vram_usable_mb * 1024 * 1024;
+        let is_software_fallback =
+            g.is_software_fallback || g.device_type == GpuDeviceType::Software;
+        if selected_gpu_index == Some(idx) {
+            selected_usable_bytes = usable_bytes;
+            if vram_total_mb >= vram_usable_mb && vram_total_mb > 0 {
+                os_vram_reserve_mb = vram_total_mb - vram_usable_mb;
+            }
         }
         gpus_json.push(format!(
             "{{\"index\":{},\"name\":\"{}\",\"backend\":\"{}\",\"device_type\":\"{}\",\"vram_total_mb\":{},\"vram_usable_mb\":{},\"is_discrete\":{},\"is_software_fallback\":{}}}",
